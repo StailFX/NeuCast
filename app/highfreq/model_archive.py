@@ -28,11 +28,14 @@ Used at the trainer's save site + via the
 from __future__ import annotations
 
 import logging
+import re
 import shutil
 from datetime import datetime, timezone
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
+
+_SAFE_TS_ISO_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
 
 
 def _archive_dir(weights_dir: Path) -> Path:
@@ -170,13 +173,42 @@ def rollback_to(weights_path: Path, ts_iso: str) -> dict:
 
     Raises ``FileNotFoundError`` if the snapshot doesn't exist.
     """
+    if (
+        not isinstance(ts_iso, str)
+        or not _SAFE_TS_ISO_RE.match(ts_iso)
+        or ".." in ts_iso
+        or "/" in ts_iso
+        or "\\" in ts_iso
+    ):
+        raise ValueError(f"invalid ts_iso snapshot identifier: {ts_iso!r}")
+
     archive_dir = _archive_dir(weights_path.parent)
+    if archive_dir.is_symlink():
+        raise ValueError(f"archive directory must not be a symlink: {archive_dir}")
+    weights_dir_resolved = weights_path.parent.resolve()
+    archive_resolved = archive_dir.resolve()
+    if not archive_resolved.is_relative_to(weights_dir_resolved):
+        raise ValueError(f"archive directory escapes weights directory: {archive_dir}")
+
     stem = _stem_for(weights_path)
     src_cbm = archive_dir / f"{stem}_{ts_iso}.cbm"
+    metrics_src = archive_dir / f"{stem}_{ts_iso}_metrics.json"
+    cal_src = archive_dir / f"{stem}_{ts_iso}_calibrator.pkl"
+
+    if src_cbm.is_symlink():
+        raise ValueError(f"archived snapshot must not be a symlink: {src_cbm}")
     if not src_cbm.exists():
         raise FileNotFoundError(
             f"no archived snapshot at {src_cbm} (ts_iso={ts_iso!r})"
         )
+    for cand in (src_cbm, metrics_src, cal_src):
+        if cand.is_symlink():
+            raise ValueError(f"archived artifact must not be a symlink: {cand}")
+        if cand.exists() and (
+            cand.resolve().parent != archive_resolved
+            or not cand.resolve().is_relative_to(archive_resolved)
+        ):
+            raise ValueError(f"archived artifact escapes archive directory: {cand}")
 
     # Before clobbering live, archive THE CURRENT live state first
     # — operator may want to roll forward back to it later if the
@@ -184,19 +216,55 @@ def rollback_to(weights_path: Path, ts_iso: str) -> dict:
     # if live doesn't exist yet.
     archive_existing(weights_path, keep_last_n=14)
 
-    shutil.copy2(src_cbm, weights_path)
-    logger.info("rolled back %s ← %s", weights_path.name, src_cbm.name)
+    from app.highfreq.model_manifest import _atomic_copy_file
 
     metrics_dst = weights_path.with_name(f"{stem}_metrics.json")
     cal_dst = weights_path.with_name(f"{stem}_calibrator.pkl")
-    metrics_src = archive_dir / f"{stem}_{ts_iso}_metrics.json"
-    cal_src = archive_dir / f"{stem}_{ts_iso}_calibrator.pkl"
+
+    # Restore or remove sidecars BEFORE atomically replacing weights_path so a
+    # concurrent LivePredictor reload triggered by the new weights inode never
+    # pairs the restored .cbm with stale calibrator/metrics from the newer run.
     if metrics_src.exists():
-        shutil.copy2(metrics_src, metrics_dst)
+        _atomic_copy_file(metrics_src, metrics_dst)
+    elif metrics_dst.exists():
+        metrics_dst.unlink()
+
     if cal_src.exists():
-        shutil.copy2(cal_src, cal_dst)
+        _atomic_copy_file(cal_src, cal_dst)
+    elif cal_dst.exists():
+        cal_dst.unlink()
+
+    # Atomic replace ensures fresh inodes so LivePredictor's stat-signature
+    # watcher ALWAYS detects rollback even when archived files have older mtimes.
+    _atomic_copy_file(src_cbm, weights_path)
+    logger.info("rolled back %s ← %s", weights_path.name, src_cbm.name)
     return {
         "cbm": str(weights_path),
         "metrics": str(metrics_dst) if metrics_dst.exists() else None,
         "calibrator": str(cal_dst) if cal_dst.exists() else None,
+    }
+
+
+def rollback_to_bundle(weights_path: Path, model_id: str) -> dict:
+    """Atomically roll back ``<stem>.active.json`` to a verified immutable bundle."""
+    from app.highfreq.model_manifest import promote_existing_bundle
+
+    promoted = promote_existing_bundle(weights_path, model_id)
+    logger.info(
+        "rolled back active bundle %s → model_id=%s",
+        weights_path.stem,
+        promoted.manifest.model_id,
+    )
+    return {
+        "model_id": promoted.manifest.model_id,
+        "bundle_dir": str(promoted.bundle_dir),
+        "manifest_path": str(promoted.manifest_path),
+        "active_pointer_path": str(promoted.active_pointer_path),
+        "cbm": str(promoted.validated.weights_path),
+        "metrics": str(promoted.validated.metrics_path),
+        "calibrator": (
+            str(promoted.validated.calibrator_path)
+            if promoted.validated.calibrator_path is not None
+            else None
+        ),
     }

@@ -479,6 +479,14 @@ async def process_one_tick(
         )
         return None
 
+    # Refresh status AFTER predict() so hot-reloaded bundles that landed while
+    # DB fetch was in flight attribute prob_up, trades, and gauges to the exact
+    # model_id that produced prob_up (F12 / NC-007).
+    try:
+        p_status = predictor.status()
+    except Exception:  # noqa: BLE001
+        logger.warning("tick %s: post-predict predictor.status() failed", bar_close_ts.isoformat())
+
     # Update calibration gauges for this symbol so the dashboard sees
     # the latest values without needing to wait for the next prediction
     # cycle if calibration just changed.
@@ -490,15 +498,31 @@ async def process_one_tick(
     if p_status.model_age_seconds is not None:
         M.predictor_model_age_seconds.labels(symbol=symbol).set(p_status.model_age_seconds)
 
-    # Tag trades opened before the model is calibrated with a sentinel
-    # version string so the realized-accuracy logger and any cohort
-    # analyses can filter them out cleanly. The actual numeric model
-    # age still appears in the report's ``model`` block — this just
-    # carries a discriminator into the trade row itself.
+    # Tag trades with the stable content-addressed model_id (F12 / NC-007)
+    # rather than mutable file age in seconds; preserve the explicit sentinel
+    # in uncalibrated demo mode so cohort analyses can filter it out cleanly.
     if not p_status.is_calibrated and not trader.config.require_calibrated:
         model_version = "pre-calibration-demo"
     else:
-        model_version = str(p_status.model_age_seconds or 0)
+        raw_model_id = getattr(p_status, "model_id", None)
+        if isinstance(raw_model_id, str) and raw_model_id.strip():
+            model_version = raw_model_id.strip()
+        else:
+            mid_fn = getattr(predictor, "model_id", None)
+            resolved_id: object = None
+            if callable(mid_fn):
+                try:
+                    resolved_id = mid_fn()
+                except Exception:  # noqa: BLE001
+                    logger.warning(
+                        "tick %s: predictor.model_id() failed; falling back to 'unknown'",
+                        bar_close_ts.isoformat(),
+                    )
+                    resolved_id = None
+            if isinstance(resolved_id, str) and resolved_id.strip():
+                model_version = resolved_id.strip()
+            else:
+                model_version = "unknown"
 
     # Realized intra-bar vol from the feature row drives vol-adjusted
     # sizing inside the trader. Falls back to None (= fixed notional)

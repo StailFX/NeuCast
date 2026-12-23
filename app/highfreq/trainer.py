@@ -880,6 +880,14 @@ class TrainingReport:
     dir_acc_lift_ci_low: float | None = None
     dir_acc_lift_ci_high: float | None = None
     statistical_skill_gate_passed: bool = False
+    # F12: immutable model bundle identity & cryptographic provenance
+    model_id: str | None = None
+    manifest_path: str | None = None
+    feature_schema_sha256: str | None = None
+    weights_sha256: str | None = None
+    calibrator_sha256: str | None = None
+    config_sha256: str | None = None
+    dataset_sha256: str | None = None
 
     def to_json(self) -> str:
         """JSON-serialise the report. NaN/Inf are emitted as ``null`` so
@@ -1171,192 +1179,264 @@ def run_training(
     conformal_n_calibration: int | None = None
     conformal_probability_scale: str | None = None
 
-    if out_path is not None and len(X) >= cfg.min_train_samples:
-        clf = fit_final_model(
-            X, y, config=cfg, init_from=init_from,
-            max_allowed_label_end=max_train_label_end_allowed,
-            expected_feature_set=fs,
-            expected_bar_minutes=bm,
-            require_init_provenance=cutoff_ts is not None,
-        )
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        try:
-            from app.highfreq.model_archive import archive_existing
-            archive_existing(out_path, keep_last_n=7)
-        except Exception:  # noqa: BLE001
-            logger.warning(
-                "model archive failed (non-fatal); proceeding with overwrite",
-                exc_info=True,
+    from app.highfreq.model_manifest import (
+        _atomic_copy_file,
+        compute_config_sha256,
+        stage_and_promote_bundle,
+    )
+
+    config_sha256 = compute_config_sha256(asdict(cfg))
+    dataset_sha256: str | None = None
+    if len(X) > 0 and not meta.empty:
+        from app.highfreq.evaluation import _compute_data_fingerprint
+
+        mins_fp = pd.to_datetime(meta["minute"], utc=True)
+        les_fp = resolve_label_end(meta, bar_minutes=bm, horizon=cfg.horizon)
+        sym_fp = meta["symbol"] if "symbol" in meta.columns else None
+        dataset_sha256 = _compute_data_fingerprint(mins_fp, les_fp, y, X, symbol=sym_fp)
+
+    fitted_clf: Any | None = None
+    staged_tmp_dir_obj: Any | None = None
+    staged_tmp_cbm: Path | None = None
+    staged_tmp_cal: Path | None = None
+
+    try:
+        if out_path is not None and len(X) >= cfg.min_train_samples:
+            import tempfile
+            from app.highfreq.calibration import save_calibrator
+
+            fitted_clf = fit_final_model(
+                X, y, config=cfg, init_from=init_from,
+                max_allowed_label_end=max_train_label_end_allowed,
+                expected_feature_set=fs,
+                expected_bar_minutes=bm,
+                require_init_provenance=cutoff_ts is not None,
             )
-        clf.save_model(str(out_path), format="cbm")
-        weights_path = str(out_path)
-        logger.info("saved final model to %s", out_path)
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            staged_tmp_dir_obj = tempfile.TemporaryDirectory(
+                dir=out_path.parent, prefix=".stage-",
+            )
+            staged_dir = Path(staged_tmp_dir_obj.name)
+            staged_tmp_cbm = staged_dir / "model.cbm"
+            fitted_clf.save_model(str(staged_tmp_cbm), format="cbm")
 
-        # Purged chronological split between calibrator fit and split-conformal
-        # scoring so both calibrator and conformal quantiles are strictly OOS
-        # and operate on the identical calibrated probability scale served by
-        # LivePredictor (NC-006B).
-        saved_fresh_calibrator = False
-        if folds and len(preds) > 0:
-            try:
-                from app.highfreq.calibration import (
-                    apply_calibrator,
-                    calibrator_path_for,
-                    compute_reliability_curve,
-                    fit_isotonic_calibrator,
-                    fit_platt_calibrator,
-                    save_calibrator,
-                )
-                rc_raw = compute_reliability_curve(
-                    preds["proba"].to_numpy(),
-                    preds["y_true"].to_numpy(),
-                    n_bins=10,
-                )
-                calibrator_brier = float(rc_raw.brier_score)
-                calibrator_ece = float(rc_raw.ece)
-                logger.info(
-                    "raw model reliability: brier=%.4f ece=%.4f (lower is better)",
-                    calibrator_brier, calibrator_ece,
-                )
-
-                cal_df, conf_df = split_calibration_and_conformal(
-                    preds,
-                    bar_minutes=bm,
-                    horizon=cfg.horizon,
-                    cal_fraction=0.5,
-                    embargo_bars=cfg.embargo_bars,
-                    purge_bars=cfg.purge_bars,
-                )
-                if len(cal_df) >= 2 and cal_df["y_true"].nunique() >= 2 and len(conf_df) >= 1:
-                    cal_type = os.getenv("HF_CALIBRATOR_TYPE", "auto").strip().lower()
-                    if cal_type == "platt":
-                        cal_fit = fit_platt_calibrator
-                    elif cal_type == "isotonic":
-                        cal_fit = fit_isotonic_calibrator
-                    else:  # auto
-                        cal_fit = (
-                            fit_isotonic_calibrator
-                            if len(cal_df) >= 1000
-                            else fit_platt_calibrator
-                        )
+            # Purged chronological split between calibrator fit and split-conformal
+            # scoring so both calibrator and conformal quantiles are strictly OOS
+            # and operate on the identical calibrated probability scale served by
+            # LivePredictor (NC-006B). Serializing the calibrator inside this
+            # fail-soft block guarantees serialization errors cleanly fall back
+            # to raw probabilities and raw conformal quantiles (F12).
+            if folds and len(preds) > 0:
+                try:
+                    from app.highfreq.calibration import (
+                        apply_calibrator,
+                        compute_reliability_curve,
+                        fit_isotonic_calibrator,
+                        fit_platt_calibrator,
+                    )
+                    rc_raw = compute_reliability_curve(
+                        preds["proba"].to_numpy(),
+                        preds["y_true"].to_numpy(),
+                        n_bins=10,
+                    )
+                    calibrator_brier = float(rc_raw.brier_score)
+                    calibrator_ece = float(rc_raw.ece)
                     logger.info(
-                        "calibrator: %s (HF_CALIBRATOR_TYPE=%s, n_cal_fit=%d, n_conf=%d)",
-                        cal_fit.__name__, cal_type, len(cal_df), len(conf_df),
+                        "raw model reliability: brier=%.4f ece=%.4f (lower is better)",
+                        calibrator_brier, calibrator_ece,
                     )
-                    cal = cal_fit(
-                        cal_df["proba"].to_numpy(),
-                        cal_df["y_true"].to_numpy(),
-                    )
-                    cal_proba_oos = apply_calibrator(cal, conf_df["proba"].to_numpy())
-                    y_conf = conf_df["y_true"].to_numpy()
-                    rc_post = compute_reliability_curve(cal_proba_oos, y_conf, n_bins=10)
-                    q10, q05, n_conf = _compute_conformal_quantiles(
-                        np.abs(cal_proba_oos - y_conf),
-                    )
-                    cal_path = calibrator_path_for(out_path)
-                    save_calibrator(cal, cal_path)
-                    saved_fresh_calibrator = True
-                    logger.info("saved calibrator to %s", cal_path)
 
-                    calibrator_brier_post = float(rc_post.brier_score)
-                    calibrator_ece_post = float(rc_post.ece)
-                    conformal_q_alpha_0_10 = q10
-                    conformal_q_alpha_0_05 = q05
-                    conformal_n_calibration = n_conf
-                    conformal_probability_scale = "calibrated"
-                else:
-                    logger.warning(
-                        "calibration: insufficient purged OOS split (n_cal=%d, n_conf=%d) — "
-                        "skipping calibrator save and scoring conformal on raw scale",
-                        len(cal_df), len(conf_df),
+                    cal_df, conf_df = split_calibration_and_conformal(
+                        preds,
+                        bar_minutes=bm,
+                        horizon=cfg.horizon,
+                        cal_fraction=0.5,
+                        embargo_bars=cfg.embargo_bars,
+                        purge_bars=cfg.purge_bars,
                     )
-            except Exception:
+                    if len(cal_df) >= 2 and cal_df["y_true"].nunique() >= 2 and len(conf_df) >= 1:
+                        cal_type = os.getenv("HF_CALIBRATOR_TYPE", "auto").strip().lower()
+                        if cal_type == "platt":
+                            cal_fit = fit_platt_calibrator
+                        elif cal_type == "isotonic":
+                            cal_fit = fit_isotonic_calibrator
+                        else:  # auto
+                            cal_fit = (
+                                fit_isotonic_calibrator
+                                if len(cal_df) >= 1000
+                                else fit_platt_calibrator
+                            )
+                        logger.info(
+                            "calibrator: %s (HF_CALIBRATOR_TYPE=%s, n_cal_fit=%d, n_conf=%d)",
+                            cal_fit.__name__, cal_type, len(cal_df), len(conf_df),
+                        )
+                        cal = cal_fit(
+                            cal_df["proba"].to_numpy(),
+                            cal_df["y_true"].to_numpy(),
+                        )
+                        cal_proba_oos = apply_calibrator(cal, conf_df["proba"].to_numpy())
+                        y_conf = conf_df["y_true"].to_numpy()
+                        rc_post = compute_reliability_curve(cal_proba_oos, y_conf, n_bins=10)
+                        q10, q05, n_conf = _compute_conformal_quantiles(
+                            np.abs(cal_proba_oos - y_conf),
+                        )
+                        cand_cal_path = staged_dir / "calibrator.pkl"
+                        save_calibrator(cal, cand_cal_path)
+                        staged_tmp_cal = cand_cal_path
+                        calibrator_brier_post = float(rc_post.brier_score)
+                        calibrator_ece_post = float(rc_post.ece)
+                        conformal_q_alpha_0_10 = q10
+                        conformal_q_alpha_0_05 = q05
+                        conformal_n_calibration = n_conf
+                        conformal_probability_scale = "calibrated"
+                    else:
+                        logger.warning(
+                            "calibration: insufficient purged OOS split (n_cal=%d, n_conf=%d) — "
+                            "skipping calibrator save and scoring conformal on raw scale",
+                            len(cal_df), len(conf_df),
+                        )
+                except Exception:
+                    staged_tmp_cal = None
+                    calibrator_brier_post = None
+                    calibrator_ece_post = None
+                    conformal_q_alpha_0_10 = None
+                    conformal_q_alpha_0_05 = None
+                    conformal_n_calibration = None
+                    conformal_probability_scale = None
+                    logger.warning(
+                        "calibration fit/save failed (model still saved); "
+                        "predictor will fall back to raw probabilities",
+                        exc_info=True,
+                    )
+
+        if folds and len(preds) > 0 and conformal_probability_scale is None:
+            scores = np.abs(preds["proba"].to_numpy() - preds["y_true"].to_numpy())
+            (
+                conformal_q_alpha_0_10,
+                conformal_q_alpha_0_05,
+                conformal_n_calibration,
+            ) = _compute_conformal_quantiles(scores)
+            conformal_probability_scale = "raw"
+
+        if conformal_q_alpha_0_10 is not None and conformal_q_alpha_0_05 is not None:
+            logger.info(
+                "conformal (%s): q@α=0.10 = %.4f, q@α=0.05 = %.4f (n_cal=%d)",
+                conformal_probability_scale,
+                conformal_q_alpha_0_10,
+                conformal_q_alpha_0_05,
+                conformal_n_calibration or 0,
+            )
+
+        report = TrainingReport(
+            symbol=symbol,
+            horizon_min=int(cfg.horizon),
+            neutral_band_bps=NEUTRAL_BAND_BPS,
+            n_seconds_loaded=len(df_secs),
+            n_minutes_after_aggregation=n_min,
+            n_minutes_after_neutral_drop=n_min_kept,
+            base_rate=base_rate,
+            n_folds=len(folds),
+            dir_acc_mean=dir_acc_mean,
+            dir_acc_ci_low=ci_lo,
+            dir_acc_ci_high=ci_hi,
+            dir_acc_p_value=dir_acc_p_value,
+            log_loss_mean=ll_mean,
+            frozen_holdout_days=int(cfg.frozen_holdout_days),
+            n_minutes_in_holdout=n_in_holdout,
+            holdout_cutoff_iso=holdout_cutoff_iso,
+            holdout_end_iso=holdout_end_iso,
+            n_minutes_purged_at_holdout=n_purged_at_holdout,
+            train_max_label_end_iso=train_max_label_end_iso,
+            calibrator_brier=calibrator_brier,
+            calibrator_ece=calibrator_ece,
+            calibrator_brier_post=calibrator_brier_post,
+            calibrator_ece_post=calibrator_ece_post,
+            dir_acc_bayesian_ci_low=bayes_lo,
+            dir_acc_bayesian_ci_high=bayes_hi,
+            bar_minutes=bm,
+            feature_set=fs,
+            conformal_q_alpha_0_10=conformal_q_alpha_0_10,
+            conformal_q_alpha_0_05=conformal_q_alpha_0_05,
+            conformal_n_calibration=conformal_n_calibration,
+            conformal_probability_scale=conformal_probability_scale,
+            dir_acc_ci_method="circular_block_bootstrap",
+            dir_acc_bootstrap_block_length=dir_acc_bootstrap_block_length,
+            dir_acc_effective_n=dir_acc_effective_n,
+            dir_acc_ci_sensitivity=dir_acc_ci_sensitivity,
+            train_majority_acc=train_majority_acc,
+            test_majority_oracle_rate=test_majority_oracle_rate,
+            dir_acc_lift_vs_train_majority=dir_acc_lift_vs_train_majority,
+            dir_acc_lift_ci_low=dir_acc_lift_ci_low,
+            dir_acc_lift_ci_high=dir_acc_lift_ci_high,
+            statistical_skill_gate_passed=(
+                not math.isnan(ci_lo) and ci_lo > 0.5
+            ),
+            config_sha256=config_sha256,
+            dataset_sha256=dataset_sha256,
+            folds=[asdict(f) for f in folds],
+            low_directional_skill=(math.isnan(ci_lo) or ci_lo <= 0.5),
+            weights_path=str(out_path) if fitted_clf is not None and out_path is not None else None,
+            elapsed_seconds=time.monotonic() - started,
+        )
+
+        if fitted_clf is not None and out_path is not None and staged_tmp_cbm is not None:
+            from app.highfreq.calibration import calibrator_path_for
+
+            promoted = stage_and_promote_bundle(
+                out_path,
+                weights_src=staged_tmp_cbm,
+                metrics_dict=json.loads(report.to_json()),
+                calibrator_src=staged_tmp_cal,
+                symbol=symbol,
+                venue=venue,
+                bar_minutes=bm,
+                horizon=int(cfg.horizon),
+                feature_set=fs,
+                feature_columns=list(X.columns),
+                config_dict=asdict(cfg),
+                dataset_sha256=dataset_sha256,
+                train_max_label_end_iso=train_max_label_end_iso,
+            )
+
+            report.model_id = promoted.manifest.model_id
+            report.manifest_path = str(promoted.manifest_path)
+            report.feature_schema_sha256 = promoted.manifest.feature_schema_sha256
+            report.weights_sha256 = promoted.manifest.weights_sha256
+            report.calibrator_sha256 = promoted.manifest.calibrator_sha256
+
+            # Mirror verified bundle artifacts to legacy flat paths atomically
+            # so legacy CLIs (eval_frozen_holdout, archive) stay in sync.
+            try:
+                from app.highfreq.model_archive import archive_existing
+                archive_existing(out_path, keep_last_n=7)
+            except Exception:  # noqa: BLE001
                 logger.warning(
-                    "calibration fit/save failed (model still saved); "
-                    "predictor will fall back to raw probabilities",
+                    "model archive failed (non-fatal); proceeding with flat mirror",
                     exc_info=True,
                 )
-
-        if not saved_fresh_calibrator:
-            # Remove any stale companion calibrator from a previous model so
-            # LivePredictor never pairs fresh weights with an outdated calibrator.
-            from app.highfreq.calibration import calibrator_path_for
-            stale_cal = calibrator_path_for(out_path)
-            if stale_cal.exists():
+            flat_cal = calibrator_path_for(out_path)
+            if promoted.validated.calibrator_path is not None:
+                _atomic_copy_file(promoted.validated.calibrator_path, flat_cal)
+            elif flat_cal.exists():
                 try:
-                    stale_cal.unlink()
-                    logger.info("removed stale calibrator %s", stale_cal)
+                    flat_cal.unlink()
+                    logger.info("removed stale flat calibrator %s", flat_cal)
                 except OSError:
-                    logger.warning("failed to remove stale calibrator %s", stale_cal)
+                    logger.warning("failed to remove stale flat calibrator %s", flat_cal)
+            _atomic_copy_file(promoted.validated.weights_path, out_path)
+            weights_path = str(out_path)
+            logger.info(
+                "promoted immutable model bundle model_id=%s at %s",
+                promoted.manifest.model_id,
+                promoted.bundle_dir,
+            )
 
-    if folds and len(preds) > 0 and conformal_probability_scale is None:
-        scores = np.abs(preds["proba"].to_numpy() - preds["y_true"].to_numpy())
-        (
-            conformal_q_alpha_0_10,
-            conformal_q_alpha_0_05,
-            conformal_n_calibration,
-        ) = _compute_conformal_quantiles(scores)
-        conformal_probability_scale = "raw"
-
-    if conformal_q_alpha_0_10 is not None and conformal_q_alpha_0_05 is not None:
-        logger.info(
-            "conformal (%s): q@α=0.10 = %.4f, q@α=0.05 = %.4f (n_cal=%d)",
-            conformal_probability_scale,
-            conformal_q_alpha_0_10,
-            conformal_q_alpha_0_05,
-            conformal_n_calibration or 0,
-        )
-
-    report = TrainingReport(
-        symbol=symbol,
-        horizon_min=int(cfg.horizon),
-        neutral_band_bps=NEUTRAL_BAND_BPS,
-        n_seconds_loaded=len(df_secs),
-        n_minutes_after_aggregation=n_min,
-        n_minutes_after_neutral_drop=n_min_kept,
-        base_rate=base_rate,
-        n_folds=len(folds),
-        dir_acc_mean=dir_acc_mean,
-        dir_acc_ci_low=ci_lo,
-        dir_acc_ci_high=ci_hi,
-        dir_acc_p_value=dir_acc_p_value,
-        log_loss_mean=ll_mean,
-        frozen_holdout_days=int(cfg.frozen_holdout_days),
-        n_minutes_in_holdout=n_in_holdout,
-        holdout_cutoff_iso=holdout_cutoff_iso,
-        holdout_end_iso=holdout_end_iso,
-        n_minutes_purged_at_holdout=n_purged_at_holdout,
-        train_max_label_end_iso=train_max_label_end_iso,
-        calibrator_brier=calibrator_brier,
-        calibrator_ece=calibrator_ece,
-        calibrator_brier_post=calibrator_brier_post,
-        calibrator_ece_post=calibrator_ece_post,
-        dir_acc_bayesian_ci_low=bayes_lo,
-        dir_acc_bayesian_ci_high=bayes_hi,
-        bar_minutes=bm,
-        feature_set=fs,
-        conformal_q_alpha_0_10=conformal_q_alpha_0_10,
-        conformal_q_alpha_0_05=conformal_q_alpha_0_05,
-        conformal_n_calibration=conformal_n_calibration,
-        conformal_probability_scale=conformal_probability_scale,
-        dir_acc_ci_method="circular_block_bootstrap",
-        dir_acc_bootstrap_block_length=dir_acc_bootstrap_block_length,
-        dir_acc_effective_n=dir_acc_effective_n,
-        dir_acc_ci_sensitivity=dir_acc_ci_sensitivity,
-        train_majority_acc=train_majority_acc,
-        test_majority_oracle_rate=test_majority_oracle_rate,
-        dir_acc_lift_vs_train_majority=dir_acc_lift_vs_train_majority,
-        dir_acc_lift_ci_low=dir_acc_lift_ci_low,
-        dir_acc_lift_ci_high=dir_acc_lift_ci_high,
-        statistical_skill_gate_passed=(
-            not math.isnan(ci_lo) and ci_lo > 0.5
-        ),
-        folds=[asdict(f) for f in folds],
-        low_directional_skill=(math.isnan(ci_lo) or ci_lo <= 0.5),
-        weights_path=weights_path,
-        elapsed_seconds=time.monotonic() - started,
-    )
-    return report
+        report.weights_path = weights_path
+        report.elapsed_seconds = time.monotonic() - started
+        return report
+    finally:
+        if staged_tmp_dir_obj is not None:
+            staged_tmp_dir_obj.cleanup()
 
 
 # ────────────────────────────────────────────────────────────────────────────
@@ -1540,9 +1620,10 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     if args.report:
+        from app.highfreq.model_manifest import _atomic_write_bytes
+
         rp = Path(args.report)
-        rp.parent.mkdir(parents=True, exist_ok=True)
-        rp.write_text(report.to_json())
+        _atomic_write_bytes(rp, report.to_json().encode("utf-8"))
         logger.info("metrics report written to %s", rp)
     else:
         print(report.to_json())  # noqa: T201

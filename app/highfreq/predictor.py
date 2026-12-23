@@ -150,6 +150,7 @@ class PredictorStatus:
     dir_acc_p_value: float | None
     metrics_age_seconds: float | None # since metrics-file mtime
     n_features_expected: int          # len(FEATURE_COLUMNS) for sanity
+    model_id: str | None = None       # stable content-addressed release id (F12)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -195,12 +196,19 @@ class LivePredictor:
         # In-memory state.
         self._model: Any | None = None
         self._weights_mtime: float | None = None
+        self._weights_stat_sig: tuple[int, int, int] | None = None
         self._metrics: dict[str, Any] | None = None
         self._metrics_mtime: float | None = None
-        # Probability calibrator (Platt scaler) co-loaded with the .cbm.
-        # ``None`` when the trainer didn't produce one (legacy model)
-        # or when load failed — predict() falls back to raw probability
-        # in that case.
+        self._metrics_stat_sig: tuple[int, int, int] | None = None
+        # Immutable bundle tracking (NC-007 / F12).
+        self._bundle_mode: bool = False
+        self._pointer_stat_sig: tuple[int, int, int] | None = None
+        self._failed_pointer_sig: tuple[int, int, int] | None = None
+        self._active_model_id: str | None = None
+        self._active_manifest_sha256: str | None = None
+        self._active_feature_columns: list[str] | None = None
+        self._legacy_model_id: str | None = None
+        # Probability calibrator (Platt/isotonic) co-loaded with the .cbm.
         self._calibrator: Any | None = None
         self._reload_lock = threading.Lock()
 
@@ -269,11 +277,14 @@ class LivePredictor:
         if self._model is None:
             return None
 
-        # Cache-key: ``(weights_path, mtime)``. Mtime is captured during
-        # the most recent model load (``_maybe_reload_model`` writes
-        # ``self._weights_mtime``). Different .cbm or new mtime → cache
-        # miss → recompute.
-        cache_key = (str(self.weights_path), self._weights_mtime)
+        # Cache-key tracks bundle model_id + stat signature so rollbacks to
+        # older mtimes always invalidate stale importances.
+        cache_key = (
+            str(self.weights_path),
+            self._active_model_id or self._legacy_model_id,
+            self._pointer_stat_sig or self._weights_stat_sig,
+            self._weights_mtime,
+        )
         cached = getattr(self, "_fi_cache", None)
         if cached is not None and cached[0] == cache_key:
             return cached[1]
@@ -386,12 +397,26 @@ class LivePredictor:
             return 1
 
     def model_age_seconds(self, now: float | None = None) -> float | None:
-        """Seconds since the weights file was last written, or ``None``."""
+        """Seconds since the active weights file was last written, or ``None``."""
         self._maybe_reload_model()
         if self._weights_mtime is None:
             return None
         ts = time.time() if now is None else now
         return max(0.0, ts - self._weights_mtime)
+
+    def model_id(self) -> str | None:
+        """Stable content-addressed identifier of the currently loaded model."""
+        self._maybe_reload_model()
+        self._maybe_reload_metrics()
+        if self._model is None:
+            return None
+        if self._active_model_id is not None:
+            return self._active_model_id
+        if self._metrics is not None:
+            raw_id = self._metrics.get("model_id")
+            if isinstance(raw_id, str) and raw_id.strip():
+                return raw_id.strip()
+        return self._legacy_model_id
 
     def conformal_quantile(self, alpha: float = 0.10) -> float | None:
         """Read the split-conformal nonconformity quantile from
@@ -472,6 +497,7 @@ class LivePredictor:
             # (22 / 27) and long_horizon (24) report the right number,
             # not the legacy microstructure 18.
             n_features_expected=len(self._expected_feature_columns()),
+            model_id=self.model_id(),
         )
 
     # ──────────────────────────────────────────────────────────────────
@@ -481,16 +507,15 @@ class LivePredictor:
     def _expected_feature_columns(self) -> list[str]:
         """Resolve the column list this model was trained with.
 
-        Default ``microstructure`` for backward compat with legacy
-        metrics.json files (release R, 2026-04-29). When metrics
-        records ``feature_set='long_horizon'`` we return the 24-column
-        TA list. ``feature_set='cross_asset'`` returns 22 cols for BTC
-        (base + lagged) or 27 cols for ETH/BNB (base + lagged +
-        BTC-reference). Keeps the train-vs-serve invariant the
-        architecture ADR-001 named as the most insidious production-ML
-        bug.
+        When loaded from a verified immutable bundle, uses the exact
+        cryptographically signed ``feature_columns`` from ``manifest.json``.
         """
+        self._maybe_reload_metrics()
+        if self._active_feature_columns is not None:
+            return list(self._active_feature_columns)
         fs = self.feature_set()
+        if self._active_feature_columns is not None:
+            return list(self._active_feature_columns)
         if fs == "long_horizon":
             from app.highfreq.feature_pipeline_long_horizon import (
                 LONG_HORIZON_FEATURE_COLUMNS,
@@ -584,8 +609,181 @@ class LivePredictor:
         arr = np.where(np.isfinite(arr), arr, 0.0)
         return arr
 
+    @staticmethod
+    def _stat_sig(stat: os.stat_result) -> tuple[int, int, int]:
+        return (int(stat.st_mtime_ns), int(stat.st_ino), int(stat.st_size))
+
+    def _clear_cold_metrics_if_no_model(self) -> None:
+        """Prevent stale legacy metrics from leaking when bundle mode fails closed on cold start."""
+        if self._model is None:
+            self._metrics = None
+            self._metrics_mtime = None
+            self._metrics_stat_sig = None
+            self._active_feature_columns = None
+
+    def _maybe_reload_bundle(self) -> bool:
+        """If an atomic ``<stem>.active.json`` pointer exists, validate and load
+        the entire ``(model, calibrator, metrics)`` bundle atomically.
+
+        Returns ``True`` when bundle mode handled the reload (including fail-closed
+        rejection of a corrupt bundle), or ``False`` when no active pointer exists
+        so legacy flat-file loading should proceed.
+        """
+        from app.highfreq.model_manifest import (
+            BundleValidationError,
+            active_pointer_path_for,
+            resolve_active_bundle,
+        )
+
+        ptr_path = active_pointer_path_for(self.weights_path)
+        if not ptr_path.exists() and not ptr_path.is_symlink():
+            if self._bundle_mode:
+                with self._reload_lock:
+                    if self._bundle_mode and not ptr_path.exists() and not ptr_path.is_symlink():
+                        logger.warning(
+                            "LivePredictor: active pointer vanished from %s, clearing bundle state",
+                            ptr_path,
+                        )
+                        self._bundle_mode = False
+                        self._pointer_stat_sig = None
+                        self._failed_pointer_sig = None
+                        self._active_model_id = None
+                        self._active_manifest_sha256 = None
+                        self._active_feature_columns = None
+                        self._model = None
+                        self._calibrator = None
+                        self._metrics = None
+                        self._weights_mtime = None
+                        self._weights_stat_sig = None
+                        self._metrics_mtime = None
+                        self._metrics_stat_sig = None
+                        self._legacy_model_id = None
+                        self._fi_cache = None
+            return False
+
+        self._bundle_mode = True
+        try:
+            ptr_stat = ptr_path.stat()
+        except OSError as exc:
+            logger.error("LivePredictor: cannot stat active pointer %s: %s", ptr_path, exc)
+            with self._reload_lock:
+                self._clear_cold_metrics_if_no_model()
+            return True
+
+        ptr_sig = self._stat_sig(ptr_stat)
+        if self._pointer_stat_sig == ptr_sig and self._model is not None:
+            return True
+        if self._failed_pointer_sig == ptr_sig:
+            return True
+
+        with self._reload_lock:
+            try:
+                ptr_stat = ptr_path.stat()
+            except OSError as exc:
+                logger.error("LivePredictor: cannot stat active pointer %s: %s", ptr_path, exc)
+                self._clear_cold_metrics_if_no_model()
+                return True
+            ptr_sig = self._stat_sig(ptr_stat)
+            if self._pointer_stat_sig == ptr_sig and self._model is not None:
+                return True
+            if self._failed_pointer_sig == ptr_sig:
+                return True
+
+            try:
+                bundle = resolve_active_bundle(self.weights_path)
+            except (BundleValidationError, OSError, ValueError) as exc:
+                logger.error(
+                    "LivePredictor: rejected invalid active bundle at %s (fail-closed): %s",
+                    ptr_path,
+                    exc,
+                )
+                self._failed_pointer_sig = ptr_sig
+                self._clear_cold_metrics_if_no_model()
+                return True
+
+            if bundle is None:
+                return False
+
+            if (
+                self._model is not None
+                and self._active_model_id == bundle.manifest.model_id
+                and self._active_manifest_sha256 == bundle.manifest_sha256
+            ):
+                self._pointer_stat_sig = ptr_sig
+                self._failed_pointer_sig = None
+                return True
+
+            try:
+                model = self._load_model(bundle.weights_path)
+            except Exception:  # noqa: BLE001
+                logger.exception(
+                    "LivePredictor: failed to load model from bundle %s — keeping previous",
+                    bundle.manifest.model_id,
+                )
+                self._failed_pointer_sig = ptr_sig
+                self._clear_cold_metrics_if_no_model()
+                return True
+
+            calibrator: Any | None = None
+            if bundle.calibrator_path is not None:
+                try:
+                    from app.highfreq.calibration import load_calibrator
+                    calibrator = load_calibrator(bundle.calibrator_path)
+                except Exception:  # noqa: BLE001
+                    logger.exception(
+                        "LivePredictor: failed to load declared calibrator for bundle %s — "
+                        "rejecting bundle (fail-closed)",
+                        bundle.manifest.model_id,
+                    )
+                    self._failed_pointer_sig = ptr_sig
+                    self._clear_cold_metrics_if_no_model()
+                    return True
+                if calibrator is None:
+                    logger.error(
+                        "LivePredictor: declared calibrator returned None for bundle %s — "
+                        "rejecting bundle (fail-closed)",
+                        bundle.manifest.model_id,
+                    )
+                    self._failed_pointer_sig = ptr_sig
+                    self._clear_cold_metrics_if_no_model()
+                    return True
+
+            try:
+                w_mtime = bundle.weights_path.stat().st_mtime
+                m_mtime = bundle.metrics_path.stat().st_mtime
+            except OSError as exc:
+                logger.error(
+                    "LivePredictor: failed to stat bundle artifacts for %s (fail-closed): %s",
+                    bundle.manifest.model_id,
+                    exc,
+                )
+                self._failed_pointer_sig = ptr_sig
+                self._clear_cold_metrics_if_no_model()
+                return True
+
+            self._model = model
+            self._calibrator = calibrator
+            self._metrics = dict(bundle.metrics)
+            self._active_model_id = bundle.manifest.model_id
+            self._active_manifest_sha256 = bundle.manifest_sha256
+            self._active_feature_columns = list(bundle.manifest.feature_columns)
+            self._pointer_stat_sig = ptr_sig
+            self._failed_pointer_sig = None
+            self._weights_mtime = w_mtime
+            self._metrics_mtime = m_mtime
+            self._fi_cache = None
+            logger.info(
+                "LivePredictor: atomically loaded verified bundle model_id=%s (calibrator=%s)",
+                bundle.manifest.model_id,
+                calibrator is not None,
+            )
+            return True
+
     def _maybe_reload_model(self) -> None:
-        """Reload the model if the file is new or has a newer mtime."""
+        """Reload the model atomically from active bundle or changed flat weights."""
+        if self._maybe_reload_bundle():
+            return
+
         try:
             stat = self.weights_path.stat()
         except FileNotFoundError:
@@ -597,23 +795,28 @@ class LivePredictor:
                 )
             self._model = None
             self._weights_mtime = None
+            self._weights_stat_sig = None
+            self._legacy_model_id = None
             self._calibrator = None
+            self._fi_cache = None
             return
         except OSError as e:
             logger.warning("LivePredictor: stat() failed on %s: %s", self.weights_path, e)
             return
 
-        if self._weights_mtime is not None and stat.st_mtime <= self._weights_mtime:
-            return  # already up-to-date — fast path, ~microseconds
+        stat_sig = self._stat_sig(stat)
+        if self._weights_stat_sig == stat_sig and self._model is not None:
+            return  # unchanged file (fast path, ~microseconds)
 
-        # Slow path: load (or reload) under lock.
+        # Slow path: load (or reload) under lock. Detects both upgrades AND
+        # rollbacks to older mtimes because we compare exact stat signatures.
         with self._reload_lock:
-            # Re-check inside lock — another thread may have just loaded.
             try:
                 stat = self.weights_path.stat()
             except OSError:
                 return
-            if self._weights_mtime is not None and stat.st_mtime <= self._weights_mtime:
+            stat_sig = self._stat_sig(stat)
+            if self._weights_stat_sig == stat_sig and self._model is not None:
                 return
             try:
                 model = self._load_model(self.weights_path)
@@ -623,8 +826,16 @@ class LivePredictor:
                     self.weights_path,
                 )
                 return  # keep serving on the old model rather than degrading
+            try:
+                from app.highfreq.model_manifest import compute_file_sha256
+                legacy_id = f"legacy_{compute_file_sha256(self.weights_path)[:16]}"
+            except OSError:
+                legacy_id = None
             self._model = model
             self._weights_mtime = stat.st_mtime
+            self._weights_stat_sig = stat_sig
+            self._legacy_model_id = legacy_id
+            self._fi_cache = None
             logger.info(
                 "LivePredictor: loaded model from %s (mtime=%s, age=%.1fs)",
                 self.weights_path,
@@ -633,7 +844,7 @@ class LivePredictor:
             )
 
             # Co-load the Platt calibrator if it sits next to the .cbm.
-            # Fail-soft: missing or unloadable calibrator → raw output.
+            # Fail-soft on legacy path: missing or unloadable calibrator → raw output.
             try:
                 from app.highfreq.calibration import (
                     calibrator_path_for, load_calibrator,
@@ -656,18 +867,22 @@ class LivePredictor:
                 self._calibrator = None
 
     def _maybe_reload_metrics(self) -> None:
-        """Reload metrics JSON when the file mtime advances. No lock needed —
-        worst case is a request seeing the previous metrics for a few µs."""
+        """Reload metrics JSON from active bundle or changed legacy flat metrics."""
+        if self._maybe_reload_bundle():
+            return
+
         try:
             stat = self.metrics_path.stat()
         except FileNotFoundError:
             self._metrics = None
             self._metrics_mtime = None
+            self._metrics_stat_sig = None
             return
         except OSError:
             return
 
-        if self._metrics_mtime is not None and stat.st_mtime <= self._metrics_mtime:
+        stat_sig = self._stat_sig(stat)
+        if self._metrics_stat_sig == stat_sig:
             return
         try:
             with open(self.metrics_path) as f:
@@ -682,6 +897,7 @@ class LivePredictor:
             else:
                 self._metrics = loaded
             self._metrics_mtime = stat.st_mtime
+            self._metrics_stat_sig = stat_sig
         except (OSError, json.JSONDecodeError) as e:
             logger.warning("LivePredictor: cannot read metrics %s: %s", self.metrics_path, e)
             self._metrics = None
