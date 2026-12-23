@@ -274,6 +274,9 @@ class WalkForwardConfig:
     #: every CV fold fits the same tree budget as ``fit_final_model`` rather
     #: than accumulating ``(fold_idx + 1) * catboost_iterations`` trees.
     warm_start_cv: bool = False
+    #: Optional explicit block length for circular block-bootstrap CIs (F15).
+    #: ``None`` auto-selects ``max(horizon, round(n**(1/3)))``.
+    bootstrap_block_length: int | None = None
 
 
 @dataclass
@@ -288,8 +291,10 @@ class FoldReport:
     dir_acc: float
     log_loss: float
     n_pos: int                 # n positives in test fold
-    base_rate: float           # max(P(y=1), P(y=0)) — beat this to be useful
+    base_rate: float           # descriptive test-majority oracle (legacy name)
     train_max_label_end: pd.Timestamp | None = None
+    train_majority_acc: float = float("nan")
+    test_majority_oracle_rate: float = float("nan")
 
 
 def walk_forward_evaluate(
@@ -337,7 +342,10 @@ def walk_forward_evaluate(
             bm, initial_train_bars, test_fold_bars,
         )
         return [], pd.DataFrame(
-            columns=["minute", "label_end", "y_true", "proba", "y_pred", "fold_idx"],
+            columns=[
+                "minute", "label_end", "y_true", "proba", "y_pred",
+                "train_majority_pred", "fold_idx",
+            ],
         )
 
     # Index is positional; meta provides timestamps and label endpoints.
@@ -402,6 +410,8 @@ def walk_forward_evaluate(
         dir_acc = float((y_hat == y_te.values).mean())
         ll = _binary_logloss(y_te.values, proba)
         base = max(float(y_te.mean()), 1.0 - float(y_te.mean()))
+        train_maj_class = 1 if float(y_tr.mean()) >= 0.5 else 0
+        train_maj_acc = float((y_te.values == train_maj_class).mean())
 
         fold_idx = len(folds)
         folds.append(FoldReport(
@@ -417,6 +427,8 @@ def walk_forward_evaluate(
             n_pos=int(y_te.sum()),
             base_rate=base,
             train_max_label_end=pf.train_max_label_end,
+            train_majority_acc=train_maj_acc,
+            test_majority_oracle_rate=base,
         ))
         for offset, row_pos in enumerate(pf.test_idx):
             pred_rows.append({
@@ -425,6 +437,7 @@ def walk_forward_evaluate(
                 "y_true": int(y_te.iloc[offset]),
                 "proba": float(proba[offset]),
                 "y_pred": int(y_hat[offset]),
+                "train_majority_pred": int(train_maj_class),
                 "fold_idx": fold_idx,
             })
         if _warm_start_enabled:
@@ -432,7 +445,10 @@ def walk_forward_evaluate(
 
     if not pred_rows:
         return folds, pd.DataFrame(
-            columns=["minute", "label_end", "y_true", "proba", "y_pred", "fold_idx"],
+            columns=[
+                "minute", "label_end", "y_true", "proba", "y_pred",
+                "train_majority_pred", "fold_idx",
+            ],
         )
     preds_df = pd.DataFrame(pred_rows)
     return folds, preds_df
@@ -454,29 +470,35 @@ def bootstrap_dir_acc_ci(
     n_resamples: int = 1000,
     seed: int = 42,
     alpha: float = 0.05,
+    block_length: int | None = None,
+    horizon: int = 1,
 ) -> tuple[float, float, float]:
-    """95 % bootstrap CI for directional accuracy.
+    """Autocorrelation-aware circular block-bootstrap CI for directional accuracy.
 
-    Same pattern as ``app.prediction.run_prediction`` for the daily
-    model. Returns ``(point_estimate, ci_low, ci_high)``.
+    Defaults to ``block_length=None`` (auto-selected ``max(horizon, round(n**(1/3)))``)
+    so serial dependence and overlapping horizons are respected (Audit F15).
+    Pass ``block_length=1`` explicitly for i.i.d. sensitivity comparisons.
+    Returns ``(point_estimate, ci_low, ci_high)``.
     """
-    n = len(y_true)
-    if n == 0:
-        return float("nan"), float("nan"), float("nan")
-    rng = np.random.default_rng(seed)
-    point = float((y_pred == y_true).mean())
-    # Code-review Perf-medium (2026-05-04): vectorised bootstrap.
-    # Was a Python ``for i in range(n_resamples)`` loop — for n_resamples
-    # 1000 × n=2500 the loop spent most of its time in interpreter
-    # overhead. The vectorised form runs ~15-20× faster on the
-    # walk-forward CV inner loop, which fires once per fold (33-39 folds
-    # at production geometry × 3 symbols).
-    correct = (y_pred == y_true).astype(np.float32)
-    idx = rng.integers(0, n, size=(n_resamples, n))
-    samples = correct[idx].mean(axis=1)
-    lo = float(np.quantile(samples, alpha / 2))
-    hi = float(np.quantile(samples, 1.0 - alpha / 2))
-    return point, lo, hi
+    from app.highfreq.evaluation import (
+        _to_1d_real_float_array,
+        circular_block_bootstrap_mean_ci,
+    )
+
+    yt = _to_1d_real_float_array("y_true", y_true, allow_nan=False)
+    yp = _to_1d_real_float_array("y_pred", y_pred, allow_nan=False)
+    if len(yt) != len(yp):
+        raise ValueError(f"y_true ({len(yt)}) and y_pred ({len(yp)}) must have equal length")
+    correct = (yp == yt).astype(np.float64)
+    ci = circular_block_bootstrap_mean_ci(
+        correct,
+        block_length=block_length,
+        horizon=horizon,
+        n_resamples=n_resamples,
+        seed=seed,
+        alpha=alpha,
+    )
+    return ci.point, ci.ci_low, ci.ci_high
 
 
 def binom_test_p_greater_half(n_correct: int, n_total: int) -> float:
@@ -847,20 +869,36 @@ class TrainingReport:
     calibrator_brier_post: float | None = None
     calibrator_ece_post: float | None = None
     conformal_probability_scale: str | None = None
+    # F15: autocorrelation-aware uncertainty, causal baseline & skill-gate separation
+    dir_acc_ci_method: str = "circular_block_bootstrap"
+    dir_acc_bootstrap_block_length: int | None = None
+    dir_acc_effective_n: float | None = None
+    dir_acc_ci_sensitivity: dict[str, dict[str, float]] | None = None
+    train_majority_acc: float | None = None
+    test_majority_oracle_rate: float | None = None
+    dir_acc_lift_vs_train_majority: float | None = None
+    dir_acc_lift_ci_low: float | None = None
+    dir_acc_lift_ci_high: float | None = None
+    statistical_skill_gate_passed: bool = False
 
     def to_json(self) -> str:
         """JSON-serialise the report. NaN/Inf are emitted as ``null`` so
         the output is RFC-7159 compliant and downstream UI / dashboards
         can parse it without falling back to a permissive parser."""
         def _scrub(o: Any) -> Any:
-            if isinstance(o, float) and (math.isnan(o) or math.isinf(o)):
-                return None
+            if isinstance(o, (float, np.floating)):
+                v = float(o)
+                return None if (math.isnan(v) or math.isinf(v)) else v
+            if isinstance(o, np.integer):
+                return int(o)
+            if isinstance(o, np.bool_):
+                return bool(o)
             if isinstance(o, dict):
-                return {k: _scrub(v) for k, v in o.items()}
+                return {str(k): _scrub(v) for k, v in o.items()}
             if isinstance(o, (list, tuple)):
                 return [_scrub(v) for v in o]
             return o
-        return json.dumps(_scrub(asdict(self)), indent=2, default=str)
+        return json.dumps(_scrub(asdict(self)), indent=2, allow_nan=False, default=str)
 
 
 def _compute_conformal_quantiles(scores: np.ndarray) -> tuple[float, float, int]:
@@ -1053,18 +1091,64 @@ def run_training(
 
     folds, preds = walk_forward_evaluate(X, y, meta, config=cfg)
 
+    dir_acc_bootstrap_block_length: int | None = None
+    dir_acc_effective_n: float | None = None
+    dir_acc_ci_sensitivity: dict[str, dict[str, float]] | None = None
+    train_majority_acc: float | None = None
+    test_majority_oracle_rate: float | None = None
+    dir_acc_lift_vs_train_majority: float | None = None
+    dir_acc_lift_ci_low: float | None = None
+    dir_acc_lift_ci_high: float | None = None
+
     if folds:
+        from app.highfreq.evaluation import (
+            block_length_sensitivity,
+            circular_block_bootstrap_mean_ci,
+            paired_block_bootstrap_diff_ci,
+        )
+
         dir_acc_arr = np.array([f.dir_acc for f in folds])
         ll_arr = np.array([f.log_loss for f in folds])
-        _, ci_lo, ci_hi = bootstrap_dir_acc_ci(
-            preds["y_true"].to_numpy(), preds["y_pred"].to_numpy(),
+        yt_oos = preds["y_true"].to_numpy(dtype=np.int8)
+        yp_oos = preds["y_pred"].to_numpy(dtype=np.int8)
+        correct_oos = (yp_oos == yt_oos).astype(np.float64)
+
+        ci_res = circular_block_bootstrap_mean_ci(
+            correct_oos,
+            block_length=cfg.bootstrap_block_length,
+            horizon=int(cfg.horizon),
             seed=cfg.random_seed,
         )
+        ci_lo = ci_res.ci_low
+        ci_hi = ci_res.ci_high
+        dir_acc_bootstrap_block_length = ci_res.effective_block_length
+        dir_acc_effective_n = ci_res.effective_n
+        sens_raw = block_length_sensitivity(
+            correct_oos,
+            block_lengths=(1, 5, 15, 60),
+            seed=cfg.random_seed,
+        )
+        dir_acc_ci_sensitivity = {str(k): v for k, v in sens_raw.items()}
+
+        test_majority_oracle_rate = float(max(float(yt_oos.mean()), 1.0 - float(yt_oos.mean())))
+        if "train_majority_pred" in preds.columns:
+            tm_oos = preds["train_majority_pred"].to_numpy(dtype=np.int8)
+            tm_correct = (tm_oos == yt_oos).astype(np.float64)
+            train_majority_acc = float(tm_correct.mean())
+            lift_res = paired_block_bootstrap_diff_ci(
+                correct_oos,
+                tm_correct,
+                block_length=ci_res.effective_block_length,
+                horizon=int(cfg.horizon),
+                seed=cfg.random_seed,
+            )
+            dir_acc_lift_vs_train_majority = lift_res.point_diff
+            dir_acc_lift_ci_low = lift_res.ci_low
+            dir_acc_lift_ci_high = lift_res.ci_high
+
         dir_acc_mean = float(dir_acc_arr.mean())
         ll_mean = float(ll_arr.mean())
-        n_correct_total = int(
-            (preds["y_pred"].to_numpy() == preds["y_true"].to_numpy()).sum()
-        )
+        n_correct_total = int((yp_oos == yt_oos).sum())
         n_total = int(len(preds))
         dir_acc_p_value = binom_test_p_greater_half(n_correct_total, n_total)
         try:
@@ -1255,6 +1339,18 @@ def run_training(
         conformal_q_alpha_0_05=conformal_q_alpha_0_05,
         conformal_n_calibration=conformal_n_calibration,
         conformal_probability_scale=conformal_probability_scale,
+        dir_acc_ci_method="circular_block_bootstrap",
+        dir_acc_bootstrap_block_length=dir_acc_bootstrap_block_length,
+        dir_acc_effective_n=dir_acc_effective_n,
+        dir_acc_ci_sensitivity=dir_acc_ci_sensitivity,
+        train_majority_acc=train_majority_acc,
+        test_majority_oracle_rate=test_majority_oracle_rate,
+        dir_acc_lift_vs_train_majority=dir_acc_lift_vs_train_majority,
+        dir_acc_lift_ci_low=dir_acc_lift_ci_low,
+        dir_acc_lift_ci_high=dir_acc_lift_ci_high,
+        statistical_skill_gate_passed=(
+            not math.isnan(ci_lo) and ci_lo > 0.5
+        ),
         folds=[asdict(f) for f in folds],
         low_directional_skill=(math.isnan(ci_lo) or ci_lo <= 0.5),
         weights_path=weights_path,

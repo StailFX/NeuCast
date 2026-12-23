@@ -43,6 +43,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import threading
 import time
@@ -311,17 +312,46 @@ class LivePredictor:
         return pairs
 
     def is_calibrated(self) -> bool:
-        """``True`` when the latest bootstrap CI clears the threshold."""
+        """Backward-compatible statistical directional-skill gate.
+
+        Note (Audit F15): this checks the statistical skill CI lower bound
+        (``dir_acc_ci_low > 0.5``), NOT probability calibration quality.
+        Prefer :meth:`has_statistical_skill` for the skill gate and
+        :meth:`calibration_quality` for Brier/ECE/calibrator diagnostics.
+        """
+        return self.has_statistical_skill()
+
+    def has_statistical_skill(self) -> bool:
+        """True iff the model's OOS directional accuracy CI lower bound clears 0.5."""
         self._maybe_reload_metrics()
         if self._metrics is None:
             return False
         ci_low = self._metrics.get("dir_acc_ci_low")
-        if ci_low is None:
+        if ci_low is None or isinstance(ci_low, (bool, np.bool_)):
             return False
         try:
-            return float(ci_low) > CALIBRATED_DIR_ACC_THRESHOLD
+            v = float(ci_low)
+            return math.isfinite(v) and v > CALIBRATED_DIR_ACC_THRESHOLD
         except (TypeError, ValueError):
             return False
+
+    def calibration_quality(self) -> dict[str, Any]:
+        """Return probability calibration diagnostics strictly separated from
+        the statistical directional-skill CI gate (Audit F15)."""
+        self._maybe_reload_model()
+        self._maybe_reload_metrics()
+        m = self._metrics or {}
+        return {
+            "has_calibrator": self._calibrator is not None,
+            "calibrator_brier": m.get("calibrator_brier"),
+            "calibrator_ece": m.get("calibrator_ece"),
+            "calibrator_brier_post": m.get("calibrator_brier_post"),
+            "calibrator_ece_post": m.get("calibrator_ece_post"),
+            "conformal_probability_scale": m.get("conformal_probability_scale"),
+            "statistical_skill_gate_passed": self.has_statistical_skill(),
+            "dir_acc_ci_method": m.get("dir_acc_ci_method"),
+            "dir_acc_bootstrap_block_length": m.get("dir_acc_bootstrap_block_length"),
+        }
 
     def feature_set(self) -> str:
         """Feature pipeline the model was trained with.
@@ -567,6 +597,7 @@ class LivePredictor:
                 )
             self._model = None
             self._weights_mtime = None
+            self._calibrator = None
             return
         except OSError as e:
             logger.warning("LivePredictor: stat() failed on %s: %s", self.weights_path, e)
@@ -640,7 +671,16 @@ class LivePredictor:
             return
         try:
             with open(self.metrics_path) as f:
-                self._metrics = json.load(f)
+                loaded = json.load(f)
+            if not isinstance(loaded, dict):
+                logger.warning(
+                    "LivePredictor: metrics %s is not a JSON object (got %s)",
+                    self.metrics_path,
+                    type(loaded).__name__,
+                )
+                self._metrics = None
+            else:
+                self._metrics = loaded
             self._metrics_mtime = stat.st_mtime
         except (OSError, json.JSONDecodeError) as e:
             logger.warning("LivePredictor: cannot read metrics %s: %s", self.metrics_path, e)

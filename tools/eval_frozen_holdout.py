@@ -101,17 +101,33 @@ class HoldoutReport:
     feature_set: str = "microstructure"
     n_warmup_bars: int = 0
     calibrated: bool = False
+    # F15: autocorrelation-aware uncertainty & calibration diagnostics
+    dir_acc_ci_method: str = "circular_block_bootstrap"
+    dir_acc_bootstrap_block_length: int | None = None
+    dir_acc_effective_n: float | None = None
+    dir_acc_ci_sensitivity: dict[str, dict[str, float]] | None = None
+    balanced_accuracy: float | None = None
+    brier_score: float | None = None
+    ece: float | None = None
+    test_majority_oracle_rate: float | None = None
 
     def to_json(self) -> str:
+        import numpy as np
+
         def _scrub(o: Any) -> Any:
-            if isinstance(o, float) and (math.isnan(o) or math.isinf(o)):
-                return None
+            if isinstance(o, (float, np.floating)):
+                v = float(o)
+                return None if (math.isnan(v) or math.isinf(v)) else v
+            if isinstance(o, np.integer):
+                return int(o)
+            if isinstance(o, np.bool_):
+                return bool(o)
             if isinstance(o, dict):
-                return {k: _scrub(v) for k, v in o.items()}
+                return {str(k): _scrub(v) for k, v in o.items()}
             if isinstance(o, (list, tuple)):
                 return [_scrub(v) for v in o]
             return o
-        return json.dumps(_scrub(asdict(self)), indent=2, default=str)
+        return json.dumps(_scrub(asdict(self)), indent=2, allow_nan=False, default=str)
 
 
 def _read_metrics_json(metrics_path: Path) -> dict[str, Any]:
@@ -181,13 +197,17 @@ def evaluate_holdout_seconds(
     """
     import numpy as np
     import pandas as pd
+    from app.highfreq.evaluation import (
+        _to_1d_real_float_array,
+        block_length_sensitivity,
+        circular_block_bootstrap_mean_ci,
+        compute_classification_metrics,
+    )
     from app.highfreq.feature_pipeline import NEUTRAL_BAND_BPS, aggregate_to_minute
     from app.highfreq.temporal_splits import split_holdout_by_label_end, to_utc_timestamp
     from app.highfreq.trainer import (
-        _binary_logloss,
         _make_supervised_for_feature_set,
         binom_test_p_greater_half,
-        bootstrap_dir_acc_ci,
     )
 
     started = time.monotonic()
@@ -310,23 +330,54 @@ def evaluate_holdout_seconds(
             meta_eval,
         )
 
-    proba = model.predict_proba(X_eval.to_numpy())
+    proba = np.asarray(model.predict_proba(X_eval.to_numpy()))
     if proba.ndim == 2 and proba.shape[1] >= 2:
-        p_up = np.asarray(proba[:, 1], dtype=float)
+        p_up = _to_1d_real_float_array("model.predict_proba", proba[:, 1], allow_nan=True)
+    elif proba.ndim == 1:
+        p_up = _to_1d_real_float_array("model.predict_proba", proba, allow_nan=True)
     else:
-        p_up = np.asarray(proba, dtype=float).ravel()
+        raise ValueError(f"model.predict_proba returned unsupported shape {proba.shape}")
+
+    finite_raw = np.isfinite(p_up)
+    if np.any(finite_raw & ((p_up < 0.0) | (p_up > 1.0))):
+        raise ValueError("model.predict_proba returned probabilities outside [0.0, 1.0]")
 
     if calibrator is not None:
         from app.highfreq.calibration import apply_calibrator
-        p_up = apply_calibrator(calibrator, p_up)
+        if finite_raw.all():
+            p_up = _to_1d_real_float_array(
+                "calibrator output", apply_calibrator(calibrator, p_up), allow_nan=True,
+            )
+        else:
+            p_cal = np.full_like(p_up, np.nan)
+            if finite_raw.any():
+                p_cal[finite_raw] = _to_1d_real_float_array(
+                    "calibrator output",
+                    apply_calibrator(calibrator, p_up[finite_raw]),
+                    allow_nan=True,
+                )
+            p_up = p_cal
 
-    y_pred = (p_up >= 0.5).astype(np.int8)
+    finite_p = np.isfinite(p_up)
+    if np.any(finite_p & ((p_up < 0.0) | (p_up > 1.0))):
+        raise ValueError("calibrated probabilities outside [0.0, 1.0]")
+
+    y_pred = np.where(finite_p, (p_up >= 0.5).astype(np.int8), -1).astype(np.int8)
     y_true = y_eval.to_numpy().astype(np.int8)
-    n_correct = int((y_pred == y_true).sum())
-    ll = _binary_logloss(y_true, p_up)
-    point, ci_lo, ci_hi = bootstrap_dir_acc_ci(y_true, y_pred)
-    p_value = binom_test_p_greater_half(n_correct, len(y_true))
-    base_rate = float(max(y_true.mean(), 1.0 - y_true.mean()))
+    covered = (y_pred == 0) | (y_pred == 1)
+    cls_metrics = compute_classification_metrics(y_true, p_up, y_pred=y_pred)
+    correct_arr = (y_pred[covered] == y_true[covered]).astype(np.float64)
+    n_covered = int(covered.sum())
+    n_correct = int(correct_arr.sum()) if n_covered > 0 else 0
+    ll = cls_metrics.log_loss if n_covered > 0 else float("nan")
+    ci_res = circular_block_bootstrap_mean_ci(
+        correct_arr, horizon=int(horizon),
+    )
+    sens_raw = block_length_sensitivity(
+        correct_arr, block_lengths=(1, 5, 15, 60),
+    )
+    p_value = binom_test_p_greater_half(n_correct, n_covered)
+    base_rate = cls_metrics.test_majority_oracle_rate
 
     report = HoldoutReport(
         symbol=symbol,
@@ -340,9 +391,9 @@ def evaluate_holdout_seconds(
         n_minutes_after_neutral_drop=n_eligible,
         n_eligible=n_eligible,
         base_rate=base_rate,
-        dir_acc=point,
-        dir_acc_ci_low=ci_lo,
-        dir_acc_ci_high=ci_hi,
+        dir_acc=ci_res.point,
+        dir_acc_ci_low=ci_res.ci_low,
+        dir_acc_ci_high=ci_res.ci_high,
         dir_acc_p_value=p_value,
         log_loss=ll,
         elapsed_seconds=time.monotonic() - started,
@@ -351,6 +402,14 @@ def evaluate_holdout_seconds(
         feature_set=feature_set,
         n_warmup_bars=n_warmup_bars,
         calibrated=calibrator is not None,
+        dir_acc_ci_method=ci_res.method,
+        dir_acc_bootstrap_block_length=ci_res.effective_block_length,
+        dir_acc_effective_n=ci_res.effective_n,
+        dir_acc_ci_sensitivity={str(k): v for k, v in sens_raw.items()},
+        balanced_accuracy=cls_metrics.balanced_accuracy,
+        brier_score=cls_metrics.brier_score,
+        ece=cls_metrics.ece,
+        test_majority_oracle_rate=cls_metrics.test_majority_oracle_rate,
     )
     return report, X_eval, meta_eval
 
