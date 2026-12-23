@@ -64,10 +64,19 @@ positions in the middle of a bar).
 from __future__ import annotations
 
 import logging
+import math
 from dataclasses import dataclass, field, asdict
 from datetime import datetime, timezone
 from enum import Enum
 from typing import Any, Literal, Optional
+
+import numpy as np
+
+from app.highfreq.fee_policy import (
+    FeePolicy,
+    default_fee_policy,
+    get_fee_policy,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -127,23 +136,20 @@ class PaperTraderConfig:
     vol_scale_min: float = 0.25
     vol_scale_max: float = 4.0
 
-    #: Maker fee per side in basis points. Default 7.5 bp = Binance
-    #: Spot standard tier with BNB-paid discount.  Override via the
-    #: ``venue`` field below for the futures venue (2 bp/side, set
-    #: automatically) or by passing the field explicitly for a custom
-    #: fee model.
-    maker_fee_bps_per_side: float = 7.5
+    #: Maker fee per side in basis points. ``None`` resolves from
+    #: ``fee_policy_id`` or :func:`app.highfreq.fee_policy.default_fee_policy`
+    #: (7.5 bp for spot, 2.0 bp for futures).
+    maker_fee_bps_per_side: float = None  # type: ignore[assignment]
 
     #: Trading venue (release S phase 3). ``"spot"`` = Binance Spot
     #: (default, preserves backward compat); ``"futures"`` = Binance
-    #: USDM Perpetual Futures. The ``__post_init__`` below auto-tunes
-    #: ``maker_fee_bps_per_side`` to the venue's fee tier when the
-    #: caller hasn't passed an explicit override:
-    #:   spot    → 7.5 bp/side  (standard + BNB discount)
-    #:   futures → 2.0 bp/side  (USDM maker, no volume-tier requirement)
-    #: Round-trip cost on futures is therefore 4 bp vs spot 15 bp —
-    #: the structural difference that motivates ADR-019.
+    #: USDM Perpetual Futures.
     venue: str = "spot"
+
+    #: Optional named :class:`~app.highfreq.fee_policy.FeePolicy` id
+    #: (e.g. ``"binance_spot_vip5"``). When supplied, synchronises
+    #: ``maker_fee_bps_per_side`` with the canonical policy registry.
+    fee_policy_id: Optional[str] = None
 
     #: Refuse to open new positions when the model isn't statistically
     #: calibrated (``dir_acc_ci_low <= 0.5``). UX wise this is the
@@ -154,24 +160,85 @@ class PaperTraderConfig:
     require_calibrated: bool = True
 
     def __post_init__(self) -> None:  # noqa: D401
-        """Validate ``venue`` and auto-tune ``maker_fee_bps_per_side``
-        if the caller didn't pass an explicit override.
-
-        We use a sentinel rather than ``replace=`` semantics: if
-        ``maker_fee_bps_per_side`` is at its default 7.5 AND ``venue``
-        is ``"futures"``, we reset to 2.0. A caller who explicitly
-        passes ``maker_fee_bps_per_side=2.0`` (or anything else) on a
-        futures config keeps that value.
+        """Validate ``venue`` / ``fee_policy_id`` and auto-tune
+        ``maker_fee_bps_per_side`` from :mod:`app.highfreq.fee_policy`
+        when the caller hasn't passed an explicit override.
         """
         if self.venue not in ("spot", "futures"):
             raise ValueError(
                 f"venue must be 'spot' or 'futures', got {self.venue!r}"
             )
-        # We can't reassign a frozen-dataclass field directly; use
-        # object.__setattr__ as is the documented pattern for
-        # post-init mutation on frozen dataclasses.
-        if self.venue == "futures" and self.maker_fee_bps_per_side == 7.5:
-            object.__setattr__(self, "maker_fee_bps_per_side", 2.0)
+        policy: FeePolicy
+        if self.fee_policy_id is not None:
+            policy = get_fee_policy(self.fee_policy_id)
+            if policy.venue != self.venue and policy.policy_id != "frictionless_reference":
+                raise ValueError(
+                    f"fee_policy_id={self.fee_policy_id!r} targets venue "
+                    f"{policy.venue!r}, incompatible with venue={self.venue!r}"
+                )
+        else:
+            policy = default_fee_policy(self.venue)
+
+        if self.maker_fee_bps_per_side is None:
+            fee_val = float(policy.maker_fee_bps)
+        else:
+            if isinstance(self.maker_fee_bps_per_side, (bool, np.bool_)):
+                raise ValueError(
+                    f"maker_fee_bps_per_side must be numeric, got bool {self.maker_fee_bps_per_side!r}"
+                )
+            try:
+                fee_val = float(self.maker_fee_bps_per_side)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(
+                    f"maker_fee_bps_per_side must be numeric, got {self.maker_fee_bps_per_side!r}"
+                ) from exc
+            if not math.isfinite(fee_val):
+                raise ValueError(
+                    f"maker_fee_bps_per_side must be finite, got {self.maker_fee_bps_per_side!r}"
+                )
+
+        if fee_val < 0.0:
+            raise ValueError(
+                f"maker_fee_bps_per_side={fee_val!r} is negative (rebate); PaperTrader "
+                "does not model negative maker rebates (fee_per_side floors negative fees "
+                "at 0.0). Use app.highfreq.fee_tiers or app.highfreq.execution_simulator "
+                "for rebate analysis."
+            )
+        object.__setattr__(self, "maker_fee_bps_per_side", fee_val)
+
+    def fee_policy(self) -> FeePolicy:
+        """Return the active versioned :class:`FeePolicy` for this config."""
+        if self.fee_policy_id is not None:
+            base = get_fee_policy(self.fee_policy_id)
+            if self.maker_fee_bps_per_side == base.maker_fee_bps and base.venue == self.venue:
+                return base
+            if self.maker_fee_bps_per_side == base.maker_fee_bps:
+                return FeePolicy(
+                    policy_id=base.policy_id,
+                    venue=self.venue,  # type: ignore[arg-type]
+                    maker_fee_bps=float(base.maker_fee_bps),
+                    taker_fee_bps=float(base.taker_fee_bps),
+                    version=base.version,
+                    description=base.description,
+                    is_historical_assumption=base.is_historical_assumption,
+                )
+            return FeePolicy(
+                policy_id=f"{base.policy_id}_override",
+                venue=self.venue,  # type: ignore[arg-type]
+                maker_fee_bps=float(self.maker_fee_bps_per_side),
+                taker_fee_bps=float(base.taker_fee_bps),
+                description=f"Custom maker override on {base.policy_id}.",
+            )
+        base = default_fee_policy(self.venue)
+        if self.maker_fee_bps_per_side == base.maker_fee_bps:
+            return base
+        return FeePolicy(
+            policy_id=f"custom_{self.venue}",
+            venue=self.venue,  # type: ignore[arg-type]
+            maker_fee_bps=float(self.maker_fee_bps_per_side),
+            taker_fee_bps=float(base.taker_fee_bps),
+            description=f"Custom maker override on default {self.venue} policy.",
+        )
 
 
 @dataclass(frozen=True)

@@ -57,15 +57,17 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass
 from typing import Any
 
+from app.highfreq.fee_policy import FEE_POLICIES
 
-# Tier_name → fee_bps_per_side. Negative = rebate (exchange pays you).
-# Order of insertion matters: rendering surfaces use this order so
-# "from worst to best".
+
+# Tier_name → fee_bps_per_side, sourced from the canonical FeePolicy registry.
+# Negative = rebate (exchange pays you). Order of insertion matters: rendering
+# surfaces use this order ("from worst to best").
 FEE_TIERS: dict[str, float] = {
-    "retail":    7.5,
-    "vip5":      1.0,
-    "vip9":      0.0,
-    "mm_rebate": -0.4,
+    "retail":    FEE_POLICIES["binance_spot_retail_bnb"].maker_fee_bps,
+    "vip5":      FEE_POLICIES["binance_spot_vip5"].maker_fee_bps,
+    "vip9":      FEE_POLICIES["binance_spot_vip9"].maker_fee_bps,
+    "mm_rebate": FEE_POLICIES["binance_spot_mm_rebate"].maker_fee_bps,
 }
 
 
