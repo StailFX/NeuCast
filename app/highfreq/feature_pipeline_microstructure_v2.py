@@ -143,41 +143,77 @@ def build_microstructure_v2_features(df_minutes: pd.DataFrame) -> pd.DataFrame:
 
 def build_latest_inference_bar_microstructure_v2(
     df_seconds: pd.DataFrame,
+    *,
+    bar_minutes: int = 1,
+    as_of: pd.Timestamp | object | None = None,
+    max_staleness_bars: int | None = 0,
 ) -> tuple[pd.Series, float] | None:
     """Live-inference helper paralleling
     :func:`feature_pipeline.build_latest_inference_bar` but emitting
     the 22-col v2 vector.
 
-    Aggregates seconds → 1-min bars (drops in-flight current bar),
+    Aggregates seconds → ``bar_minutes`` bars (drops in-flight current bar),
     requires ≥ 4 complete bars so lag1 + 3-bar rolling are defined
     on the latest row, returns ``(features, close_microprice)`` for
     the most recent COMPLETE bar.
     """
     from app.highfreq.feature_pipeline import (
-        aggregate_to_minute, MIN_SECONDS_PER_MINUTE,
+        _attach_bar_metadata,
+        _ensure_single_symbol,
+        _to_utc_datetime,
+        _valid_positive_close,
+        _validate_bar_minutes,
+        _validate_max_staleness_bars,
+        aggregate_to_minute,
+        is_latest_bar_fresh,
+        resolve_inference_cutoff,
     )
+
+    _validate_max_staleness_bars(max_staleness_bars)
+    bm = _validate_bar_minutes(bar_minutes)
 
     if df_seconds.empty:
         return None
     df = df_seconds.copy()
-    df["ts"] = pd.to_datetime(df["ts"], utc=True)
-    if df["ts"].empty:
+    df["ts"] = _to_utc_datetime(df["ts"])
+    cutoff_floor = resolve_inference_cutoff(
+        df["ts"], bar_minutes=bm, as_of=as_of,
+    )
+    if cutoff_floor is None:
         return None
 
-    # Drop the in-flight bar (mirrors v1 helper).
-    now_floor = df["ts"].max().floor("1min")
-    df = df.loc[df["ts"] < now_floor].copy()
+    df = df.loc[df["ts"] < cutoff_floor].copy()
     if df.empty:
         return None
 
-    minute_df = aggregate_to_minute(df, bar_minutes=1)
+    minute_df = aggregate_to_minute(df, bar_minutes=bm)
+    if minute_df.empty:
+        return None
+    _ensure_single_symbol(
+        minute_df, context="build_latest_inference_bar_microstructure_v2",
+    )
     # Need ≥ 4 bars so the 3-bar rolling + lag1 are well-defined for
     # the latest row.
     if len(minute_df) < 4:
         return None
 
+    last_bar_open = minute_df.iloc[-1]["minute"]
+    if as_of is not None and not is_latest_bar_fresh(
+        last_bar_open,
+        cutoff_floor=cutoff_floor,
+        bar_minutes=bm,
+        max_staleness_bars=max_staleness_bars,
+    ):
+        return None
+
+    last_close = _valid_positive_close(minute_df.iloc[-1]["microprice_close"])
+    if last_close is None:
+        return None
+
     feats = build_microstructure_v2_features(minute_df)
     if feats.empty:
         return None
-    last_close = float(minute_df.iloc[-1]["microprice_close"])
-    return feats.iloc[-1], last_close
+    row = _attach_bar_metadata(
+        feats.iloc[-1], bar_open=last_bar_open, bar_minutes=bm,
+    )
+    return row, last_close

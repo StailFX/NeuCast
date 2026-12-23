@@ -391,8 +391,14 @@ def test_process_one_tick_strong_signal_opens_position_no_trade_yet():
 def test_process_one_tick_closes_open_position_and_writes_trade():
     """T=35: open. T=36 (one minute later): close on time-stop → trade
     returned + INSERT executed + new id returned."""
-    rows = _seconds_frame(n_minutes=3).to_dict(orient="records")
-    pool = _mock_pool_returning(rows)
+    rows_t35 = _seconds_frame(
+        n_minutes=3, start="2026-04-26 12:32:00",
+    ).to_dict(orient="records")
+    rows_t36 = _seconds_frame(
+        n_minutes=3, start="2026-04-26 12:33:00",
+    ).to_dict(orient="records")
+    pool = _mock_pool_returning(rows_t35)
+    conn_mock = pool.acquire.return_value.__aenter__.return_value
     predictor = _StubPredictor(has_model=True, prob_up=0.85)
     trader = PaperTrader("BTCUSDT")
 
@@ -403,7 +409,8 @@ def test_process_one_tick_closes_open_position_and_writes_trade():
     ))
     assert trader.state.open_position is not None
 
-    # Bar 2: should close on time-stop (elapsed = 1 minute = horizon).
+    # Bar 2: minute 35 arrives; should close on time-stop (elapsed = 1 minute = horizon).
+    conn_mock.fetch = AsyncMock(return_value=rows_t36)
     out = asyncio.run(process_one_tick(
         pool=pool, predictor=predictor, trader=trader,
         symbol="BTCUSDT", now=_ts(minute=36),
@@ -413,7 +420,6 @@ def test_process_one_tick_closes_open_position_and_writes_trade():
     assert out.exit_reason == "time_stop"
 
     # write_paper_trade was awaited.
-    conn_mock = pool.acquire.return_value.__aenter__.return_value
     assert conn_mock.fetchval.await_count == 1
 
 

@@ -106,7 +106,10 @@ def build_futures_basis_block(
     futures ingest gaps. All values are guaranteed finite (no
     NaN/Inf leak into CatBoost).
     """
-    from app.highfreq.feature_pipeline import aggregate_to_minute
+    from app.highfreq.feature_pipeline import (
+        _to_utc_datetime,
+        aggregate_to_minute,
+    )
 
     n = len(spot_minute_df)
     if n == 0:
@@ -125,9 +128,15 @@ def build_futures_basis_block(
     if fut_min.empty:
         return _zero_filled_futures_block(n)
 
-    # Per-minute funding & mark_price (mean across the bar's seconds).
+    # Per-minute funding & mark_price (mean across unique 1s buckets).
     fut_extra = futures_seconds_df.copy()
-    fut_extra["minute"] = fut_extra["ts"].dt.floor(f"{bar_minutes}min")
+    fut_extra["ts"] = _to_utc_datetime(fut_extra["ts"])
+    fut_extra = fut_extra.dropna(subset=["ts"]).sort_values("ts", kind="mergesort")
+    fut_extra["_ts_sec"] = fut_extra["ts"].dt.floor("1s")
+    fut_extra = fut_extra.drop_duplicates(
+        subset=["symbol", "_ts_sec"], keep="last",
+    ).drop(columns=["_ts_sec"])
+    fut_extra["minute"] = fut_extra["ts"].dt.floor(f"{int(bar_minutes)}min")
     extra_agg = fut_extra.groupby(["symbol", "minute"]).agg(
         funding_rate_mean=("funding_rate", "mean"),
         mark_price_mean=("mark_price", "mean"),
@@ -229,53 +238,87 @@ def build_microstructure_v3_features(
 def build_latest_inference_bar_microstructure_v3(
     df_seconds: pd.DataFrame,
     futures_df_seconds: pd.DataFrame | None,
+    *,
+    bar_minutes: int = 1,
+    as_of: pd.Timestamp | object | None = None,
+    max_staleness_bars: int | None = 0,
 ) -> tuple[pd.Series, float] | None:
     """Live-inference helper for ``microstructure_v3`` (T.23.b).
 
     Same contract as :func:`feature_pipeline.build_latest_inference_bar`
-    but emits the 23-col v3 vector. Caller is responsible for fetching
-    BOTH the spot seconds (``df_seconds``) and the matching futures
-    seconds (``futures_df_seconds``) over the same wall-clock window
-    — both go through ``aggregate_to_minute`` so the per-minute bars
-    align by ``minute`` floor.
-
-    Cold-start safe: if ``futures_df_seconds`` is None / empty (e.g.
-    the futures ingest is down), the 5 futures cols zero-fill and
-    the model still scores. The caller should still log this as an
-    operational concern via the ``LivePredictor`` status block.
-
-    Returns
-    -------
-    (features, close_microprice) for the most recent COMPLETE 1-min
-    bar; or ``None`` if there isn't enough recent data on the spot
-    side to build a complete bar (we never fail-open on the spot
-    side because spot is the actual prediction target).
+    but emits the 23-col v3 vector. Clips both spot and futures frames at
+    ``cutoff_floor`` so in-flight ticks on either venue never leak into the
+    completed bar.
     """
-    from app.highfreq.feature_pipeline import aggregate_to_minute
+    from app.highfreq.feature_pipeline import (
+        _attach_bar_metadata,
+        _ensure_single_symbol,
+        _to_utc_datetime,
+        _valid_positive_close,
+        _validate_bar_minutes,
+        _validate_max_staleness_bars,
+        aggregate_to_minute,
+        is_latest_bar_fresh,
+        resolve_inference_cutoff,
+    )
+
+    _validate_max_staleness_bars(max_staleness_bars)
+    bm = _validate_bar_minutes(bar_minutes)
 
     if df_seconds.empty:
         return None
     df = df_seconds.copy()
-    df["ts"] = pd.to_datetime(df["ts"], utc=True)
-    if df["ts"].empty:
+    df["ts"] = _to_utc_datetime(df["ts"])
+    cutoff_floor = resolve_inference_cutoff(
+        df["ts"], bar_minutes=bm, as_of=as_of,
+    )
+    if cutoff_floor is None:
         return None
 
-    # Drop in-flight current bar (mirrors v1/v2).
-    now_floor = df["ts"].max().floor("1min")
-    df = df.loc[df["ts"] < now_floor].copy()
+    df = df.loc[df["ts"] < cutoff_floor].copy()
     if df.empty:
         return None
 
-    minute_df = aggregate_to_minute(df, bar_minutes=1)
+    minute_df = aggregate_to_minute(df, bar_minutes=bm)
     if minute_df.empty:
         return None
+    _ensure_single_symbol(
+        minute_df, context="build_latest_inference_bar_microstructure_v3",
+    )
+
+    last_bar_open = minute_df.iloc[-1]["minute"]
+    if as_of is not None and not is_latest_bar_fresh(
+        last_bar_open,
+        cutoff_floor=cutoff_floor,
+        bar_minutes=bm,
+        max_staleness_bars=max_staleness_bars,
+    ):
+        return None
+
+    last_close = _valid_positive_close(minute_df.iloc[-1]["microprice_close"])
+    if last_close is None:
+        return None
+
+    clipped_futures: pd.DataFrame | None = None
+    if (
+        futures_df_seconds is not None
+        and not futures_df_seconds.empty
+        and "ts" in futures_df_seconds.columns
+    ):
+        fut = futures_df_seconds.copy()
+        fut["ts"] = _to_utc_datetime(fut["ts"])
+        fut = fut.loc[fut["ts"] < cutoff_floor].copy()
+        if not fut.empty:
+            clipped_futures = fut
 
     feats = build_microstructure_v3_features(
         minute_df,
-        futures_seconds_df=futures_df_seconds,
-        bar_minutes=1,
+        futures_seconds_df=clipped_futures,
+        bar_minutes=bm,
     )
     if feats.empty:
         return None
-    last_close = float(minute_df.iloc[-1]["microprice_close"])
-    return feats.iloc[-1], last_close
+    row = _attach_bar_metadata(
+        feats.iloc[-1], bar_open=last_bar_open, bar_minutes=bm,
+    )
+    return row, last_close

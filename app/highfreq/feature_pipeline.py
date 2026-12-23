@@ -34,6 +34,7 @@ to reason about. Ingest is in ``aggregator``, training-loop logic is in
 """
 from __future__ import annotations
 
+from datetime import datetime
 import logging
 
 import numpy as np
@@ -130,18 +131,29 @@ def aggregate_to_minute(df_seconds: pd.DataFrame, *,
         fewer than ``bar_minutes × MIN_SECONDS_PER_MINUTE`` covered
         seconds are dropped (logged at INFO).
     """
-    if not pd.api.types.is_integer(bar_minutes) or bar_minutes <= 0:
-        raise ValueError(f"bar_minutes must be a positive integer, got {bar_minutes}")
+    bm = _validate_bar_minutes(bar_minutes)
+
     if df_seconds.empty:
         return df_seconds.copy()
 
     df = df_seconds.copy()
-    df["ts"] = pd.to_datetime(df["ts"], utc=True)
-    df["minute"] = df["ts"].dt.floor(f"{int(bar_minutes)}min")
+    df["ts"] = _to_utc_datetime(df["ts"])
+    df = df.dropna(subset=["ts"])
+    if df.empty:
+        return df_seconds.iloc[0:0].copy()
 
-    # Aggregate. ``microprice_open`` and ``microprice_close`` are picked
-    # by event-time order — sort_values enforces that within each group.
-    df = df.sort_values("ts")
+    # Deduplicate per (symbol, 1-second bucket) before aggregating so repeated
+    # timestamps or sub-second ticks in the same second cannot inflate
+    # coverage (`seconds_observed`) or double-count sums (`ofi_sum`,
+    # `trade_imb_sum`, `n_updates_sum`). Stable sort preserves input order so
+    # `keep="last"` selects the latest row for each second.
+    df = df.sort_values("ts", kind="mergesort")
+    df["_ts_sec"] = df["ts"].dt.floor("1s")
+    df = df.drop_duplicates(subset=["symbol", "_ts_sec"], keep="last").drop(
+        columns=["_ts_sec"],
+    )
+    df["minute"] = df["ts"].dt.floor(f"{bm}min")
+
     # Serving uses the last available price. Labels also require a price
     # on the final observed tick, which GroupBy.last would skip if null.
     df["price_observed"] = df["microprice"].notna()
@@ -528,102 +540,254 @@ def select_supervised_rows(
 # ────────────────────────────────────────────────────────────────────────────
 
 
-def build_latest_feature_row(df_seconds: pd.DataFrame) -> pd.Series | None:
+# Number of COMPLETE bars each feature family needs in live serving so that
+# rolling / recursive indicators match offline training parity.
+LOOKBACK_COMPLETE_BARS_BY_FEATURE_SET: dict[str, int] = {
+    "microstructure": 2,
+    "joint": 2,
+    "microstructure_v2": 5,   # >=4 complete bars for lag1 + 3-bar rolling
+    "microstructure_v3": 3,   # >=2 complete bars for basis_change_bps diff
+    "cross_asset": 5,         # >=4 complete bars for lag1/2/3 + cross-asset join
+    "long_horizon": 60,       # 51 bars for vol_pct_rank_50 + EMA(20)/RSI(14) convergence
+}
+
+
+def _validate_bar_minutes(bar_minutes: object) -> int:
+    if not pd.api.types.is_integer(bar_minutes) or int(bar_minutes) < 1:
+        raise ValueError(
+            f"bar_minutes must be a positive integer, got {bar_minutes!r}"
+        )
+    return int(bar_minutes)
+
+
+def _to_utc_datetime(series: pd.Series) -> pd.Series:
+    """Parse datetimes, Timestamps, and mixed ISO-8601 strings into UTC."""
+    try:
+        return pd.to_datetime(series, utc=True, format="ISO8601")
+    except (ValueError, TypeError):
+        return pd.to_datetime(series, utc=True)
+
+
+def _valid_positive_close(raw: object) -> float | None:
+    """Coerce a raw microprice_close scalar to a finite positive float, or None."""
+    if raw is None or pd.isna(raw):
+        return None
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return None
+    if not np.isfinite(val) or val <= 0.0:
+        return None
+    return val
+
+
+def _ensure_single_symbol(minute_df: pd.DataFrame, *, context: str) -> None:
+    """Reject multi-symbol frames in single-symbol live-inference helpers so
+    cross-symbol row counts cannot bypass warmup length gates."""
+    if "symbol" in minute_df.columns and minute_df["symbol"].nunique(dropna=False) > 1:
+        syms = sorted(map(str, minute_df["symbol"].unique()))
+        raise ValueError(
+            f"{context}: expected single-symbol input, got multiple symbols {syms}"
+        )
+
+
+def required_lookback_seconds(
+    feature_set: str,
+    bar_minutes: int = 1,
+    *,
+    min_seconds: int = 180,
+) -> int:
+    """Minimum seconds lookback to query for live serving of ``feature_set``.
+
+    Adds one full bar of headroom for the in-flight bar that gets clipped at
+    ``cutoff_floor``, plus 60 s of boundary / ingest grace margin.
+    """
+    bm = _validate_bar_minutes(bar_minutes)
+    if not pd.api.types.is_integer(min_seconds) or int(min_seconds) < 0:
+        raise ValueError(
+            f"min_seconds must be a non-negative integer, got {min_seconds!r}"
+        )
+    fs = str(feature_set or "microstructure").strip().lower()
+    complete_bars = LOOKBACK_COMPLETE_BARS_BY_FEATURE_SET.get(fs, 2)
+    return max(int(min_seconds), (complete_bars + 1) * bm * 60 + 60)
+
+
+def _validate_max_staleness_bars(max_staleness_bars: object) -> int | None:
+    if max_staleness_bars is None:
+        return None
+    if not pd.api.types.is_integer(max_staleness_bars) or int(max_staleness_bars) < 0:
+        raise ValueError(
+            "max_staleness_bars must be a non-negative integer or None, "
+            f"got {max_staleness_bars!r}"
+        )
+    return int(max_staleness_bars)
+
+
+def resolve_inference_cutoff(
+    ts_series: pd.Series,
+    *,
+    bar_minutes: int = 1,
+    as_of: pd.Timestamp | datetime | None = None,
+) -> pd.Timestamp | None:
+    """Return the UTC bar-start boundary ``cutoff_floor`` for live inference.
+
+    Rows with ``ts < cutoff_floor`` belong to completed bars; rows with
+    ``ts >= cutoff_floor`` belong to the in-flight bar and are excluded.
+
+    When ``as_of`` is supplied, ``cutoff_floor = floor(utc(as_of), bar_freq)``
+    so a just-closed bar is retained even before the first tick of the new bar
+    arrives. When ``as_of`` is ``None`` (legacy call sites), falls back to
+    ``ts_series.max().floor(bar_freq)``.
+    """
+    bm = _validate_bar_minutes(bar_minutes)
+    valid_ts = _to_utc_datetime(ts_series).dropna()
+    if valid_ts.empty:
+        return None
+
+    bar_freq = f"{bm}min"
+    if as_of is not None:
+        as_of_ts = pd.Timestamp(as_of)
+        if pd.isna(as_of_ts):
+            raise ValueError(f"as_of must be a valid timestamp, got {as_of!r}")
+        if as_of_ts.tzinfo is None:
+            as_of_ts = as_of_ts.tz_localize("UTC")
+        else:
+            as_of_ts = as_of_ts.tz_convert("UTC")
+        return as_of_ts.floor(bar_freq)
+    return valid_ts.max().floor(bar_freq)
+
+
+def is_latest_bar_fresh(
+    latest_bar_open: pd.Timestamp | datetime,
+    *,
+    cutoff_floor: pd.Timestamp | datetime,
+    bar_minutes: int = 1,
+    max_staleness_bars: int | None = 0,
+) -> bool:
+    """Return True iff ``latest_bar_open`` is a completed bar at or before
+    ``cutoff_floor - bar_minutes`` and within ``max_staleness_bars`` of it."""
+    bm = _validate_bar_minutes(bar_minutes)
+    staleness_limit = _validate_max_staleness_bars(max_staleness_bars)
+
+    cutoff = pd.Timestamp(cutoff_floor)
+    if pd.isna(cutoff):
+        raise ValueError(
+            f"cutoff_floor must be a valid timestamp, got {cutoff_floor!r}"
+        )
+    cutoff = cutoff.tz_localize("UTC") if cutoff.tzinfo is None else cutoff.tz_convert("UTC")
+
+    bar_open = pd.Timestamp(latest_bar_open)
+    if pd.isna(bar_open):
+        return False
+    bar_open = (
+        bar_open.tz_localize("UTC")
+        if bar_open.tzinfo is None
+        else bar_open.tz_convert("UTC")
+    )
+
+    expected_open = cutoff - pd.Timedelta(minutes=bm)
+    if bar_open > expected_open:
+        return False
+    if staleness_limit is None:
+        return True
+    min_allowed = expected_open - pd.Timedelta(minutes=bm * staleness_limit)
+    return bool(bar_open >= min_allowed)
+
+
+def _attach_bar_metadata(
+    row: pd.Series,
+    *,
+    bar_open: pd.Timestamp | datetime,
+    bar_minutes: int,
+) -> pd.Series:
+    """Copy ``row`` and attach UTC ``bar_open_ts`` / ``bar_close_ts`` / ``bar_minutes``."""
+    out = row.copy()
+    open_ts = pd.Timestamp(bar_open)
+    if open_ts.tzinfo is None:
+        open_ts = open_ts.tz_localize("UTC")
+    else:
+        open_ts = open_ts.tz_convert("UTC")
+    out.attrs["bar_open_ts"] = open_ts
+    out.attrs["bar_close_ts"] = open_ts + pd.Timedelta(minutes=int(bar_minutes))
+    out.attrs["bar_minutes"] = int(bar_minutes)
+    return out
+
+
+def build_latest_feature_row(
+    df_seconds: pd.DataFrame,
+    *,
+    bar_minutes: int = 1,
+    as_of: pd.Timestamp | datetime | None = None,
+    max_staleness_bars: int | None = 0,
+) -> pd.Series | None:
     """Build a single feature row for **live inference** at time of call.
 
-    Use case: predictor wants to score "the market right now". Call this
-    with the most recent ~120 s of 1-second rows from
-    ``highfreq_ofi_1s``; it aggregates to minute, drops any partial
-    current minute, and returns the most recent COMPLETE minute's
-    feature vector.
-
-    Returns ``None`` when there isn't a single complete bar (typical at
-    cold-start or right after a reconnect).
-
-    Why "complete minute" semantics
-    -------------------------------
-
-    The trainer fits on whole-minute aggregates: ``microprice_close`` is
-    the last sample of the minute, ``ofi_sum`` is summed across the full
-    60 s window. Serving on a partial bar (say, only 23 seconds of the
-    current minute observed so far) means the predictor sees a feature
-    distribution it was never trained on — features look smaller, OFI
-    sums under-represent flow, the model output is unreliable. We only
-    serve on whole minutes; the forecast updates once per minute.
+    Delegates to :func:`build_latest_inference_bar` so both helpers share the
+    exact same cutoff, deduplication, freshness, and price-validity semantics.
     """
-    if df_seconds.empty:
-        return None
-
-    df = df_seconds.copy()
-    df["ts"] = pd.to_datetime(df["ts"], utc=True)
-    if df["ts"].empty:
-        return None
-
-    # Drop any rows that fall in the *current* minute (incomplete by
-    # definition — even if `now` happens to be exactly at :00 the bar
-    # still hasn't seen its full 60s).
-    now_minute = df["ts"].max().floor("1min")
-    df = df.loc[df["ts"] < now_minute].copy()
-    if df.empty:
-        return None
-
-    minute_df = aggregate_to_minute(df)
-    if minute_df.empty:
-        return None
-
-    feats = build_features(minute_df)
-    if feats.empty:
-        return None
-
-    # Most recent complete-minute feature row.
-    return feats.iloc[-1]
+    res = build_latest_inference_bar(
+        df_seconds,
+        bar_minutes=bar_minutes,
+        as_of=as_of,
+        max_staleness_bars=max_staleness_bars,
+    )
+    return res[0] if res is not None else None
 
 
 def build_latest_inference_bar(
     df_seconds: pd.DataFrame,
+    *,
+    bar_minutes: int = 1,
+    as_of: pd.Timestamp | datetime | None = None,
+    max_staleness_bars: int | None = 0,
 ) -> tuple[pd.Series, float] | None:
-    """Like :func:`build_latest_feature_row`, but also returns the raw
-    ``microprice_close`` of the last complete minute.
+    """Build ``(features, close_microprice)`` for the most recent COMPLETE bar.
 
-    Use case: the paper-trader runner needs BOTH the feature vector
-    (to score with the predictor) AND the close microprice of the same
-    bar (to record as the entry/exit price of the simulated trade).
-    Calling :func:`build_latest_feature_row` separately and then
-    re-deriving the close from the seconds frame would duplicate the
-    in-flight-drop + aggregate work and risk drift if the two helpers
-    ever diverge.
-
-    Returns ``(features, close_microprice)`` for the most recent
-    COMPLETE minute, or ``None`` at cold-start (same semantics as
-    :func:`build_latest_feature_row`).
-
-    The ``close_microprice`` is the raw microprice of the LAST 1-second
-    sample inside the bar (mirrors ``microprice_close`` in
-    :func:`aggregate_to_minute`). It is intentionally NOT one of
-    :data:`FEATURE_COLUMNS` — absolute price level isn't predictive,
-    only changes are — but the trader needs the level to compute
-    notional sizes and P&L.
+    When ``as_of`` is provided, uses ``floor(as_of, bar_minutes)`` as the
+    in-flight cutoff and rejects stale bars older than ``max_staleness_bars``
+    behind the expected just-closed bar. Attaches ``bar_open_ts``,
+    ``bar_close_ts``, and ``bar_minutes`` in ``features.attrs``.
     """
+    _validate_max_staleness_bars(max_staleness_bars)
+    bm = _validate_bar_minutes(bar_minutes)
     if df_seconds.empty:
         return None
 
     df = df_seconds.copy()
-    df["ts"] = pd.to_datetime(df["ts"], utc=True)
-    if df["ts"].empty:
+    df["ts"] = _to_utc_datetime(df["ts"])
+    cutoff_floor = resolve_inference_cutoff(
+        df["ts"], bar_minutes=bm, as_of=as_of,
+    )
+    if cutoff_floor is None:
         return None
 
-    now_minute = df["ts"].max().floor("1min")
-    df = df.loc[df["ts"] < now_minute].copy()
+    df = df.loc[df["ts"] < cutoff_floor].copy()
     if df.empty:
         return None
 
-    minute_df = aggregate_to_minute(df)
+    minute_df = aggregate_to_minute(df, bar_minutes=bm)
     if minute_df.empty:
+        return None
+    _ensure_single_symbol(minute_df, context="build_latest_inference_bar")
+
+    last_bar_open = minute_df.iloc[-1]["minute"]
+    if as_of is not None and not is_latest_bar_fresh(
+        last_bar_open,
+        cutoff_floor=cutoff_floor,
+        bar_minutes=bm,
+        max_staleness_bars=max_staleness_bars,
+    ):
+        return None
+
+    last_close = _valid_positive_close(minute_df.iloc[-1]["microprice_close"])
+    if last_close is None:
         return None
 
     feats = build_features(minute_df)
     if feats.empty:
         return None
 
-    last_close = float(minute_df.iloc[-1]["microprice_close"])
-    return feats.iloc[-1], last_close
+    row = _attach_bar_metadata(
+        feats.iloc[-1], bar_open=last_bar_open, bar_minutes=bm,
+    )
+    return row, last_close

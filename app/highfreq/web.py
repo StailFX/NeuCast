@@ -44,7 +44,14 @@ from sqlalchemy import text
 from sqlalchemy.exc import ProgrammingError, OperationalError
 from sqlalchemy.orm import Session
 
-from app.highfreq.feature_pipeline import build_latest_feature_row
+from app.highfreq.feature_pipeline import (
+    _to_utc_datetime,
+    _valid_positive_close,
+    build_latest_feature_row,
+    is_latest_bar_fresh,
+    required_lookback_seconds,
+    resolve_inference_cutoff,
+)
 from app.highfreq.paper_trader import PaperTraderConfig, RiskCaps
 from app.highfreq.predictor import LivePredictor, get_predictor
 
@@ -388,6 +395,24 @@ def _fetch_rows_last_60s(db: Session, symbol: str) -> Optional[int]:
 _FORECAST_LOOKBACK_SECONDS: int = 180
 
 
+def _utc_now() -> datetime:
+    """Current UTC wall-clock time (monkey-patchable in deterministic tests)."""
+    return datetime.now(tz=timezone.utc)
+
+
+def _normalize_predictor_pipeline_spec(predictor: Any) -> tuple[str, int]:
+    """Safely read ``(feature_set, bar_minutes)`` from a predictor or mock."""
+    raw_fs = predictor.feature_set() if hasattr(predictor, "feature_set") else "microstructure"
+    raw_bm = predictor.bar_minutes() if hasattr(predictor, "bar_minutes") else 1
+    fs = raw_fs if isinstance(raw_fs, str) else "microstructure"
+    bm = (
+        raw_bm
+        if isinstance(raw_bm, int) and not isinstance(raw_bm, bool) and raw_bm >= 1
+        else 1
+    )
+    return fs, bm
+
+
 def _fetch_recent_seconds(
     db: Session, symbol: str, lookback_seconds: int = _FORECAST_LOOKBACK_SECONDS,
 ) -> Optional[pd.DataFrame]:
@@ -669,6 +694,7 @@ def get_forecast(
     symbol = _validate_symbol(symbol)
     if horizon <= 0:
         horizon = 1
+    now_utc = _utc_now()
     status = predictor.status()
 
     # Branch 1: no model on disk → trainer hasn't shipped weights yet.
@@ -681,31 +707,15 @@ def get_forecast(
                 "symbol": symbol,
                 "horizon_minutes": horizon,
                 "model": status.to_dict(),
-                "ts": datetime.now(tz=timezone.utc).isoformat(),
+                "ts": now_utc.isoformat(),
             },
         )
 
     # Branch 2: model loaded but DB unreachable (e.g. ingest restart).
-    # For long-horizon models we need MUCH more lookback (the long-
-    # horizon helper needs ≥20 complete bars to bootstrap EMA(20) /
-    # Bollinger(20) / RSI(14)). For cross_asset we need ≥4 complete
-    # bars so lag3 is defined for the latest row.
-    fs = predictor.feature_set()
-    bm = predictor.bar_minutes()
-    if fs == "long_horizon" and bm > 1:
-        # 25 bars × bar_minutes × 60s + 60s headroom for in-flight drop.
-        lookback = 25 * bm * 60 + 60
-    elif fs == "cross_asset":
-        # 6 bars × bar_minutes × 60s + 60s headroom = ≥4 complete bars
-        # after the in-flight drop, plenty for lag3 + cross-asset join.
-        lookback = max(_FORECAST_LOOKBACK_SECONDS, 6 * bm * 60 + 60)
-    elif fs == "microstructure_v3":
-        # T.23.b: same lookback as base — only thing v3 adds vs base
-        # is the futures-side join, which uses the same wall-clock
-        # window. No extra lag features beyond base 18.
-        lookback = _FORECAST_LOOKBACK_SECONDS
-    else:
-        lookback = _FORECAST_LOOKBACK_SECONDS
+    fs, bm = _normalize_predictor_pipeline_spec(predictor)
+    lookback = required_lookback_seconds(
+        fs, bm, min_seconds=_FORECAST_LOOKBACK_SECONDS,
+    )
     df_seconds = _fetch_recent_seconds(db, symbol, lookback_seconds=lookback)
     if df_seconds is None:
         return JSONResponse(
@@ -716,24 +726,20 @@ def get_forecast(
                 "symbol": symbol,
                 "horizon_minutes": horizon,
                 "model": status.to_dict(),
-                "ts": datetime.now(tz=timezone.utc).isoformat(),
+                "ts": now_utc.isoformat(),
             },
         )
 
-    # Branch 3: not enough recent data for a complete bar.
+    # Branch 3: not enough recent fresh data for a complete bar.
     if fs == "long_horizon":
         from app.highfreq.feature_pipeline_long_horizon import (
             build_latest_inference_bar_long_horizon,
         )
         inference = build_latest_inference_bar_long_horizon(
-            df_seconds, bar_minutes=bm,
+            df_seconds, bar_minutes=bm, as_of=now_utc,
         )
         feature_row = inference[0] if inference is not None else None
     elif fs == "cross_asset":
-        # ETH/BNB pull BTC seconds as a reference. Same wall-clock
-        # window as the target seconds — both already share the
-        # bar-minute alignment after aggregation. BTC's own model has
-        # no reference (would be identity).
         from app.highfreq.feature_pipeline_cross_asset import (
             build_latest_inference_bar_cross_asset,
         )
@@ -744,34 +750,23 @@ def get_forecast(
             ref_seconds = _fetch_recent_seconds(
                 db, ref_symbol, lookback_seconds=lookback,
             )
-            # If reference fetch fails we don't fail the request —
-            # build_latest_inference_bar_cross_asset handles missing
-            # reference by zero-filling those columns.
         inference = build_latest_inference_bar_cross_asset(
             df_seconds,
             bar_minutes=bm,
             reference_df_seconds=ref_seconds,
             reference_symbol=ref_symbol,
+            as_of=now_utc,
         )
         feature_row = inference[0] if inference is not None else None
     elif fs == "microstructure_v2":
-        # T.18.c: base microstructure + 4 trade-flow rolling features.
-        # Same single-symbol contract as base — no reference seconds.
-        # Needs ≥4 complete bars so lag1 + 3-bar rolling are defined.
         from app.highfreq.feature_pipeline_microstructure_v2 import (
             build_latest_inference_bar_microstructure_v2,
         )
-        inference = build_latest_inference_bar_microstructure_v2(df_seconds)
+        inference = build_latest_inference_bar_microstructure_v2(
+            df_seconds, bar_minutes=bm, as_of=now_utc,
+        )
         feature_row = inference[0] if inference is not None else None
     elif fs == "microstructure_v3":
-        # T.23.b (2026-05-04): pull matching futures seconds for the
-        # same wall-clock window so the 5 futures-basis features can
-        # be computed. Cold-start safe — if futures fetch returns
-        # None (table missing / ingest down), the v3 builder zero-
-        # fills those 5 cols and the prediction still goes through
-        # using only the 18 base spot features. We log a warning so
-        # an operator notices the degraded mode but don't 503 —
-        # serving zero-filled futures > no prediction at all.
         from app.highfreq.feature_pipeline_microstructure_v3 import (
             build_latest_inference_bar_microstructure_v3,
         )
@@ -785,11 +780,13 @@ def get_forecast(
                 symbol,
             )
         inference = build_latest_inference_bar_microstructure_v3(
-            df_seconds, fut_seconds,
+            df_seconds, fut_seconds, bar_minutes=bm, as_of=now_utc,
         )
         feature_row = inference[0] if inference is not None else None
     else:
-        feature_row = build_latest_feature_row(df_seconds)
+        feature_row = build_latest_feature_row(
+            df_seconds, bar_minutes=bm, as_of=now_utc,
+        )
 
     if feature_row is None:
         return JSONResponse(
@@ -801,7 +798,7 @@ def get_forecast(
                 "horizon_minutes": horizon,
                 "model": status.to_dict(),
                 "rows_seen": int(len(df_seconds)),
-                "ts": datetime.now(tz=timezone.utc).isoformat(),
+                "ts": now_utc.isoformat(),
             },
         )
 
@@ -815,7 +812,7 @@ def get_forecast(
                 "symbol": symbol,
                 "horizon_minutes": horizon,
                 "model": status.to_dict(),
-                "ts": datetime.now(tz=timezone.utc).isoformat(),
+                "ts": now_utc.isoformat(),
             },
         )
 
@@ -857,11 +854,15 @@ def get_forecast(
         # Conformal is best-effort — never fail the forecast over it.
         conformal_90 = conformal_95 = None
 
+    bar_open_ts = feature_row.attrs.get("bar_open_ts")
+    bar_close_ts = feature_row.attrs.get("bar_close_ts")
     return JSONResponse(
         content=_scrub({
             "ok": True,
             "symbol": symbol,
-            "ts": datetime.now(tz=timezone.utc).isoformat(),
+            "ts": now_utc.isoformat(),
+            "bar_open_ts": pd.Timestamp(bar_open_ts).isoformat() if bar_open_ts is not None else None,
+            "bar_close_ts": pd.Timestamp(bar_close_ts).isoformat() if bar_close_ts is not None else None,
             "horizon_minutes": horizon,
             "prob_up": float(prob_up),
             "signal": signal,
@@ -879,23 +880,12 @@ def _predict_for_horizon(
     df_seconds: pd.DataFrame | None = None,
     ref_seconds: pd.DataFrame | None = None,
     futures_seconds: pd.DataFrame | None = None,
+    as_of: datetime | None = None,
 ) -> tuple[float | None, dict]:
     """Helper for the ensemble endpoint — runs the same inference
     chain ``/api/highfreq/forecast`` does for one (symbol, horizon)
     pair. Returns ``(prob_up, status_dict)``: prob_up is None when
     the model isn't ready or features can't be built.
-
-    Code-review C-5 (2026-05-04): the optional ``df_seconds`` /
-    ``ref_seconds`` / ``futures_seconds`` kwargs let the ensemble
-    caller fetch ONCE with the widest required lookback and pass
-    the same frame to both 1m and 15m calls. Without this, we'd hit
-    Postgres 4× per ensemble request (1m fetch + 15m fetch + BTC
-    reference × 2 for ETH/BNB) where a single superset SELECT plus
-    in-memory slice does the same work.
-
-    Backward-compatible: when called without the kwargs, this helper
-    falls through to its prior fetch-on-demand behaviour. Plain
-    ``/api/highfreq/forecast`` callers don't need to change.
     """
     from app.highfreq.predictor import get_predictor as _get_predictor
 
@@ -905,14 +895,11 @@ def _predict_for_horizon(
     if not status.has_model:
         return None, status_dict
 
-    fs = predictor.feature_set()
-    bm = predictor.bar_minutes()
-    if fs == "long_horizon" and bm > 1:
-        lookback = 25 * bm * 60 + 60
-    elif fs == "cross_asset":
-        lookback = max(_FORECAST_LOOKBACK_SECONDS, 6 * bm * 60 + 60)
-    else:
-        lookback = _FORECAST_LOOKBACK_SECONDS
+    as_of_ts = as_of if as_of is not None else _utc_now()
+    fs, bm = _normalize_predictor_pipeline_spec(predictor)
+    lookback = required_lookback_seconds(
+        fs, bm, min_seconds=_FORECAST_LOOKBACK_SECONDS,
+    )
     if df_seconds is None:
         df_seconds = _fetch_recent_seconds(db, symbol, lookback_seconds=lookback)
     if df_seconds is None:
@@ -923,7 +910,7 @@ def _predict_for_horizon(
             build_latest_inference_bar_long_horizon,
         )
         inference = build_latest_inference_bar_long_horizon(
-            df_seconds, bar_minutes=bm,
+            df_seconds, bar_minutes=bm, as_of=as_of_ts,
         )
         feature_row = inference[0] if inference is not None else None
     elif fs == "cross_asset":
@@ -937,20 +924,22 @@ def _predict_for_horizon(
                 db, ref_symbol, lookback_seconds=lookback,
             )
         inference = build_latest_inference_bar_cross_asset(
-            df_seconds, bar_minutes=bm,
+            df_seconds,
+            bar_minutes=bm,
             reference_df_seconds=ref_seconds,
             reference_symbol=ref_symbol,
+            as_of=as_of_ts,
         )
         feature_row = inference[0] if inference is not None else None
     elif fs == "microstructure_v2":
         from app.highfreq.feature_pipeline_microstructure_v2 import (
             build_latest_inference_bar_microstructure_v2,
         )
-        inference = build_latest_inference_bar_microstructure_v2(df_seconds)
+        inference = build_latest_inference_bar_microstructure_v2(
+            df_seconds, bar_minutes=bm, as_of=as_of_ts,
+        )
         feature_row = inference[0] if inference is not None else None
     elif fs == "microstructure_v3":
-        # T.23.b: same wire-up as the main /forecast — load matching
-        # futures seconds, build the v3 23-col vector, predict.
         from app.highfreq.feature_pipeline_microstructure_v3 import (
             build_latest_inference_bar_microstructure_v3,
         )
@@ -959,11 +948,13 @@ def _predict_for_horizon(
                 db, symbol, lookback_seconds=lookback,
             )
         inference = build_latest_inference_bar_microstructure_v3(
-            df_seconds, futures_seconds,
+            df_seconds, futures_seconds, bar_minutes=bm, as_of=as_of_ts,
         )
         feature_row = inference[0] if inference is not None else None
     else:
-        feature_row = build_latest_feature_row(df_seconds)
+        feature_row = build_latest_feature_row(
+            df_seconds, bar_minutes=bm, as_of=as_of_ts,
+        )
 
     if feature_row is None:
         return None, status_dict
@@ -986,7 +977,7 @@ def _predict_for_horizon(
 # Keyed on (symbol, weight_1m, weight_15m) — the only inputs that affect
 # the response. TTL = 60 s; the underlying forecast moves on a minute-bar
 # cadence anyway, so a 60-second-old response is at most one bar stale.
-_ENSEMBLE_CACHE: dict[tuple[str, float, float], tuple[float, dict]] = {}
+_ENSEMBLE_CACHE: dict[tuple[str, float, float, int], tuple[float, dict]] = {}
 _ENSEMBLE_TTL_SECONDS = 60.0
 
 
@@ -1039,6 +1030,7 @@ def get_forecast_ensemble(
     )
 
     symbol = _validate_symbol(symbol)
+    now_utc = _utc_now()
     # Code-review M-3 (2026-05-04): bound BOTH ends — was just
     # ``> 0.0``. ``?weight_1m=1e308`` previously produced NaN/Inf
     # downstream (sum of weights overflows, ratio becomes NaN), then
@@ -1055,27 +1047,23 @@ def get_forecast_ensemble(
                 "ok": False,
                 "reason": "invalid_weights",
                 "detail": "weight_1m and weight_15m must each be in (0, 10]",
-                "ts": datetime.now(tz=timezone.utc).isoformat(),
+                "ts": now_utc.isoformat(),
             },
         )
 
-    # TTL cache hit-check.
-    _cache_key = (symbol, float(weight_1m), float(weight_15m))
-    _now = time.time()
+    # TTL cache hit-check anchored to `_utc_now()` AND 1-minute bar floor
+    # so cached responses never survive a minute rollover or mask stale feeds.
+    _now = now_utc.timestamp()
+    _bar_floor = int(_now) // 60
+    _cache_key = (symbol, float(weight_1m), float(weight_15m), _bar_floor)
     _cached = _ENSEMBLE_CACHE.get(_cache_key)
-    if _cached is not None and (_now - _cached[0]) < _ENSEMBLE_TTL_SECONDS:
+    if _cached is not None and 0.0 <= (_now - _cached[0]) < _ENSEMBLE_TTL_SECONDS:
         return JSONResponse(content=_cached[1])
 
-    # Code-review C-5 (2026-05-04): fetch the SECONDS slices ONCE with the
-    # widest lookback either horizon needs, then pass the cached frames
-    # into both _predict_for_horizon calls. Without this we'd issue 4
-    # SELECTs per ensemble request (1m + 15m for the symbol + BTC ref
-    # twice for ETH/BNB cross_asset). The 15m horizon is the widest
-    # consumer (~22 560 s); slicing that down for the 1m's needs is
-    # free in pandas.
     _ENSEMBLE_WIDE_LOOKBACK = max(
-        _FORECAST_LOOKBACK_SECONDS,
-        25 * 15 * 60 + 60,  # 25 bars × 15-min bm × 60 s + headroom
+        required_lookback_seconds("long_horizon", 15, min_seconds=_FORECAST_LOOKBACK_SECONDS),
+        required_lookback_seconds("microstructure_v2", 1, min_seconds=_FORECAST_LOOKBACK_SECONDS),
+        required_lookback_seconds("cross_asset", 1, min_seconds=_FORECAST_LOOKBACK_SECONDS),
     )
     df_seconds_shared = _fetch_recent_seconds(
         db, symbol, lookback_seconds=_ENSEMBLE_WIDE_LOOKBACK,
@@ -1095,12 +1083,14 @@ def get_forecast_ensemble(
         df_seconds=df_seconds_shared,
         ref_seconds=ref_seconds_shared,
         futures_seconds=futures_seconds_shared,
+        as_of=now_utc,
     )
     prob_15m, status_15m = _predict_for_horizon(
         symbol, 15, db,
         df_seconds=df_seconds_shared,
         ref_seconds=ref_seconds_shared,
         futures_seconds=futures_seconds_shared,
+        as_of=now_utc,
     )
 
     components = [
@@ -1126,7 +1116,7 @@ def get_forecast_ensemble(
                 "reason": "no_available_components",
                 "symbol": symbol,
                 "models": {"1m": status_1m, "15m": status_15m},
-                "ts": datetime.now(tz=timezone.utc).isoformat(),
+                "ts": now_utc.isoformat(),
             },
         )
 
@@ -1141,7 +1131,7 @@ def get_forecast_ensemble(
     _payload = _scrub({
         "ok": True,
         "symbol": symbol,
-        "ts": datetime.now(tz=timezone.utc).isoformat(),
+        "ts": now_utc.isoformat(),
         "prob_up": result.prob_up,
         "signal": signal,
         "agreement": result.agreement,
@@ -1306,7 +1296,8 @@ def get_forecast_joint(
     sym_upper = symbol.upper()
 
     clf, calibrator, status = _load_joint_model()
-    ts_iso = datetime.now(tz=timezone.utc).isoformat()
+    now_utc = _utc_now()
+    ts_iso = now_utc.isoformat()
 
     if clf is None:
         return JSONResponse(content={
@@ -1317,10 +1308,13 @@ def get_forecast_joint(
             "ts": ts_iso,
         })
 
-    # Fetch ~120s of seconds for this symbol; enough to aggregate one
-    # complete minute even after dropping the in-flight bar.
+    # Fetch recent seconds for this symbol using canonical lookback sizing.
     df_seconds = _fetch_recent_seconds(
-        db, sym_upper, lookback_seconds=_FORECAST_LOOKBACK_SECONDS,
+        db,
+        sym_upper,
+        lookback_seconds=required_lookback_seconds(
+            "joint", 1, min_seconds=_FORECAST_LOOKBACK_SECONDS,
+        ),
     )
     if df_seconds is None or df_seconds.empty:
         return JSONResponse(content={
@@ -1331,10 +1325,8 @@ def get_forecast_joint(
             "ts": ts_iso,
         })
 
-    # Build the latest minute row using the joint feature pipeline.
-    # We deliberately use the SAME aggregation path the trainer used
-    # (aggregate_to_minute → build_joint_features) so column order
-    # and identity-onehot semantics match exactly.
+    # Build the latest minute row using the joint feature pipeline with
+    # explicit ``as_of`` cutoff and freshness gating.
     try:
         from app.highfreq.feature_pipeline import aggregate_to_minute
         from app.highfreq.feature_pipeline_joint import (
@@ -1342,11 +1334,16 @@ def get_forecast_joint(
         )
 
         df = df_seconds.copy()
-        df["ts"] = pd.to_datetime(df["ts"], utc=True)
-        # Drop the in-flight current minute — same rule as the solo
-        # ``build_latest_feature_row``.
-        now_minute = df["ts"].max().floor("1min")
-        df = df.loc[df["ts"] < now_minute]
+        df["ts"] = _to_utc_datetime(df["ts"])
+        cutoff_floor = resolve_inference_cutoff(
+            df["ts"], bar_minutes=1, as_of=now_utc,
+        )
+        if cutoff_floor is None:
+            return JSONResponse(content={
+                "ok": False, "reason": "no_complete_minute_yet",
+                "symbol": sym_upper, "model": status, "ts": ts_iso,
+            })
+        df = df.loc[df["ts"] < cutoff_floor]
         if df.empty:
             return JSONResponse(content={
                 "ok": False, "reason": "no_complete_minute_yet",
@@ -1360,6 +1357,29 @@ def get_forecast_joint(
                 "symbol": sym_upper, "model": status, "ts": ts_iso,
             })
 
+        last_bar_open = pd.Timestamp(minute_df.iloc[-1]["minute"])
+        if last_bar_open.tzinfo is None:
+            last_bar_open = last_bar_open.tz_localize("UTC")
+        else:
+            last_bar_open = last_bar_open.tz_convert("UTC")
+        if not is_latest_bar_fresh(
+            last_bar_open,
+            cutoff_floor=cutoff_floor,
+            bar_minutes=1,
+            max_staleness_bars=0,
+        ):
+            return JSONResponse(content={
+                "ok": False, "reason": "no_complete_minute_yet",
+                "symbol": sym_upper, "model": status, "ts": ts_iso,
+            })
+
+        last_close = _valid_positive_close(minute_df.iloc[-1]["microprice_close"])
+        if last_close is None:
+            return JSONResponse(content={
+                "ok": False, "reason": "no_complete_minute_yet",
+                "symbol": sym_upper, "model": status, "ts": ts_iso,
+            })
+
         feats = build_joint_features(minute_df)
         if feats.empty:
             return JSONResponse(content={
@@ -1367,6 +1387,8 @@ def get_forecast_joint(
                 "symbol": sym_upper, "model": status, "ts": ts_iso,
             })
 
+        bar_open_iso = last_bar_open.isoformat()
+        bar_close_iso = (last_bar_open + pd.Timedelta(minutes=1)).isoformat()
         last_row = feats[JOINT_FEATURE_COLUMNS].iloc[[-1]].to_numpy()
     except Exception as exc:  # noqa: BLE001
         logger.exception("joint feature build failed for %s: %s",
@@ -1397,6 +1419,8 @@ def get_forecast_joint(
         "ok": True,
         "symbol": sym_upper,
         "ts": ts_iso,
+        "bar_open_ts": bar_open_iso,
+        "bar_close_ts": bar_close_iso,
         "prob_up": prob_up,
         "raw_prob_up": raw_proba,
         "signal": signal,
@@ -1411,6 +1435,8 @@ def _build_per_symbol_dashboard_payload(
     symbol: str,
     db: Session,
     horizon: int = 1,
+    *,
+    as_of: datetime | None = None,
 ) -> dict[str, Any]:
     """Per-symbol slice of the dashboard payload — forecast (at the
     requested ``horizon`` minutes) + drift_status + last microprice.
@@ -1431,7 +1457,9 @@ def _build_per_symbol_dashboard_payload(
     # when calibrated so the dashboard can render the same prob_up=X%
     # · CI [lo, hi] tooltip the per-card endpoint surfaces.
     try:
-        prob, status_dict = _predict_for_horizon(symbol, horizon, db)
+        prob, status_dict = _predict_for_horizon(
+            symbol, horizon, db, as_of=as_of,
+        )
         if prob is None:
             out["forecast"] = {
                 "ok": False,
@@ -1554,6 +1582,7 @@ def get_dashboard(
     yet, the affected sub-block is ``ok=False`` with a reason but
     the rest of the payload still surfaces.
     """
+    now_utc = _utc_now()
     requested = [s.strip() for s in (symbols or "").split(",") if s.strip()]
     if not requested:
         return JSONResponse(
@@ -1561,7 +1590,7 @@ def get_dashboard(
             content={
                 "ok": False,
                 "reason": "no_symbols",
-                "ts": datetime.now(tz=timezone.utc).isoformat(),
+                "ts": now_utc.isoformat(),
             },
         )
     # Cap at 8 symbols so a ``?symbols=...`` with 1000 entries can't
@@ -1573,7 +1602,7 @@ def get_dashboard(
                 "ok": False,
                 "reason": "too_many_symbols",
                 "max": 8,
-                "ts": datetime.now(tz=timezone.utc).isoformat(),
+                "ts": now_utc.isoformat(),
             },
         )
 
@@ -1585,7 +1614,7 @@ def get_dashboard(
 
     payload: dict[str, Any] = {
         "ok": True,
-        "ts": datetime.now(tz=timezone.utc).isoformat(),
+        "ts": now_utc.isoformat(),
         "n_symbols": len(validated),
         "symbols": {},
     }
@@ -1597,7 +1626,7 @@ def get_dashboard(
     payload["horizon"] = horizon
     for sym in validated:
         payload["symbols"][sym] = _build_per_symbol_dashboard_payload(
-            sym, db, horizon=horizon,
+            sym, db, horizon=horizon, as_of=now_utc,
         )
     return JSONResponse(content=_scrub(payload))
 

@@ -504,17 +504,42 @@ class LivePredictor:
         list (5m+ models). Re-resolved on every call so a hot-reloaded
         model can swap pipelines without process restart.
         """
+        def _coerce_value(val: Any) -> float:
+            if val is None or val is pd.NA or val is pd.NaT:
+                return float("nan")
+            if isinstance(val, (bool, np.bool_)):
+                return float(val)
+            try:
+                return float(val)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(
+                    f"non-numeric feature value {val!r} ({self.feature_set()})"
+                ) from exc
+
         cols = self._expected_feature_columns()
         if isinstance(features_row, pd.Series):
-            try:
-                ordered = features_row.reindex(cols)
-            except Exception:  # noqa: BLE001
-                # Fall back to positional if reindex is impossible (no matching index).
-                ordered = pd.Series(features_row.values, index=cols)
-            arr = ordered.to_numpy(dtype=float, copy=False)
+            if features_row.index.has_duplicates:
+                raise ValueError(
+                    f"duplicate feature labels in input Series ({self.feature_set()})"
+                )
+            missing = [c for c in cols if c not in features_row.index]
+            if missing:
+                raise ValueError(
+                    f"missing expected feature columns ({self.feature_set()}): {missing}"
+                )
+            ordered = features_row.reindex(cols)
+            arr = np.asarray(
+                [_coerce_value(v) for v in ordered.tolist()],
+                dtype=float,
+            )
         elif isinstance(features_row, dict):
-            arr = np.array(
-                [float(features_row.get(c, 0.0)) for c in cols],
+            missing = [c for c in cols if c not in features_row]
+            if missing:
+                raise ValueError(
+                    f"missing expected feature columns ({self.feature_set()}): {missing}"
+                )
+            arr = np.asarray(
+                [_coerce_value(features_row[c]) for c in cols],
                 dtype=float,
             )
         else:
@@ -525,7 +550,7 @@ class LivePredictor:
                     f"expected {len(cols)} ({self.feature_set()})"
                 )
 
-        # Scrub NaN / inf — same contract as `aggregator._safe`.
+        # Scrub NaN / inf in present columns — same contract as `aggregator._safe`.
         arr = np.where(np.isfinite(arr), arr, 0.0)
         return arr
 

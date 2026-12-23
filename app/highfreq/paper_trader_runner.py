@@ -72,7 +72,10 @@ from typing import Optional
 import asyncpg
 import pandas as pd
 
-from app.highfreq.feature_pipeline import build_latest_inference_bar
+from app.highfreq.feature_pipeline import (
+    build_latest_inference_bar,
+    required_lookback_seconds,
+)
 from app.highfreq.paper_trader import (
     PaperTrade,
     PaperTrader,
@@ -345,13 +348,15 @@ async def process_one_tick(
     trader: PaperTrader,
     symbol: str,
     now: datetime,
+    max_staleness_bars: int | None = 0,
 ) -> Optional[PaperTrade]:
     """Run one minute-tick of the runner. Returns the closed trade if any.
 
     Branches:
     * ``predictor.status().has_model is False`` → log + return ``None``.
       The runner stays idle until the trainer ships weights.
-    * Feature row is None (cold-start, sparse minute) → log + return ``None``.
+    * Feature row is None (cold-start, sparse minute, or stale stream) →
+      log + return ``None``.
     * ``predict`` returns None → log + return ``None``.
     * Trader returns a trade → INSERT, return the trade.
     * Trader returns None (no decision / opened position / skipped) → return ``None``.
@@ -366,25 +371,15 @@ async def process_one_tick(
         )
         return None
 
-    # Pull the recent window. For multi-horizon we need MORE history:
-    # the long-horizon pipeline needs ≥20 complete bars to bootstrap
-    # EMA(20) / RSI(14) / Bollinger(20). For a 15m model that means
-    # 20 × 15 = 300 minutes; we ask for 25 bars worth = 25 × bar_minutes
-    # to also have the in-flight bar's headroom dropped.
-    # ``getattr`` defaults preserve the legacy contract for predictor
-    # stubs in tests (and any minimal predictor implementation that
-    # predates release R's feature_set / bar_minutes accessors).
-    fs_for_lookback = getattr(predictor, "feature_set", lambda: "microstructure")()
-    bm_for_lookback = getattr(predictor, "bar_minutes", lambda: 1)()
-    if fs_for_lookback == "long_horizon" and bm_for_lookback > 1:
-        # 25 bars × bar_minutes × 60s + 60s headroom for in-flight drop.
-        lookback = 25 * bm_for_lookback * 60 + 60
-    elif fs_for_lookback == "cross_asset":
-        # 6 bars × bar_minutes × 60s + 60s headroom = ≥4 complete bars
-        # after the in-flight drop, plenty for lag3 + cross-asset join.
-        lookback = max(LOOKBACK_SECONDS, 6 * bm_for_lookback * 60 + 60)
-    else:
-        lookback = LOOKBACK_SECONDS
+    raw_fs = getattr(predictor, "feature_set", lambda: "microstructure")()
+    raw_bm = getattr(predictor, "bar_minutes", lambda: 1)()
+    fs = raw_fs if isinstance(raw_fs, str) else "microstructure"
+    bm = (
+        raw_bm
+        if isinstance(raw_bm, int) and not isinstance(raw_bm, bool) and raw_bm >= 1
+        else 1
+    )
+    lookback = required_lookback_seconds(fs, bm, min_seconds=LOOKBACK_SECONDS)
     df = await fetch_recent_seconds(pool, symbol, lookback_seconds=lookback)
     if df.empty:
         logger.info(
@@ -393,25 +388,20 @@ async def process_one_tick(
         )
         return None
 
-    # Multi-horizon dispatch (release R, 2026-04-29). The predictor
-    # reads ``feature_set`` + ``bar_minutes`` from metrics.json and we
-    # call the matching live-inference helper so the feature row's
-    # column count matches the model's. Legacy 1m / microstructure
-    # path (default) is unchanged.  ``getattr`` defaults keep this
-    # backwards-compatible with predictor stubs in tests.
-    fs = getattr(predictor, "feature_set", lambda: "microstructure")()
-    bm = getattr(predictor, "bar_minutes", lambda: 1)()
+    # Multi-horizon dispatch: use explicit ``as_of=now`` and freshness gate
+    # so just-closed bars are kept even before the first tick of the next bar,
+    # while stale feeds are skipped instead of relabeled as fresh.
     if fs == "long_horizon":
         from app.highfreq.feature_pipeline_long_horizon import (
             build_latest_inference_bar_long_horizon,
         )
         inference = build_latest_inference_bar_long_horizon(
-            df, bar_minutes=bm,
+            df,
+            bar_minutes=bm,
+            as_of=now,
+            max_staleness_bars=max_staleness_bars,
         )
     elif fs == "cross_asset":
-        # ETH/BNB pull BTC seconds as a reference (release T, 2026-04-29).
-        # BTC's own model has no reference (would be identity). Same
-        # wall-clock window so bars align after aggregation.
         from app.highfreq.feature_pipeline_cross_asset import (
             build_latest_inference_bar_cross_asset,
         )
@@ -429,23 +419,20 @@ async def process_one_tick(
             bar_minutes=bm,
             reference_df_seconds=ref_df,
             reference_symbol=ref_symbol,
+            as_of=now,
+            max_staleness_bars=max_staleness_bars,
         )
     elif fs == "microstructure_v2":
-        # T.18.c: base microstructure + 4 trade-flow rolling.
-        # Single-symbol contract; needs ≥4 complete bars for lag1
-        # + 3-bar rolling on the latest row.
         from app.highfreq.feature_pipeline_microstructure_v2 import (
             build_latest_inference_bar_microstructure_v2,
         )
-        inference = build_latest_inference_bar_microstructure_v2(df)
+        inference = build_latest_inference_bar_microstructure_v2(
+            df,
+            bar_minutes=bm,
+            as_of=now,
+            max_staleness_bars=max_staleness_bars,
+        )
     elif fs == "microstructure_v3":
-        # T.23.b (2026-05-04): base microstructure + 5 futures-basis
-        # cols (basis_bps, mark_premium, funding_bps, ofi_diff,
-        # basis_change). Pulls matching futures seconds for the same
-        # wall-clock window. Cold-start safe — if the futures fetch
-        # returns empty, the v3 builder zero-fills those 5 cols and
-        # the prediction still goes through with the 18 base cols
-        # carrying real values.
         from app.highfreq.feature_pipeline_microstructure_v3 import (
             build_latest_inference_bar_microstructure_v3,
         )
@@ -453,18 +440,30 @@ async def process_one_tick(
             pool, symbol, lookback_seconds=lookback,
         )
         inference = build_latest_inference_bar_microstructure_v3(
-            df, fut_df if not fut_df.empty else None,
+            df,
+            fut_df if not fut_df.empty else None,
+            bar_minutes=bm,
+            as_of=now,
+            max_staleness_bars=max_staleness_bars,
         )
     else:
-        inference = build_latest_inference_bar(df)
+        inference = build_latest_inference_bar(
+            df,
+            bar_minutes=bm,
+            as_of=now,
+            max_staleness_bars=max_staleness_bars,
+        )
     if inference is None:
         logger.info(
-            "tick %s: not enough recent data for a complete bar "
+            "tick %s: not enough recent fresh data for a complete bar "
             "(feature_set=%s bar_minutes=%d) — skipping",
             bar_close_ts.isoformat(), fs, bm,
         )
         return None
     feat, microprice_close = inference
+    actual_bar_close = feat.attrs.get("bar_close_ts")
+    if actual_bar_close is not None:
+        bar_close_ts = pd.Timestamp(actual_bar_close).to_pydatetime()
 
     # Time the prediction for the latency histogram.
     import time as _time

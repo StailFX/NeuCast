@@ -17,6 +17,7 @@ will read.
 """
 from __future__ import annotations
 
+from datetime import datetime, timezone
 from typing import Any
 from unittest.mock import MagicMock
 
@@ -37,6 +38,16 @@ from app.highfreq.web import (
 
 
 # ───────────────────────── fixtures ─────────────────────────
+
+
+@pytest.fixture(autouse=True)
+def _anchor_forecast_clock(monkeypatch):
+    """Anchor ``web._utc_now`` to match the hardcoded 2026-04-25 12:00..12:02:14
+    synthetic seconds frame used by these endpoint tests."""
+    monkeypatch.setattr(
+        "app.highfreq.web._utc_now",
+        lambda: datetime(2026, 4, 25, 12, 2, 15, tzinfo=timezone.utc),
+    )
 
 
 def _make_app() -> FastAPI:

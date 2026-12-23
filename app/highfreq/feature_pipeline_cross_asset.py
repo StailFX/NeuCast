@@ -237,11 +237,17 @@ def build_cross_asset_features(
     # Lagged 4 features (always added).
     enriched = _add_lagged_features(base, minute_df)
 
-    # Cross-asset 5 features (only when reference given).
-    if reference_symbol and reference_minutes is not None:
-        enriched = _add_cross_asset_features(
-            enriched, minute_df, reference_minutes, reference_symbol,
-        )
+    # Cross-asset 5 features (only when reference_symbol is configured).
+    # If reference_minutes is None/empty (cold-start or reference fetch down),
+    # explicitly zero-fill the 5 cross-asset columns instead of KeyError.
+    if reference_symbol:
+        if reference_minutes is not None and not reference_minutes.empty:
+            enriched = _add_cross_asset_features(
+                enriched, minute_df, reference_minutes, reference_symbol,
+            )
+        else:
+            for col in CROSS_ASSET_FEATURE_COLUMNS:
+                enriched[col] = 0.0
 
     # Reorder to canonical — defends against silent column reordering.
     enriched = enriched[expected_cols]
@@ -254,58 +260,83 @@ def build_latest_inference_bar_cross_asset(
     bar_minutes: int,
     reference_df_seconds: pd.DataFrame | None,
     reference_symbol: str | None,
+    as_of: pd.Timestamp | object | None = None,
+    max_staleness_bars: int | None = 0,
 ) -> tuple[pd.Series, float] | None:
     """Cross-asset counterpart to
     :func:`feature_pipeline.build_latest_inference_bar`.
 
     Aggregates the target seconds frame at ``bar_minutes``, drops the
-    in-flight current bar, then computes base + lagged + (optional)
-    cross-asset features using the same ``build_cross_asset_features``
-    pipeline the trainer uses. Reference seconds (typically BTC for
-    ETH/BNB) are aggregated at the same bar size and joined by
-    ``minute`` timestamps inside the pipeline.
-
-    Returns ``(features, close_microprice)`` for the most recent
-    COMPLETE bar, or ``None`` at cold-start / insufficient data.
-
-    The lagged features need at least 4 complete bars (lag1/2/3 + the
-    current bar). Cross-asset features need at least 1 reference bar
-    aligned with the target bar. If reference data is missing for a
-    given target bar, those columns get filled with 0.0 inside
-    ``build_cross_asset_features`` — the model still produces a
-    prediction, just with reduced signal on that bar.
+    in-flight current bar (relative to ``as_of`` when provided), enforces
+    freshness when ``as_of`` is provided, and computes base + lagged +
+    (optional) cross-asset features using ``build_cross_asset_features``.
     """
-    if df_seconds.empty or bar_minutes <= 0:
+    from app.highfreq.feature_pipeline import (
+        _attach_bar_metadata,
+        _ensure_single_symbol,
+        _to_utc_datetime,
+        _valid_positive_close,
+        _validate_bar_minutes,
+        _validate_max_staleness_bars,
+        aggregate_to_minute,
+        is_latest_bar_fresh,
+        resolve_inference_cutoff,
+    )
+
+    _validate_max_staleness_bars(max_staleness_bars)
+    bm = _validate_bar_minutes(bar_minutes)
+    if df_seconds.empty:
         return None
 
     df = df_seconds.copy()
-    df["ts"] = pd.to_datetime(df["ts"], utc=True)
-    if df["ts"].empty:
+    df["ts"] = _to_utc_datetime(df["ts"])
+    cutoff_floor = resolve_inference_cutoff(
+        df["ts"], bar_minutes=bm, as_of=as_of,
+    )
+    if cutoff_floor is None:
         return None
 
-    # Drop the in-flight bar (mirrors the other helpers).
-    bar_freq = f"{int(bar_minutes)}min"
-    now_floor = df["ts"].max().floor(bar_freq)
-    df = df.loc[df["ts"] < now_floor].copy()
+    df = df.loc[df["ts"] < cutoff_floor].copy()
     if df.empty:
         return None
 
-    from app.highfreq.feature_pipeline import aggregate_to_minute
-
-    minute_df = aggregate_to_minute(df, bar_minutes=bar_minutes)
+    minute_df = aggregate_to_minute(df, bar_minutes=bm)
+    if minute_df.empty:
+        return None
+    _ensure_single_symbol(
+        minute_df, context="build_latest_inference_bar_cross_asset",
+    )
     # Need ≥ 4 bars so lag3 is defined for the LAST row.
     if len(minute_df) < 4:
         return None
 
+    last_bar_open = minute_df.iloc[-1]["minute"]
+    if as_of is not None and not is_latest_bar_fresh(
+        last_bar_open,
+        cutoff_floor=cutoff_floor,
+        bar_minutes=bm,
+        max_staleness_bars=max_staleness_bars,
+    ):
+        return None
+
+    last_close = _valid_positive_close(minute_df.iloc[-1]["microprice_close"])
+    if last_close is None:
+        return None
+
     ref_minutes: pd.DataFrame | None = None
-    if reference_symbol and reference_df_seconds is not None and not reference_df_seconds.empty:
+    if (
+        reference_symbol
+        and reference_df_seconds is not None
+        and not reference_df_seconds.empty
+        and "ts" in reference_df_seconds.columns
+    ):
         ref = reference_df_seconds.copy()
-        ref["ts"] = pd.to_datetime(ref["ts"], utc=True)
+        ref["ts"] = _to_utc_datetime(ref["ts"])
         # Align reference to the same wall-clock cutoff so we don't
         # join in-flight bars from BTC into a complete ETH bar.
-        ref = ref.loc[ref["ts"] < now_floor].copy()
+        ref = ref.loc[ref["ts"] < cutoff_floor].copy()
         if not ref.empty:
-            ref_minutes = aggregate_to_minute(ref, bar_minutes=bar_minutes)
+            ref_minutes = aggregate_to_minute(ref, bar_minutes=bm)
 
     feats_full = build_cross_asset_features(
         minute_df,
@@ -315,5 +346,7 @@ def build_latest_inference_bar_cross_asset(
     if feats_full.empty:
         return None
 
-    last_close = float(minute_df.iloc[-1]["microprice_close"])
-    return feats_full.iloc[-1], last_close
+    row = _attach_bar_metadata(
+        feats_full.iloc[-1], bar_open=last_bar_open, bar_minutes=bm,
+    )
+    return row, last_close
