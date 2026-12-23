@@ -95,6 +95,12 @@ class HoldoutReport:
     dir_acc_p_value: float
     log_loss: float
     elapsed_seconds: float
+    holdout_end_iso: str | None = None
+    bar_minutes: int = 1
+    horizon_min: int = 1
+    feature_set: str = "microstructure"
+    n_warmup_bars: int = 0
+    calibrated: bool = False
 
     def to_json(self) -> str:
         def _scrub(o: Any) -> Any:
@@ -108,44 +114,245 @@ class HoldoutReport:
         return json.dumps(_scrub(asdict(self)), indent=2, default=str)
 
 
-def _read_holdout_cutoff_from_metrics(metrics_path: Path) -> Optional[str]:
-    """Look up ``holdout_cutoff_iso`` from the trainer's metrics.json.
-
-    None if metrics.json doesn't exist (cold start) or doesn't carry
-    the field (older training run before this feature was added).
-    Caller falls back to a default window in that case.
-    """
+def _read_metrics_json(metrics_path: Path) -> dict[str, Any]:
     if not metrics_path.exists():
-        return None
+        return {}
     try:
-        d = json.loads(metrics_path.read_text())
+        data = json.loads(metrics_path.read_text())
+        return data if isinstance(data, dict) else {}
     except (OSError, json.JSONDecodeError):
-        return None
-    return d.get("holdout_cutoff_iso") or None
+        return {}
+
+
+def _read_holdout_cutoff_from_metrics(metrics_path: Path) -> Optional[str]:
+    """Look up ``holdout_cutoff_iso`` from the trainer's metrics.json."""
+    raw = _read_metrics_json(metrics_path).get("holdout_cutoff_iso")
+    cleaned = str(raw).strip() if raw is not None else ""
+    return cleaned or None
 
 
 def _is_bootstrap_mode_run(metrics_path: Path) -> bool:
-    """True when the latest trainer run was in bootstrap mode
-    (``frozen_holdout_days=0``) — meaning the model was fit on the
-    FULL dataset and there is no honest holdout to evaluate against.
-
-    Crucial guard: without this check, holdout-eval would happily
-    score the model on data it was trained on, producing leaked
-    near-100 % dir_acc. Defense-grade: refuse to publish a number
-    that's known-bogus.
-    """
+    """True when the latest trainer run reserved no holdout."""
     if not metrics_path.exists():
         return False
-    try:
-        d = json.loads(metrics_path.read_text())
-    except (OSError, json.JSONDecodeError):
+    d = _read_metrics_json(metrics_path)
+    if not d:
+        return False
+    raw_cutoff = d.get("holdout_cutoff_iso")
+    if raw_cutoff is not None and str(raw_cutoff).strip():
         return False
     holdout_days = d.get("frozen_holdout_days")
     if holdout_days is None:
-        # Legacy report (pre-release-A) — no field at all. Treat as
-        # bootstrap to avoid the leak in either case.
         return True
     return int(holdout_days) <= 0
+
+
+def _clip_seconds_before(df_secs: Any, end_ts: Any) -> Any:
+    import pandas as pd
+
+    if df_secs is None or df_secs.empty or end_ts is None:
+        return df_secs
+    ts = pd.to_datetime(df_secs["ts"], utc=True)
+    return df_secs.loc[ts < end_ts].copy()
+
+
+def evaluate_holdout_seconds(
+    df_secs: Any,
+    *,
+    model: Any,
+    symbol: str,
+    cutoff_iso: str,
+    end_iso: str | None = None,
+    bar_minutes: int = 1,
+    horizon: int = 1,
+    neutral_band_bps: float | None = None,
+    feature_set: str = "microstructure",
+    reference_df_secs: Any = None,
+    futures_df_secs: Any = None,
+    calibrator: Any = None,
+    weights_path: Path | None = None,
+):
+    """Evaluate ``model`` on the exact UTC holdout ``[cutoff_iso, end_iso)``.
+
+    Pre-cutoff ticks in ``df_secs`` (and reference/futures streams) are retained
+    strictly as causal warm-up for lag/rolling features, while ticks at or after
+    ``end_iso`` are discarded BEFORE aggregation so no post-holdout data enters
+    features or labels.
+    """
+    import numpy as np
+    import pandas as pd
+    from app.highfreq.feature_pipeline import NEUTRAL_BAND_BPS, aggregate_to_minute
+    from app.highfreq.temporal_splits import split_holdout_by_label_end, to_utc_timestamp
+    from app.highfreq.trainer import (
+        _binary_logloss,
+        _make_supervised_for_feature_set,
+        binom_test_p_greater_half,
+        bootstrap_dir_acc_ci,
+    )
+
+    started = time.monotonic()
+    cutoff_ts = to_utc_timestamp(cutoff_iso, name="cutoff_iso")
+    end_ts = to_utc_timestamp(end_iso, name="end_iso") if end_iso is not None else None
+    if end_ts is not None and end_ts <= cutoff_ts:
+        raise ValueError(
+            f"end_iso ({end_ts.isoformat()}) must be strictly after "
+            f"cutoff_iso ({cutoff_ts.isoformat()})"
+        )
+
+    bm = max(1, int(bar_minutes))
+    nb = NEUTRAL_BAND_BPS if neutral_band_bps is None else float(neutral_band_bps)
+    weights_str = str(weights_path) if weights_path is not None else ""
+    weights_mtime_iso = (
+        pd.Timestamp(weights_path.stat().st_mtime, unit="s", tz="UTC").isoformat()
+        if weights_path is not None and weights_path.exists()
+        else ""
+    )
+
+    # Hard upper bound BEFORE aggregation/features so future prices after end_ts
+    # can never influence holdout features or target lookup.
+    spot_bounded = _clip_seconds_before(df_secs, end_ts)
+    ref_bounded = _clip_seconds_before(reference_df_secs, end_ts)
+    fut_bounded = _clip_seconds_before(futures_df_secs, end_ts)
+
+    if spot_bounded.empty:
+        empty_X = pd.DataFrame()
+        empty_meta = pd.DataFrame()
+        return (
+            HoldoutReport(
+                symbol=symbol,
+                evaluated_at=pd.Timestamp.now(tz="UTC").isoformat(),
+                weights_path=weights_str,
+                weights_mtime_iso=weights_mtime_iso,
+                holdout_cutoff_iso=cutoff_ts.isoformat(),
+                holdout_end_iso=end_ts.isoformat() if end_ts is not None else None,
+                n_seconds_loaded=0,
+                n_minutes_after_aggregation=0,
+                n_minutes_after_neutral_drop=0,
+                n_eligible=0,
+                base_rate=float("nan"),
+                dir_acc=float("nan"),
+                dir_acc_ci_low=float("nan"),
+                dir_acc_ci_high=float("nan"),
+                dir_acc_p_value=float("nan"),
+                log_loss=float("nan"),
+                elapsed_seconds=time.monotonic() - started,
+                bar_minutes=bm,
+                horizon_min=int(horizon),
+                feature_set=feature_set,
+                n_warmup_bars=0,
+                calibrated=calibrator is not None,
+            ),
+            empty_X,
+            empty_meta,
+        )
+
+    spot_ts = pd.to_datetime(spot_bounded["ts"], utc=True)
+    n_secs_holdout = int((spot_ts >= cutoff_ts).sum())
+
+    bars = aggregate_to_minute(spot_bounded, bar_minutes=bm)
+    if not bars.empty:
+        bar_mins = pd.to_datetime(bars["minute"], utc=True)
+        n_warmup_bars = int((bar_mins < cutoff_ts).sum())
+        n_holdout_agg = int((bar_mins >= cutoff_ts).sum())
+    else:
+        n_warmup_bars = 0
+        n_holdout_agg = 0
+
+    X_full, y_full, meta_full = _make_supervised_for_feature_set(
+        spot_bounded,
+        feature_set=feature_set,
+        bar_minutes=bm,
+        horizon=int(horizon),
+        neutral_band_bps=nb,
+        reference_df_secs=ref_bounded,
+        target_symbol=symbol,
+        futures_df_secs=fut_bounded,
+    )
+    split = split_holdout_by_label_end(
+        meta_full,
+        cutoff=cutoff_ts,
+        end=end_ts,
+        bar_minutes=bm,
+        horizon=int(horizon),
+    )
+    X_eval = X_full.loc[split.holdout_mask].reset_index(drop=True)
+    y_eval = y_full.loc[split.holdout_mask].reset_index(drop=True)
+    meta_eval = meta_full.loc[split.holdout_mask].reset_index(drop=True)
+    n_eligible = int(len(X_eval))
+
+    if n_eligible == 0:
+        return (
+            HoldoutReport(
+                symbol=symbol,
+                evaluated_at=pd.Timestamp.now(tz="UTC").isoformat(),
+                weights_path=weights_str,
+                weights_mtime_iso=weights_mtime_iso,
+                holdout_cutoff_iso=cutoff_ts.isoformat(),
+                holdout_end_iso=end_ts.isoformat() if end_ts is not None else None,
+                n_seconds_loaded=n_secs_holdout,
+                n_minutes_after_aggregation=n_holdout_agg,
+                n_minutes_after_neutral_drop=0,
+                n_eligible=0,
+                base_rate=float("nan"),
+                dir_acc=float("nan"),
+                dir_acc_ci_low=float("nan"),
+                dir_acc_ci_high=float("nan"),
+                dir_acc_p_value=float("nan"),
+                log_loss=float("nan"),
+                elapsed_seconds=time.monotonic() - started,
+                bar_minutes=bm,
+                horizon_min=int(horizon),
+                feature_set=feature_set,
+                n_warmup_bars=n_warmup_bars,
+                calibrated=calibrator is not None,
+            ),
+            X_eval,
+            meta_eval,
+        )
+
+    proba = model.predict_proba(X_eval.to_numpy())
+    if proba.ndim == 2 and proba.shape[1] >= 2:
+        p_up = np.asarray(proba[:, 1], dtype=float)
+    else:
+        p_up = np.asarray(proba, dtype=float).ravel()
+
+    if calibrator is not None:
+        from app.highfreq.calibration import apply_calibrator
+        p_up = apply_calibrator(calibrator, p_up)
+
+    y_pred = (p_up >= 0.5).astype(np.int8)
+    y_true = y_eval.to_numpy().astype(np.int8)
+    n_correct = int((y_pred == y_true).sum())
+    ll = _binary_logloss(y_true, p_up)
+    point, ci_lo, ci_hi = bootstrap_dir_acc_ci(y_true, y_pred)
+    p_value = binom_test_p_greater_half(n_correct, len(y_true))
+    base_rate = float(max(y_true.mean(), 1.0 - y_true.mean()))
+
+    report = HoldoutReport(
+        symbol=symbol,
+        evaluated_at=pd.Timestamp.now(tz="UTC").isoformat(),
+        weights_path=weights_str,
+        weights_mtime_iso=weights_mtime_iso,
+        holdout_cutoff_iso=cutoff_ts.isoformat(),
+        holdout_end_iso=end_ts.isoformat() if end_ts is not None else None,
+        n_seconds_loaded=n_secs_holdout,
+        n_minutes_after_aggregation=n_holdout_agg,
+        n_minutes_after_neutral_drop=n_eligible,
+        n_eligible=n_eligible,
+        base_rate=base_rate,
+        dir_acc=point,
+        dir_acc_ci_low=ci_lo,
+        dir_acc_ci_high=ci_hi,
+        dir_acc_p_value=p_value,
+        log_loss=ll,
+        elapsed_seconds=time.monotonic() - started,
+        bar_minutes=bm,
+        horizon_min=int(horizon),
+        feature_set=feature_set,
+        n_warmup_bars=n_warmup_bars,
+        calibrated=calibrator is not None,
+    )
+    return report, X_eval, meta_eval
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -156,9 +363,14 @@ def main(argv: list[str] | None = None) -> int:
                    help="path to .cbm; default = weights/highfreq/<sym>_1m.cbm")
     p.add_argument("--report", default=None,
                    help="path to write JSON report; default = <weights>_holdout.json")
-    p.add_argument("--fallback-days", type=int, default=7,
-                   help="if metrics.json has no holdout_cutoff_iso, use the last "
-                        "N days as the eval window (default 7)")
+    p.add_argument("--cutoff", default=None,
+                   help="explicit fixed UTC ISO-8601 holdout lower bound "
+                        "(overrides metrics.json holdout_cutoff_iso)")
+    p.add_argument("--end", default=None,
+                   help="optional fixed UTC ISO-8601 holdout upper bound "
+                        "(overrides metrics.json holdout_end_iso)")
+    p.add_argument("--warmup-bars", type=int, default=60,
+                   help="causal pre-cutoff bars to fetch for lag/rolling warm-up (default 60)")
     p.add_argument("--log-level", default=os.getenv("LOG_LEVEL", "INFO"))
     args = p.parse_args(argv)
 
@@ -232,228 +444,120 @@ def main(argv: list[str] | None = None) -> int:
             pass
         return 0
 
-    cutoff_iso = _read_holdout_cutoff_from_metrics(metrics_path)
+    metrics_json = _read_metrics_json(metrics_path)
+    cli_cutoff = str(args.cutoff).strip() if args.cutoff else ""
+    cutoff_iso = cli_cutoff or _read_holdout_cutoff_from_metrics(metrics_path)
     if cutoff_iso is None:
-        from datetime import datetime as _dt, timedelta as _td, timezone as _tz
-        cutoff_iso = (_dt.now(tz=_tz.utc) - _td(days=args.fallback_days)).isoformat()
-        logger.warning(
-            "metrics.json missing holdout_cutoff_iso — falling back to "
-            "last %d days (cutoff=%s)", args.fallback_days, cutoff_iso,
+        logger.error(
+            "metrics.json (%s) lacks holdout_cutoff_iso and --cutoff was not supplied; "
+            "refusing to guess a fallback window that could overlap training data",
+            metrics_path,
         )
-    else:
-        logger.info("evaluating holdout: cutoff=%s", cutoff_iso)
+        return 2
+
+    from app.highfreq.temporal_splits import to_utc_timestamp
+
+    cutoff_ts = to_utc_timestamp(cutoff_iso, name="cutoff")
+    train_max_le_raw = metrics_json.get("train_max_label_end_iso")
+    if train_max_le_raw is not None and str(train_max_le_raw).strip():
+        train_max_le_ts = to_utc_timestamp(
+            str(train_max_le_raw).strip(), name="train_max_label_end_iso",
+        )
+        if cutoff_ts < train_max_le_ts:
+            logger.error(
+                "refusing holdout evaluation: cutoff=%s is earlier than model's "
+                "train_max_label_end_iso=%s (would evaluate on training data)",
+                cutoff_ts.isoformat(), train_max_le_ts.isoformat(),
+            )
+            return 2
+
+    end_iso = args.end or metrics_json.get("holdout_end_iso") or None
+    bar_minutes = max(1, int(metrics_json.get("bar_minutes", 1)))
+    horizon_min = max(1, int(metrics_json.get("horizon_min", 1)))
+    neutral_band_bps = metrics_json.get("neutral_band_bps")
+    feature_set_for_eval = str(metrics_json.get("feature_set", "microstructure"))
+    logger.info(
+        "evaluating holdout: cutoff=%s end=%s feature_set=%s bar_minutes=%d horizon=%d",
+        cutoff_iso, end_iso, feature_set_for_eval, bar_minutes, horizon_min,
+    )
 
     dsn = os.getenv("DATABASE_URL")
     if not dsn:
         logger.error("DATABASE_URL is required")
         return 2
 
-    # Lazy imports — keeps `python -m tools.eval_frozen_holdout --help`
-    # snappy even on a fresh checkout without catboost installed.
-    import numpy as np
     import pandas as pd
-    from app.highfreq.feature_pipeline import (
-        FEATURE_COLUMNS, NEUTRAL_BAND_BPS, make_supervised,
-    )
-    from app.highfreq.trainer import (
-        _binary_logloss, binom_test_p_greater_half, bootstrap_dir_acc_ci,
-        load_seconds, _make_supervised_for_feature_set,
-    )
+    from catboost import CatBoostClassifier
+    from app.highfreq.calibration import calibrator_path_for, load_calibrator
+    from app.highfreq.trainer import load_seconds
 
-    # Read the model's feature_set from its metrics.json so this script
-    # works for cross_asset / long_horizon models, not just the legacy
-    # 18-col microstructure default. Without this dispatch the
-    # CatBoost predict_proba blows up with "Feature N is present in
-    # model but not in pool" because the X matrix is 18-wide while
-    # the model expects 22 (BTC cross_asset) or 27 (ETH/BNB cross_asset).
-    feature_set_for_eval = "microstructure"
-    metrics_path_for_eval = weights_path.with_name(
-        weights_path.stem + "_metrics.json"
-    )
-    if metrics_path_for_eval.exists():
+    end_ts = to_utc_timestamp(end_iso, name="end") if end_iso is not None else None
+    warmup_td = pd.Timedelta(minutes=max(1, int(args.warmup_bars)) * bar_minutes)
+    fetch_start = cutoff_ts - warmup_td
+    now_utc = pd.Timestamp.now(tz="UTC")
+    since_hours = max(1.0, (now_utc - fetch_start).total_seconds() / 3600.0 + 1.0)
+
+    df_secs = load_seconds(dsn, symbol=symbol, since_hours=since_hours)
+    df_secs = df_secs.loc[pd.to_datetime(df_secs["ts"], utc=True) >= fetch_start].copy()
+
+    ref_df_secs = None
+    if feature_set_for_eval == "cross_asset" and symbol.upper() != "BTCUSDT":
         try:
-            metrics_json = json.loads(metrics_path_for_eval.read_text())
-            feature_set_for_eval = str(
-                metrics_json.get("feature_set", "microstructure")
+            ref_df_secs = load_seconds(dsn, symbol="BTCUSDT", since_hours=since_hours)
+            ref_df_secs = ref_df_secs.loc[
+                pd.to_datetime(ref_df_secs["ts"], utc=True) >= fetch_start
+            ].copy()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "failed to load BTC reference for cross_asset; zero-filling: %s", exc,
             )
-        except Exception:
-            feature_set_for_eval = "microstructure"
-    logger.info(
-        "model feature_set=%s (read from metrics.json)",
-        feature_set_for_eval,
+            ref_df_secs = pd.DataFrame()
+
+    futures_df_secs = None
+    if feature_set_for_eval == "microstructure_v3":
+        try:
+            futures_df_secs = load_seconds(
+                dsn, symbol=symbol, since_hours=since_hours, venue="futures",
+            )
+            futures_df_secs = futures_df_secs.loc[
+                pd.to_datetime(futures_df_secs["ts"], utc=True) >= fetch_start
+            ].copy()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "failed to load %s futures seconds for microstructure_v3; zero-filling: %s",
+                symbol, exc,
+            )
+            futures_df_secs = None
+
+    clf = CatBoostClassifier()
+    clf.load_model(str(weights_path))
+    cal = load_calibrator(calibrator_path_for(weights_path))
+
+    report, _X_eval, _meta_eval = evaluate_holdout_seconds(
+        df_secs,
+        model=clf,
+        symbol=symbol,
+        cutoff_iso=cutoff_ts.isoformat(),
+        end_iso=end_ts.isoformat() if end_ts is not None else None,
+        bar_minutes=bar_minutes,
+        horizon=horizon_min,
+        neutral_band_bps=neutral_band_bps,
+        feature_set=feature_set_for_eval,
+        reference_df_secs=ref_df_secs,
+        futures_df_secs=futures_df_secs,
+        calibrator=cal,
+        weights_path=weights_path,
     )
-
-    started = time.monotonic()
-
-    # Load enough seconds to cover the holdout window — fallback_days
-    # is generous; 24-hour padding ensures we don't miss the boundary.
-    df_secs = load_seconds(
-        dsn, symbol=symbol, since_hours=(args.fallback_days + 1) * 24,
-    )
-    cutoff_ts = pd.Timestamp(cutoff_iso)
-    df_secs = df_secs.loc[df_secs["ts"] >= cutoff_ts].copy()
-    n_secs = len(df_secs)
-    logger.info("loaded %d seconds in holdout window", n_secs)
-
-    if n_secs == 0:
-        logger.warning("no holdout data yet — model is younger than cutoff")
-        report = HoldoutReport(
-            symbol=symbol,
-            evaluated_at=pd.Timestamp.utcnow().isoformat(),
-            weights_path=str(weights_path),
-            weights_mtime_iso=pd.Timestamp(weights_path.stat().st_mtime, unit="s", tz="UTC").isoformat(),
-            holdout_cutoff_iso=cutoff_iso,
-            n_seconds_loaded=0,
-            n_minutes_after_aggregation=0,
-            n_minutes_after_neutral_drop=0,
-            n_eligible=0,
-            base_rate=float("nan"),
-            dir_acc=float("nan"),
-            dir_acc_ci_low=float("nan"),
-            dir_acc_ci_high=float("nan"),
-            dir_acc_p_value=float("nan"),
-            log_loss=float("nan"),
-            elapsed_seconds=time.monotonic() - started,
+    if report.n_eligible > 0:
+        logger.info(
+            "HOLDOUT EVAL | symbol=%s | n=%d | dir_acc=%.4f [%.4f, %.4f] | "
+            "p=%.4f | logloss=%.4f | base_rate=%.4f",
+            symbol, report.n_eligible,
+            report.dir_acc, report.dir_acc_ci_low, report.dir_acc_ci_high,
+            report.dir_acc_p_value, report.log_loss, report.base_rate,
         )
     else:
-        from app.highfreq.feature_pipeline import aggregate_to_minute
-        minute_df = aggregate_to_minute(df_secs)
-        n_min = len(minute_df)
-
-        # cross_asset on ETH/BNB needs BTC seconds aligned to the same
-        # window as a reference. For BTC itself there's no reference
-        # (would be identity); microstructure / long_horizon don't need
-        # one either.
-        ref_df_secs = None
-        if feature_set_for_eval == "cross_asset" and symbol.upper() != "BTCUSDT":
-            try:
-                ref_df_secs = load_seconds(
-                    dsn, symbol="BTCUSDT",
-                    since_hours=(args.fallback_days + 1) * 24,
-                )
-                ref_df_secs = ref_df_secs.loc[
-                    ref_df_secs["ts"] >= cutoff_ts
-                ].copy()
-                logger.info(
-                    "loaded %d BTCUSDT reference seconds for cross_asset",
-                    len(ref_df_secs),
-                )
-            except Exception as exc:  # noqa: BLE001
-                logger.warning(
-                    "failed to load BTC reference for cross_asset; "
-                    "cross-asset cols will be zero-filled: %s", exc,
-                )
-                ref_df_secs = None
-
-        # microstructure_v3 (T.23.b): load matching futures seconds for
-        # the same wall-clock window so the 5 futures-basis features
-        # can be computed during eval. Cold-start safe — if the load
-        # fails, the v3 pipeline zero-fills those 5 cols so the eval
-        # still runs (with a degraded feature set, naturally).
-        futures_df_secs = None
-        if feature_set_for_eval == "microstructure_v3":
-            try:
-                futures_df_secs = load_seconds(
-                    dsn, symbol=symbol,
-                    since_hours=(args.fallback_days + 1) * 24,
-                    venue="futures",
-                )
-                futures_df_secs = futures_df_secs.loc[
-                    futures_df_secs["ts"] >= cutoff_ts
-                ].copy()
-                logger.info(
-                    "loaded %d %s futures seconds for microstructure_v3 holdout",
-                    len(futures_df_secs), symbol,
-                )
-            except Exception as exc:  # noqa: BLE001
-                logger.warning(
-                    "failed to load %s futures seconds for microstructure_v3; "
-                    "5 futures cols will zero-fill: %s", symbol, exc,
-                )
-                futures_df_secs = None
-
-        X, y, meta = _make_supervised_for_feature_set(
-            df_secs,
-            feature_set=feature_set_for_eval,
-            bar_minutes=1,
-            reference_df_secs=ref_df_secs,
-            target_symbol=symbol,
-            futures_df_secs=futures_df_secs,
-        )
-        n_eligible = len(X)
-
-        if n_eligible == 0:
-            logger.warning("0 eligible bars in holdout (all neutral-band-dropped?)")
-            report = HoldoutReport(
-                symbol=symbol,
-                evaluated_at=pd.Timestamp.utcnow().isoformat(),
-                weights_path=str(weights_path),
-                weights_mtime_iso=pd.Timestamp(weights_path.stat().st_mtime, unit="s", tz="UTC").isoformat(),
-                holdout_cutoff_iso=cutoff_iso,
-                n_seconds_loaded=n_secs,
-                n_minutes_after_aggregation=n_min,
-                n_minutes_after_neutral_drop=0,
-                n_eligible=0,
-                base_rate=float("nan"),
-                dir_acc=float("nan"),
-                dir_acc_ci_low=float("nan"),
-                dir_acc_ci_high=float("nan"),
-                dir_acc_p_value=float("nan"),
-                log_loss=float("nan"),
-                elapsed_seconds=time.monotonic() - started,
-            )
-        else:
-            from catboost import CatBoostClassifier
-            clf = CatBoostClassifier()
-            clf.load_model(str(weights_path))
-
-            # X is already in the canonical column order returned by
-            # _make_supervised_for_feature_set — pass through directly
-            # rather than reindexing on FEATURE_COLUMNS (which would
-            # silently truncate cross_asset's 22/27 cols to 18).
-            X_arr = X.to_numpy()
-            proba = clf.predict_proba(X_arr)
-            # Defensive: predict_proba shape (N, 2). Class-1 column is
-            # P(up). Mirrors how walk_forward_evaluate consumes it.
-            if proba.ndim == 2 and proba.shape[1] >= 2:
-                p_up = proba[:, 1]
-            else:
-                p_up = np.asarray(proba).ravel()
-            y_pred = (p_up > 0.5).astype(np.int8)
-            y_true = y.to_numpy().astype(np.int8)
-
-            n_correct = int((y_pred == y_true).sum())
-            dir_acc = n_correct / max(1, len(y_true))
-            ll = _binary_logloss(y_true, p_up)
-            point, ci_lo, ci_hi = bootstrap_dir_acc_ci(y_true, y_pred)
-            p_value = binom_test_p_greater_half(n_correct, len(y_true))
-            base_rate = float(max(y_true.mean(), 1.0 - y_true.mean()))
-
-            logger.info(
-                "HOLDOUT EVAL | symbol=%s | n=%d | dir_acc=%.4f [%.4f, %.4f] | "
-                "p=%.4f | logloss=%.4f | base_rate=%.4f",
-                symbol, len(y_true),
-                point, ci_lo, ci_hi, p_value, ll, base_rate,
-            )
-
-            report = HoldoutReport(
-                symbol=symbol,
-                evaluated_at=pd.Timestamp.utcnow().isoformat(),
-                weights_path=str(weights_path),
-                weights_mtime_iso=pd.Timestamp(weights_path.stat().st_mtime, unit="s", tz="UTC").isoformat(),
-                holdout_cutoff_iso=cutoff_iso,
-                n_seconds_loaded=n_secs,
-                n_minutes_after_aggregation=n_min,
-                n_minutes_after_neutral_drop=n_eligible,
-                n_eligible=n_eligible,
-                base_rate=base_rate,
-                dir_acc=point,
-                dir_acc_ci_low=ci_lo,
-                dir_acc_ci_high=ci_hi,
-                dir_acc_p_value=p_value,
-                log_loss=ll,
-                elapsed_seconds=time.monotonic() - started,
-            )
+        logger.warning("0 eligible bars in holdout window [%s, %s)", cutoff_iso, end_iso)
 
     report_path = (
         Path(args.report) if args.report

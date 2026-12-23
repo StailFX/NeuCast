@@ -137,10 +137,11 @@ def evaluate_one_combo(
     random_seed: int = 42,
 ) -> SweepResult:
     """One combo: aggregate, build features, walk-forward CV, score."""
+    from app.highfreq.temporal_splits import iter_purged_walk_forward_folds
     from app.highfreq.trainer import _make_supervised_for_feature_set
 
     started = time.monotonic()
-    X, y, _ = _make_supervised_for_feature_set(
+    X, y, meta = _make_supervised_for_feature_set(
         df_secs, feature_set=feature_set, bar_minutes=bar_minutes,
         horizon=1, neutral_band_bps=neutral_band_bps,
         reference_df_secs=reference_df_secs, target_symbol=symbol,
@@ -163,14 +164,21 @@ def evaluate_one_combo(
     yp_pool: list[int] = []
     proba_pool: list[float] = []
     n_folds = 0
-    train_end = initial_train_bars
-    while train_end + test_fold_bars <= n_kept:
-        X_tr = X.iloc[:train_end].to_numpy()
-        y_tr = y.iloc[:train_end].to_numpy()
-        X_te = X.iloc[train_end:train_end + test_fold_bars].to_numpy()
-        y_te = y.iloc[train_end:train_end + test_fold_bars].to_numpy()
+    for pf in iter_purged_walk_forward_folds(
+        meta,
+        initial_train_bars=initial_train_bars,
+        test_fold_bars=test_fold_bars,
+        step_bars=step_bars,
+        min_train_samples=1,
+        bar_minutes=bar_minutes,
+        horizon=1,
+        embargo_bars=0,
+    ):
+        X_tr = X.iloc[pf.train_idx].to_numpy()
+        y_tr = y.iloc[pf.train_idx].to_numpy()
+        X_te = X.iloc[pf.test_idx].to_numpy()
+        y_te = y.iloc[pf.test_idx].to_numpy()
         if len(set(y_tr.tolist())) < 2:
-            train_end += step_bars
             continue
         clf = CatBoostClassifier(
             iterations=iterations,
@@ -185,12 +193,11 @@ def evaluate_one_combo(
         )
         clf.fit(X_tr, y_tr)
         proba = clf.predict_proba(X_te)[:, 1]
-        y_hat = (proba > 0.5).astype(int)
+        y_hat = (proba >= 0.5).astype(int)
         yt_pool.extend(y_te.tolist())
         yp_pool.extend(y_hat.tolist())
         proba_pool.extend(proba.tolist())
         n_folds += 1
-        train_end += step_bars
 
     if not yt_pool:
         return SweepResult(

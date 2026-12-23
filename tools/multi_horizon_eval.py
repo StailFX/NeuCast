@@ -207,7 +207,7 @@ def evaluate_one_horizon(
         minute_df, feature_set=feature_set, bar_minutes=bar_minutes,
         reference_df_secs=reference_df_secs, target_symbol=symbol,
     )
-    X, y, _ = select_supervised_rows(
+    X, y, meta = select_supervised_rows(
         minute_df, features, horizon=1, neutral_band_bps=neutral_band_bps,
         bar_minutes=bar_minutes,
     )
@@ -251,21 +251,28 @@ def evaluate_one_horizon(
     except ImportError:
         raise RuntimeError("catboost required: pip install catboost")
 
+    from app.highfreq.temporal_splits import iter_purged_walk_forward_folds
+
     folds_y_true: list[int] = []
     folds_y_pred: list[int] = []
     n_folds = 0
-    train_end = initial_train_bars
-    while train_end + test_fold_bars <= n_bars_kept:
-        # Embargo: drop the last ``embargo_bars`` from train fold to
-        # avoid target-leakage with test fold (release O.7C).
-        train_eff_end = max(0, train_end - max(0, embargo_bars))
-        X_tr = X.iloc[:train_eff_end].to_numpy()
-        y_tr = y.iloc[:train_eff_end].to_numpy()
-        X_te = X.iloc[train_end:train_end + test_fold_bars].to_numpy()
-        y_te = y.iloc[train_end:train_end + test_fold_bars].to_numpy()
-        # Skip degenerate folds where one class isn't present in train.
-        if len(X_tr) < 100 or len(set(y_tr.tolist())) < 2:
-            train_end += step_bars
+    purge_allowance = 1 + max(0, int(embargo_bars))
+    min_tr = min(100, max(2, int(initial_train_bars) - purge_allowance))
+    for pf in iter_purged_walk_forward_folds(
+        meta,
+        initial_train_bars=initial_train_bars,
+        test_fold_bars=test_fold_bars,
+        step_bars=step_bars,
+        min_train_samples=min_tr,
+        bar_minutes=bar_minutes,
+        horizon=1,
+        embargo_bars=max(0, int(embargo_bars)),
+    ):
+        X_tr = X.iloc[pf.train_idx].to_numpy()
+        y_tr = y.iloc[pf.train_idx].to_numpy()
+        X_te = X.iloc[pf.test_idx].to_numpy()
+        y_te = y.iloc[pf.test_idx].to_numpy()
+        if len(set(y_tr.tolist())) < 2:
             continue
         clf = CatBoostClassifier(
             iterations=catboost_iterations,
@@ -277,7 +284,6 @@ def evaluate_one_horizon(
             verbose=False,
             allow_writing_files=False,
         )
-        # Sample weighting: recent bars matter more (release O.3D).
         if sample_weight_half_life > 0:
             n_tr = len(X_tr)
             age = np.arange(n_tr - 1, -1, -1, dtype=float)
@@ -285,11 +291,10 @@ def evaluate_one_horizon(
             clf.fit(X_tr, y_tr, sample_weight=sw)
         else:
             clf.fit(X_tr, y_tr)
-        y_hat = (clf.predict_proba(X_te)[:, 1] > 0.5).astype(int)
+        y_hat = (clf.predict_proba(X_te)[:, 1] >= 0.5).astype(int)
         folds_y_true.extend(y_te.tolist())
         folds_y_pred.extend(y_hat.tolist())
         n_folds += 1
-        train_end += step_bars
 
     if not folds_y_true:
         return HorizonEvalRow(
@@ -418,18 +423,29 @@ def evaluate_joint_horizon(
 
     from catboost import CatBoostClassifier
 
+    from app.highfreq.temporal_splits import iter_purged_walk_forward_folds
+
     folds_y_true: list[int] = []
     folds_y_pred: list[int] = []
     n_folds = 0
-    train_end = initial_train_bars
-    while train_end + test_fold_bars <= n_bars_kept:
-        train_eff_end = max(0, train_end - max(0, embargo_bars))
-        X_tr = X.iloc[:train_eff_end].to_numpy()
-        y_tr = y.iloc[:train_eff_end].to_numpy()
-        X_te = X.iloc[train_end:train_end + test_fold_bars].to_numpy()
-        y_te = y.iloc[train_end:train_end + test_fold_bars].to_numpy()
-        if len(X_tr) < 100 or len(set(y_tr.tolist())) < 2:
-            train_end += step_bars
+    n_syms = max(1, len(df_secs_by_symbol))
+    purge_allowance = n_syms * (1 + max(0, int(embargo_bars)))
+    min_tr = min(100, max(2, int(initial_train_bars) - purge_allowance))
+    for pf in iter_purged_walk_forward_folds(
+        meta,
+        initial_train_bars=initial_train_bars,
+        test_fold_bars=test_fold_bars,
+        step_bars=step_bars,
+        min_train_samples=min_tr,
+        bar_minutes=bar_minutes,
+        horizon=1,
+        embargo_bars=max(0, int(embargo_bars)),
+    ):
+        X_tr = X.iloc[pf.train_idx].to_numpy()
+        y_tr = y.iloc[pf.train_idx].to_numpy()
+        X_te = X.iloc[pf.test_idx].to_numpy()
+        y_te = y.iloc[pf.test_idx].to_numpy()
+        if len(set(y_tr.tolist())) < 2:
             continue
         clf = CatBoostClassifier(
             iterations=catboost_iterations,
@@ -448,11 +464,10 @@ def evaluate_joint_horizon(
             clf.fit(X_tr, y_tr, sample_weight=sw)
         else:
             clf.fit(X_tr, y_tr)
-        y_hat = (clf.predict_proba(X_te)[:, 1] > 0.5).astype(int)
+        y_hat = (clf.predict_proba(X_te)[:, 1] >= 0.5).astype(int)
         folds_y_true.extend(y_te.tolist())
         folds_y_pred.extend(y_hat.tolist())
         n_folds += 1
-        train_end += step_bars
 
     if not folds_y_true:
         return HorizonEvalRow(
@@ -639,6 +654,8 @@ def main(argv: list[str] | None = None) -> int:
                         step_bars=step_bars,
                         neutral_band_bps=neutral,
                         use_long_horizon_features=use_lh,
+                        sample_weight_half_life=args.sample_weight_half_life,
+                        embargo_bars=args.embargo_bars,
                     )
                     # Tag with which joint variant for the table.
                     row = HorizonEvalRow(**{**asdict(row), "feature_set": fset})

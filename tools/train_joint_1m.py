@@ -55,11 +55,12 @@ import math
 import os
 import sys
 import time
-from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 
 import numpy as np
+import pandas as pd
 
 logger = logging.getLogger("train_joint_1m")
 
@@ -110,6 +111,167 @@ def _bayesian_ci(k: int, n: int, alpha: float = 0.05) -> tuple[float, float]:
             float(beta.ppf(1 - alpha / 2, a, b)))
 
 
+def evaluate_joint_walk_forward_oof(
+    X: pd.DataFrame,
+    y: pd.Series,
+    meta: pd.DataFrame,
+    *,
+    initial_train_bars: int,
+    test_fold_bars: int,
+    step_bars: int,
+    bar_minutes: int = 1,
+    horizon: int = 1,
+    embargo_bars: int = _EMBARGO_BARS,
+    purge_bars: int = 0,
+    min_train_samples: int = 100,
+    iterations: int = _CATBOOST_ITERATIONS,
+    depth: int = _CATBOOST_DEPTH,
+    learning_rate: float = _CATBOOST_LEARNING_RATE,
+    sample_weight_half_life_bars: int = _SAMPLE_WEIGHT_HALF_LIFE_BARS,
+    random_seed: int = _CATBOOST_RANDOM_SEED,
+) -> tuple[list[dict[str, Any]], pd.DataFrame]:
+    """Purged timestamp-aligned walk-forward CV returning folds and timestamped OOS preds."""
+    from catboost import CatBoostClassifier
+    from app.highfreq.temporal_splits import iter_purged_walk_forward_folds, resolve_label_end
+
+    meta_reset = meta.reset_index(drop=True)
+    minutes = pd.to_datetime(meta_reset["minute"], utc=True)
+    label_ends = resolve_label_end(meta_reset, bar_minutes=bar_minutes, horizon=horizon)
+    X_reset = X.reset_index(drop=True)
+    y_reset = y.reset_index(drop=True)
+
+    folds_meta: list[dict[str, Any]] = []
+    pred_rows: list[dict[str, Any]] = []
+
+    purged_folds = iter_purged_walk_forward_folds(
+        meta_reset,
+        initial_train_bars=initial_train_bars,
+        test_fold_bars=test_fold_bars,
+        step_bars=step_bars,
+        min_train_samples=min_train_samples,
+        bar_minutes=bar_minutes,
+        horizon=horizon,
+        embargo_bars=embargo_bars,
+        purge_bars=purge_bars,
+    )
+    for pf in purged_folds:
+        X_tr = X_reset.iloc[pf.train_idx].to_numpy()
+        y_tr = y_reset.iloc[pf.train_idx].to_numpy()
+        X_te = X_reset.iloc[pf.test_idx].to_numpy()
+        y_te = y_reset.iloc[pf.test_idx].to_numpy()
+        if len(set(y_tr.tolist())) < 2:
+            continue
+
+        clf = CatBoostClassifier(
+            iterations=iterations,
+            depth=depth,
+            learning_rate=learning_rate,
+            loss_function="Logloss",
+            thread_count=int(os.getenv("OMP_NUM_THREADS", "2")),
+            random_seed=random_seed,
+            verbose=False,
+            allow_writing_files=False,
+        )
+        if sample_weight_half_life_bars > 0:
+            n_tr = len(X_tr)
+            age = np.arange(n_tr - 1, -1, -1, dtype=float)
+            sw = np.power(2.0, -age / float(sample_weight_half_life_bars))
+            clf.fit(X_tr, y_tr, sample_weight=sw)
+        else:
+            clf.fit(X_tr, y_tr)
+
+        proba = clf.predict_proba(X_te)[:, 1]
+        y_hat = (proba >= 0.5).astype(np.int8)
+        n_correct = int((y_hat == y_te).sum())
+        n_total = int(len(y_te))
+        fold_dir_acc = n_correct / max(1, n_total)
+        eps = 1e-15
+        ll = -float(
+            (y_te * np.log(np.clip(proba, eps, 1 - eps))
+             + (1 - y_te) * np.log(np.clip(1 - proba, eps, 1 - eps)))
+            .mean()
+        )
+        fold_idx = len(folds_meta)
+        folds_meta.append({
+            "fold_idx": fold_idx,
+            "train_start": pf.train_start.isoformat(),
+            "train_end": pf.train_end.isoformat(),
+            "train_max_label_end": pf.train_max_label_end.isoformat(),
+            "test_start": pf.test_start.isoformat(),
+            "test_end": pf.test_end.isoformat(),
+            "n_train": int(len(X_tr)),
+            "n_test": n_total,
+            "dir_acc": fold_dir_acc,
+            "log_loss": ll,
+        })
+        for offset, row_pos in enumerate(pf.test_idx):
+            pred_rows.append({
+                "minute": minutes.iloc[int(row_pos)],
+                "label_end": label_ends.iloc[int(row_pos)],
+                "y_true": int(y_te[offset]),
+                "y_pred": int(y_hat[offset]),
+                "proba": float(proba[offset]),
+                "fold_idx": fold_idx,
+            })
+
+    if not pred_rows:
+        return folds_meta, pd.DataFrame(
+            columns=["minute", "label_end", "y_true", "y_pred", "proba", "fold_idx"],
+        )
+    return folds_meta, pd.DataFrame(pred_rows)
+
+
+def evaluate_joint_walk_forward(
+    X: pd.DataFrame,
+    y: pd.Series,
+    meta: pd.DataFrame,
+    *,
+    initial_train_bars: int,
+    test_fold_bars: int,
+    step_bars: int,
+    bar_minutes: int = 1,
+    horizon: int = 1,
+    embargo_bars: int = _EMBARGO_BARS,
+    purge_bars: int = 0,
+    min_train_samples: int = 100,
+    iterations: int = _CATBOOST_ITERATIONS,
+    depth: int = _CATBOOST_DEPTH,
+    learning_rate: float = _CATBOOST_LEARNING_RATE,
+    sample_weight_half_life_bars: int = _SAMPLE_WEIGHT_HALF_LIFE_BARS,
+    random_seed: int = _CATBOOST_RANDOM_SEED,
+) -> tuple[list[dict[str, Any]], np.ndarray, np.ndarray, np.ndarray]:
+    """Purged timestamp-aligned walk-forward CV for multi-symbol joint data."""
+    folds_meta, preds_df = evaluate_joint_walk_forward_oof(
+        X, y, meta,
+        initial_train_bars=initial_train_bars,
+        test_fold_bars=test_fold_bars,
+        step_bars=step_bars,
+        bar_minutes=bar_minutes,
+        horizon=horizon,
+        embargo_bars=embargo_bars,
+        purge_bars=purge_bars,
+        min_train_samples=min_train_samples,
+        iterations=iterations,
+        depth=depth,
+        learning_rate=learning_rate,
+        sample_weight_half_life_bars=sample_weight_half_life_bars,
+        random_seed=random_seed,
+    )
+    if preds_df.empty:
+        return (
+            folds_meta,
+            np.array([], dtype=np.int8),
+            np.array([], dtype=np.int8),
+            np.array([], dtype=float),
+        )
+    return (
+        folds_meta,
+        preds_df["y_true"].to_numpy(dtype=np.int8),
+        preds_df["y_pred"].to_numpy(dtype=np.int8),
+        preds_df["proba"].to_numpy(dtype=float),
+    )
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--symbols", nargs="+",
@@ -132,6 +294,12 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--use-long-horizon-features", action="store_true",
                    help="use TA features (OHLC/EMA/RSI) instead of "
                         "microstructure. Recommended for bar-minutes >= 5.")
+    p.add_argument("--frozen-holdout-days", type=int, default=0,
+                   help="reserve last N days from training/CV (default 0).")
+    p.add_argument("--holdout-cutoff", default=None,
+                   help="explicit fixed UTC ISO-8601 holdout cutoff.")
+    p.add_argument("--holdout-end", default=None,
+                   help="optional fixed UTC ISO-8601 holdout upper bound.")
     p.add_argument("--log-level", default=os.getenv("LOG_LEVEL", "INFO"))
     args = p.parse_args(argv)
 
@@ -166,7 +334,13 @@ def main(argv: list[str] | None = None) -> int:
         joint_long_horizon_columns,
     )
     from app.highfreq.feature_pipeline import aggregate_to_minute
-    import pandas as pd
+    from app.highfreq.temporal_splits import (
+        resolve_holdout_bounds,
+        resolve_label_end,
+        split_calibration_and_conformal,
+        split_holdout_by_label_end,
+    )
+    from app.highfreq.trainer import _compute_conformal_quantiles
 
     bm = int(args.bar_minutes)
     neutral_bps = (
@@ -183,14 +357,12 @@ def main(argv: list[str] | None = None) -> int:
         bm, feature_set_label, neutral_bps, len(feature_columns),
     )
 
-    # Diagnostic: post-aggregation bar count.
-    pooled_secs = pd.concat(
-        df_secs_by_symbol.values(), ignore_index=True, sort=False,
-    )
+    frames = [df for df in df_secs_by_symbol.values() if not df.empty]
+    pooled_secs = pd.concat(frames, ignore_index=True, sort=False) if frames else pd.DataFrame()
     minute_df = aggregate_to_minute(pooled_secs, bar_minutes=bm)
     n_bars_agg = int(len(minute_df))
 
-    X, y, _meta = make_joint_supervised(
+    X, y, meta = make_joint_supervised(
         df_secs_by_symbol,
         neutral_band_bps=neutral_bps,
         bar_minutes=bm,
@@ -204,95 +376,79 @@ def main(argv: list[str] | None = None) -> int:
         100.0 * n_bars_kept / max(1, n_bars_agg),
     )
 
-    # ── 3. Walk-forward CV ────────────────────────────────────────────
+    cutoff_ts, end_ts = resolve_holdout_bounds(
+        holdout_cutoff_iso=args.holdout_cutoff,
+        holdout_end_iso=args.holdout_end,
+        frozen_holdout_days=args.frozen_holdout_days,
+        now=started_at,
+    )
+    holdout_cutoff_iso: str | None = None
+    holdout_end_iso: str | None = end_ts.isoformat() if end_ts is not None else None
+    n_in_holdout: int | None = None
+    n_purged_at_holdout = 0
+    train_max_label_end_iso: str | None = None
+    if cutoff_ts is not None and not meta.empty:
+        split = split_holdout_by_label_end(
+            meta,
+            cutoff=cutoff_ts,
+            end=end_ts,
+            bar_minutes=bm,
+            horizon=1,
+            embargo_bars=_EMBARGO_BARS,
+        )
+        holdout_cutoff_iso = split.cutoff.isoformat()
+        n_in_holdout = split.n_holdout
+        n_purged_at_holdout = split.n_purged
+        train_max_label_end_iso = (
+            split.train_max_label_end.isoformat()
+            if split.train_max_label_end is not None else None
+        )
+        X = X.loc[split.train_mask].reset_index(drop=True)
+        y = y.loc[split.train_mask].reset_index(drop=True)
+        meta = meta.loc[split.train_mask].reset_index(drop=True)
+    elif not meta.empty:
+        train_max_label_end_iso = resolve_label_end(
+            meta, bar_minutes=bm, horizon=1,
+        ).max().isoformat()
+
+    # ── 3. Purged multi-symbol Walk-forward CV ────────────────────────
     initial_train_bars = max(60, int(_DEFAULT_INITIAL_TRAIN_BARS_PER_HOUR * 24 / bm))
     test_fold_bars = max(5, int(_DEFAULT_TEST_FOLD_BARS_PER_HOUR / bm))
     step_bars = test_fold_bars
 
-    if n_bars_kept < initial_train_bars + test_fold_bars:
+    if len(X) < initial_train_bars + test_fold_bars:
         logger.error(
             "not enough data: need >= %d bars (initial=%d + test=%d), have %d",
             initial_train_bars + test_fold_bars,
-            initial_train_bars, test_fold_bars, n_bars_kept,
+            initial_train_bars, test_fold_bars, len(X),
         )
         return 1
 
     from catboost import CatBoostClassifier
 
-    folds_meta: list[dict] = []
-    pooled_y_true: list[int] = []
-    pooled_y_pred: list[int] = []
-    pooled_proba: list[float] = []  # for calibration fitting later
-    pooled_log_loss: list[float] = []
-    train_end = initial_train_bars
-    fold_idx = 0
-
-    while train_end + test_fold_bars <= n_bars_kept:
-        train_eff_end = max(0, train_end - max(0, _EMBARGO_BARS))
-        X_tr = X.iloc[:train_eff_end].to_numpy()
-        y_tr = y.iloc[:train_eff_end].to_numpy()
-        X_te = X.iloc[train_end:train_end + test_fold_bars].to_numpy()
-        y_te = y.iloc[train_end:train_end + test_fold_bars].to_numpy()
-        if len(X_tr) < 100 or len(set(y_tr.tolist())) < 2:
-            train_end += step_bars
-            continue
-
-        clf = CatBoostClassifier(
-            iterations=_CATBOOST_ITERATIONS,
-            depth=_CATBOOST_DEPTH,
-            learning_rate=_CATBOOST_LEARNING_RATE,
-            loss_function="Logloss",
-            thread_count=int(os.getenv("OMP_NUM_THREADS", "2")),
-            random_seed=_CATBOOST_RANDOM_SEED,
-            verbose=False,
-            allow_writing_files=False,
-        )
-        if _SAMPLE_WEIGHT_HALF_LIFE_BARS > 0:
-            n_tr = len(X_tr)
-            age = np.arange(n_tr - 1, -1, -1, dtype=float)
-            sw = np.power(2.0, -age / float(_SAMPLE_WEIGHT_HALF_LIFE_BARS))
-            clf.fit(X_tr, y_tr, sample_weight=sw)
-        else:
-            clf.fit(X_tr, y_tr)
-
-        proba = clf.predict_proba(X_te)[:, 1]
-        y_hat = (proba > 0.5).astype(int)
-
-        # Per-fold dir_acc + log-loss for the report breakdown.
-        n_correct = int((y_hat == y_te).sum())
-        n_total = int(len(y_te))
-        fold_dir_acc = n_correct / max(1, n_total)
-        # numerically safe log-loss
-        eps = 1e-15
-        ll = -float(
-            (y_te * np.log(np.clip(proba, eps, 1 - eps))
-             + (1 - y_te) * np.log(np.clip(1 - proba, eps, 1 - eps)))
-            .mean()
-        )
-
-        folds_meta.append({
-            "fold_idx": fold_idx,
-            "n_train": int(len(X_tr)),
-            "n_test": n_total,
-            "dir_acc": fold_dir_acc,
-            "log_loss": ll,
-        })
-        pooled_y_true.extend(y_te.tolist())
-        pooled_y_pred.extend(y_hat.tolist())
-        pooled_proba.extend(proba.tolist())
-        pooled_log_loss.append(ll)
-
-        fold_idx += 1
-        train_end += step_bars
+    n_syms = max(1, len(args.symbols))
+    min_tr_joint = min(100, max(2, initial_train_bars - n_syms * (1 + _EMBARGO_BARS)))
+    folds_meta, preds_df = evaluate_joint_walk_forward_oof(
+        X, y, meta,
+        initial_train_bars=initial_train_bars,
+        test_fold_bars=test_fold_bars,
+        step_bars=step_bars,
+        bar_minutes=bm,
+        horizon=1,
+        embargo_bars=_EMBARGO_BARS,
+        min_train_samples=min_tr_joint,
+    )
+    yt = preds_df["y_true"].to_numpy(dtype=np.int8) if not preds_df.empty else np.array([], dtype=np.int8)
+    yp = preds_df["y_pred"].to_numpy(dtype=np.int8) if not preds_df.empty else np.array([], dtype=np.int8)
+    pooled_proba = preds_df["proba"].to_numpy(dtype=float) if not preds_df.empty else np.array([], dtype=float)
+    pooled_log_loss = [float(f["log_loss"]) for f in folds_meta]
 
     n_folds = len(folds_meta)
     if n_folds == 0:
         logger.error("no folds produced; aborting")
         return 1
 
-    yt = np.array(pooled_y_true)
-    yp = np.array(pooled_y_pred)
-    n_correct = int((yt == yp).sum())
+    n_correct = int((yp == yt).sum())
     n_total = int(len(yt))
     dir_acc = n_correct / n_total
     ci_lo, ci_hi = _wilson_ci(n_correct, n_total)
@@ -343,55 +499,114 @@ def main(argv: list[str] | None = None) -> int:
     final.save_model(str(out_path), format="cbm")
     logger.info("saved final model to %s", out_path)
 
-    # ── 5. Calibrator on OOS pooled predictions ───────────────────────
+    # ── 5. Purged OOS calibration + split-conformal on matching scale ─
     calibrator_brier: float | None = None
     calibrator_ece: float | None = None
-    try:
-        from app.highfreq.calibration import (
-            calibrator_path_for,
-            compute_reliability_curve,
-            fit_isotonic_calibrator,
-            fit_platt_calibrator,
-            save_calibrator,
-        )
-        cal_type = os.getenv("HF_CALIBRATOR_TYPE", "auto").strip().lower()
-        n_oos = len(pooled_proba)
-        if cal_type == "platt":
-            cal_fit = fit_platt_calibrator
-        elif cal_type == "isotonic":
-            cal_fit = fit_isotonic_calibrator
-        else:  # auto
-            cal_fit = (
-                fit_isotonic_calibrator if n_oos >= 1000
-                else fit_platt_calibrator
+    calibrator_brier_post: float | None = None
+    calibrator_ece_post: float | None = None
+    conformal_q_alpha_0_10: float | None = None
+    conformal_q_alpha_0_05: float | None = None
+    conformal_n_calibration: int | None = None
+    conformal_probability_scale: str | None = None
+    saved_fresh_calibrator = False
+
+    if len(preds_df) > 0:
+        try:
+            from app.highfreq.calibration import (
+                apply_calibrator,
+                calibrator_path_for,
+                compute_reliability_curve,
+                fit_isotonic_calibrator,
+                fit_platt_calibrator,
+                save_calibrator,
             )
-        logger.info(
-            "calibrator: %s (HF_CALIBRATOR_TYPE=%s, n_oos=%d)",
-            cal_fit.__name__, cal_type, n_oos,
-        )
-        cal = cal_fit(np.array(pooled_proba), yt)
-        cal_path = calibrator_path_for(out_path)
-        save_calibrator(cal, cal_path)
-        logger.info("saved calibrator to %s", cal_path)
-        rc = compute_reliability_curve(np.array(pooled_proba), yt, n_bins=10)
-        calibrator_brier = float(rc.brier_score)
-        calibrator_ece = float(rc.ece)
-        logger.info(
-            "raw model reliability: brier=%.4f ece=%.4f (lower is better)",
-            calibrator_brier, calibrator_ece,
-        )
-    except Exception:
-        logger.warning(
-            "calibration fit/save failed (model still saved); "
-            "predictor will fall back to raw probabilities",
-            exc_info=True,
-        )
+            rc_raw = compute_reliability_curve(pooled_proba, yt, n_bins=10)
+            calibrator_brier = float(rc_raw.brier_score)
+            calibrator_ece = float(rc_raw.ece)
+            logger.info(
+                "raw model reliability: brier=%.4f ece=%.4f (lower is better)",
+                calibrator_brier, calibrator_ece,
+            )
+
+            cal_df, conf_df = split_calibration_and_conformal(
+                preds_df,
+                bar_minutes=bm,
+                horizon=1,
+                cal_fraction=0.5,
+                embargo_bars=_EMBARGO_BARS,
+            )
+            if len(cal_df) >= 2 and cal_df["y_true"].nunique() >= 2 and len(conf_df) >= 1:
+                cal_type = os.getenv("HF_CALIBRATOR_TYPE", "auto").strip().lower()
+                if cal_type == "platt":
+                    cal_fit = fit_platt_calibrator
+                elif cal_type == "isotonic":
+                    cal_fit = fit_isotonic_calibrator
+                else:  # auto
+                    cal_fit = (
+                        fit_isotonic_calibrator if len(cal_df) >= 1000
+                        else fit_platt_calibrator
+                    )
+                logger.info(
+                    "calibrator: %s (HF_CALIBRATOR_TYPE=%s, n_cal_fit=%d, n_conf=%d)",
+                    cal_fit.__name__, cal_type, len(cal_df), len(conf_df),
+                )
+                cal = cal_fit(
+                    cal_df["proba"].to_numpy(),
+                    cal_df["y_true"].to_numpy(),
+                )
+                cal_proba_oos = apply_calibrator(cal, conf_df["proba"].to_numpy())
+                y_conf = conf_df["y_true"].to_numpy()
+                rc_post = compute_reliability_curve(cal_proba_oos, y_conf, n_bins=10)
+                q10, q05, n_conf = _compute_conformal_quantiles(
+                    np.abs(cal_proba_oos - y_conf),
+                )
+                cal_path = calibrator_path_for(out_path)
+                save_calibrator(cal, cal_path)
+                saved_fresh_calibrator = True
+                logger.info("saved calibrator to %s", cal_path)
+
+                calibrator_brier_post = float(rc_post.brier_score)
+                calibrator_ece_post = float(rc_post.ece)
+                conformal_q_alpha_0_10 = q10
+                conformal_q_alpha_0_05 = q05
+                conformal_n_calibration = n_conf
+                conformal_probability_scale = "calibrated"
+            else:
+                logger.warning(
+                    "calibration: insufficient purged OOS split (n_cal=%d, n_conf=%d) — "
+                    "skipping calibrator save and scoring conformal on raw scale",
+                    len(cal_df), len(conf_df),
+                )
+        except Exception:
+            logger.warning(
+                "calibration fit/save failed (model still saved); "
+                "predictor will fall back to raw probabilities",
+                exc_info=True,
+            )
+
+    if not saved_fresh_calibrator:
+        from app.highfreq.calibration import calibrator_path_for
+        stale_cal = calibrator_path_for(out_path)
+        if stale_cal.exists():
+            try:
+                stale_cal.unlink()
+                logger.info("removed stale calibrator %s", stale_cal)
+            except OSError:
+                logger.warning("failed to remove stale calibrator %s", stale_cal)
+
+    if len(preds_df) > 0 and conformal_probability_scale is None:
+        (
+            conformal_q_alpha_0_10,
+            conformal_q_alpha_0_05,
+            conformal_n_calibration,
+        ) = _compute_conformal_quantiles(np.abs(pooled_proba - yt))
+        conformal_probability_scale = "raw"
 
     # ── 6. Build report (matches solo trainer's TrainingReport schema) ──
     elapsed = time.monotonic() - t0
     report = {
         "symbol": "JOINT",
-        "horizon_min": bm,    # solo trainer's field is bm; honour the convention
+        "horizon_min": 1,
         "neutral_band_bps": neutral_bps,
         "n_seconds_loaded": n_seconds_loaded,
         "n_minutes_after_aggregation": n_bars_agg,
@@ -409,11 +624,20 @@ def main(argv: list[str] | None = None) -> int:
         "low_directional_skill": low_skill,
         "weights_path": str(out_path),
         "elapsed_seconds": elapsed,
-        "frozen_holdout_days": 0,
-        "n_minutes_in_holdout": None,
-        "holdout_cutoff_iso": None,
+        "frozen_holdout_days": int(args.frozen_holdout_days),
+        "n_minutes_in_holdout": n_in_holdout,
+        "holdout_cutoff_iso": holdout_cutoff_iso,
+        "holdout_end_iso": holdout_end_iso,
+        "n_minutes_purged_at_holdout": n_purged_at_holdout,
+        "train_max_label_end_iso": train_max_label_end_iso,
         "calibrator_brier": calibrator_brier,
         "calibrator_ece": calibrator_ece,
+        "calibrator_brier_post": calibrator_brier_post,
+        "calibrator_ece_post": calibrator_ece_post,
+        "conformal_q_alpha_0_10": conformal_q_alpha_0_10,
+        "conformal_q_alpha_0_05": conformal_q_alpha_0_05,
+        "conformal_n_calibration": conformal_n_calibration,
+        "conformal_probability_scale": conformal_probability_scale,
         "bar_minutes": bm,
         "feature_set": feature_set_label,
         # Joint-specific extras for the dashboard / thesis.

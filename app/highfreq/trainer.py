@@ -55,11 +55,21 @@ import os
 import sys
 import time
 from dataclasses import dataclass, field, asdict
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 import pandas as pd
+
+from app.highfreq.temporal_splits import (
+    iter_purged_walk_forward_folds,
+    resolve_holdout_bounds,
+    resolve_label_end,
+    split_calibration_and_conformal,
+    split_holdout_by_label_end,
+    validate_init_checkpoint,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -203,6 +213,8 @@ class WalkForwardConfig:
     #: fee burden (see ADR-017 trade-off table). Multi-horizon eval
     #: empirically validated this lift on 15m + 60m horizons.
     bar_minutes: int = 1
+    #: Forecast horizon in bars (NC-006B: propagated to build_target & purging).
+    horizon: int = HORIZON_MIN
     #: Feature pipeline. ``"auto"`` picks microstructure for 1-minute
     #: bars (the production-tested pipeline) and long-horizon TA
     #: (OHLC + EMA + RSI + Bollinger) for ≥5-minute bars where
@@ -252,6 +264,16 @@ class WalkForwardConfig:
     #: embargo=1 the purge is 0 (already covered by embargo). Reserve
     #: for future multi-horizon targets.
     purge_bars: int = 0
+    #: Explicit fixed UTC holdout cutoff (ISO-8601 with timezone). When set,
+    #: takes precedence over ``frozen_holdout_days`` so splits never drift
+    #: with wall-clock ``now()``.
+    holdout_cutoff_iso: str | None = None
+    #: Optional fixed UTC upper bound for holdout evaluation.
+    holdout_end_iso: str | None = None
+    #: Opt-in warm-start across CV folds. Disabled by default (NC-006B) so
+    #: every CV fold fits the same tree budget as ``fit_final_model`` rather
+    #: than accumulating ``(fold_idx + 1) * catboost_iterations`` trees.
+    warm_start_cv: bool = False
 
 
 @dataclass
@@ -267,6 +289,7 @@ class FoldReport:
     log_loss: float
     n_pos: int                 # n positives in test fold
     base_rate: float           # max(P(y=1), P(y=0)) — beat this to be useful
+    train_max_label_end: pd.Timestamp | None = None
 
 
 def walk_forward_evaluate(
@@ -313,52 +336,43 @@ def walk_forward_evaluate(
             len(X), initial_train_bars + test_fold_bars,
             bm, initial_train_bars, test_fold_bars,
         )
-        return [], pd.DataFrame(columns=["minute", "y_true", "proba", "y_pred", "fold_idx"])
+        return [], pd.DataFrame(
+            columns=["minute", "label_end", "y_true", "proba", "y_pred", "fold_idx"],
+        )
 
-    # Index is positional; meta provides the timestamp.
-    minutes = pd.to_datetime(meta["minute"], utc=True).reset_index(drop=True)
+    # Index is positional; meta provides timestamps and label endpoints.
+    meta_reset = meta.reset_index(drop=True)
+    minutes = pd.to_datetime(meta_reset["minute"], utc=True)
+    label_ends = resolve_label_end(meta_reset, bar_minutes=bm, horizon=cfg.horizon)
     X = X.reset_index(drop=True)
     y = y.reset_index(drop=True)
 
     folds: list[FoldReport] = []
     pred_rows: list[dict[str, Any]] = []
 
-    # Code-review Perf-medium #21 (2026-05-04): warm-start the next
-    # fold's CatBoost from the previous fold's fit via ``init_model=``.
-    # The expanding-window training set grows by ``step_bars`` per
-    # fold; the model from the previous fold has already digested
-    # ~99% of the new fold's training data, so the new fit only needs
-    # to "absorb" the recently-arrived bars. Empirically saves
-    # 30-50% wall-time on production geometry (33-39 folds × 3 symbols).
-    #
-    # Opt-out via ``HF_DISABLE_WARM_START=1`` (correctness fallback
-    # if a future regression shows fold-to-fold contamination — the
-    # cold-start path is the gold reference).
-    _warm_start_enabled = os.getenv("HF_DISABLE_WARM_START", "").strip() not in ("1", "true", "yes", "on")
+    # NC-006B: cold-start each fold by default so CV matches fit_final_model's
+    # tree count instead of accumulating trees across folds. Explicit opt-in
+    # via ``config.warm_start_cv=True`` or ``HF_ENABLE_WARM_START=1``.
+    _disable_ws = os.getenv("HF_DISABLE_WARM_START", "").strip().lower() in ("1", "true", "yes", "on")
+    _env_enable_ws = os.getenv("HF_ENABLE_WARM_START", "").strip().lower() in ("1", "true", "yes", "on")
+    _warm_start_enabled = (cfg.warm_start_cv or _env_enable_ws) and not _disable_ws
     prev_clf: "CatBoostClassifier | None" = None
 
-    train_end = initial_train_bars
-    fold_idx = 0
-    while train_end + test_fold_bars <= len(X):
-        test_end = train_end + test_fold_bars
-
-        # Apply embargo + purge (López de Prado). Embargo: drop the
-        # last ``embargo_bars`` of the train fold so the model can't
-        # peek at info that overlaps with test fold via forward target.
-        # Purge (target-leak guard): drop additional train bars within
-        # ``purge_bars`` of the boundary.
-        train_eff_end = max(0, train_end - cfg.embargo_bars - cfg.purge_bars)
-        X_tr, y_tr = X.iloc[:train_eff_end], y.iloc[:train_eff_end]
-        X_te, y_te = X.iloc[train_end:test_end], y.iloc[train_end:test_end]
-
-        if len(X_tr) < cfg.min_train_samples:
-            # Skip-fold path: advance by the SAME bar-scaled step the
-            # successful path uses. Pre-release-R this branch used the
-            # raw ``cfg.step_minutes`` which was correct only when
-            # bar_minutes=1; on 15m bars that meant skipping 60 bars
-            # at a time (15 hours of data) and producing 0 folds even
-            # when only the first fold needed to be skipped.
-            train_end += step_bars
+    purged_folds = iter_purged_walk_forward_folds(
+        meta_reset,
+        initial_train_bars=initial_train_bars,
+        test_fold_bars=test_fold_bars,
+        step_bars=step_bars,
+        min_train_samples=cfg.min_train_samples,
+        bar_minutes=bm,
+        horizon=cfg.horizon,
+        embargo_bars=cfg.embargo_bars,
+        purge_bars=cfg.purge_bars,
+    )
+    for pf in purged_folds:
+        X_tr, y_tr = X.iloc[pf.train_idx], y.iloc[pf.train_idx]
+        X_te, y_te = X.iloc[pf.test_idx], y.iloc[pf.test_idx]
+        if y_tr.nunique() < 2:
             continue
 
         clf = CatBoostClassifier(
@@ -371,30 +385,16 @@ def walk_forward_evaluate(
             verbose=False,
             allow_writing_files=False,
         )
-        # Sample weighting (release O 2026-04-29): exponential decay
-        # so most-recent bars influence the fit more than old ones.
-        # Hedges against concept drift in market regime. Disabled
-        # (uniform weights) when half_life <= 0.
         sample_weights = _exponential_sample_weights(
             n=len(X_tr),
             half_life=cfg.sample_weight_half_life_bars,
         )
-        # Warm-start path: pass the previous fold's fitted classifier
-        # as ``init_model``. CatBoost continues from that ensemble
-        # rather than starting from scratch.
         fit_kwargs: dict[str, Any] = {"sample_weight": sample_weights}
         if _warm_start_enabled and prev_clf is not None:
-            try:
-                fit_kwargs["init_model"] = prev_clf
-            except Exception:
-                # Defensive — older CatBoost builds may not accept
-                # init_model in fit(); fall through to cold start.
-                pass
+            fit_kwargs["init_model"] = prev_clf
         try:
             clf.fit(X_tr.values, y_tr.values, **fit_kwargs)
         except TypeError:
-            # CatBoost build doesn't accept init_model — cold-start
-            # fallback so the trainer never hard-fails on a perf knob.
             fit_kwargs.pop("init_model", None)
             clf.fit(X_tr.values, y_tr.values, **fit_kwargs)
         proba = clf.predict_proba(X_te.values)[:, 1]
@@ -403,35 +403,37 @@ def walk_forward_evaluate(
         ll = _binary_logloss(y_te.values, proba)
         base = max(float(y_te.mean()), 1.0 - float(y_te.mean()))
 
+        fold_idx = len(folds)
         folds.append(FoldReport(
             fold_idx=fold_idx,
-            train_start=minutes.iloc[0],
-            # Use the effective train_end (after embargo+purge) so the
-            # reported timestamp reflects what the model actually saw.
-            train_end=minutes.iloc[max(0, train_eff_end - 1)],
-            test_start=minutes.iloc[train_end],
-            test_end=minutes.iloc[test_end - 1],
+            train_start=pf.train_start,
+            train_end=pf.train_end,
+            test_start=pf.test_start,
+            test_end=pf.test_end,
             n_train=int(len(X_tr)),
             n_test=int(len(X_te)),
             dir_acc=dir_acc,
             log_loss=ll,
             n_pos=int(y_te.sum()),
             base_rate=base,
+            train_max_label_end=pf.train_max_label_end,
         ))
-        for i in range(len(X_te)):
+        for offset, row_pos in enumerate(pf.test_idx):
             pred_rows.append({
-                "minute": minutes.iloc[train_end + i],
-                "y_true": int(y_te.iloc[i]),
-                "proba": float(proba[i]),
-                "y_pred": int(y_hat[i]),
+                "minute": minutes.iloc[int(row_pos)],
+                "label_end": label_ends.iloc[int(row_pos)],
+                "y_true": int(y_te.iloc[offset]),
+                "proba": float(proba[offset]),
+                "y_pred": int(y_hat[offset]),
                 "fold_idx": fold_idx,
             })
-        # Stash the fitted clf for the next fold's warm-start (#21).
         if _warm_start_enabled:
             prev_clf = clf
-        train_end += step_bars
-        fold_idx += 1
 
+    if not pred_rows:
+        return folds, pd.DataFrame(
+            columns=["minute", "label_end", "y_true", "proba", "y_pred", "fold_idx"],
+        )
     preds_df = pd.DataFrame(pred_rows)
     return folds, preds_df
 
@@ -608,6 +610,10 @@ def _exponential_sample_weights(
 def fit_final_model(
     X: pd.DataFrame, y: pd.Series, *, config: WalkForwardConfig | None = None,
     init_from: str | Path | None = None,
+    max_allowed_label_end: pd.Timestamp | datetime | str | None = None,
+    expected_feature_set: str | None = None,
+    expected_bar_minutes: int | None = None,
+    require_init_provenance: bool = False,
 ):
     """Fit a model on the full dataset for production inference.
 
@@ -618,10 +624,8 @@ def fit_final_model(
     ``.cbm`` checkpoint. When given, CatBoost continues fitting from
     that checkpoint via the ``init_model=`` parameter — incremental
     (transfer) learning. The pre-trained model must have been fit
-    with the SAME feature schema (column count + order). Typical
-    workflow: pretrain on years of historical Klines via
-    ``app.highfreq.pretrain``, then fine-tune on recent live OFI
-    data here.
+    with the SAME feature schema (column count + order) and — when a
+    holdout boundary is active — strictly before ``max_allowed_label_end``.
     """
     cfg = config or WalkForwardConfig()
     from catboost import CatBoostClassifier
@@ -642,10 +646,13 @@ def fit_final_model(
     init_model = None
     if init_from is not None:
         init_path = Path(init_from)
-        if not init_path.exists():
-            raise FileNotFoundError(
-                f"--init-from points to {init_path} but the file is missing"
-            )
+        validate_init_checkpoint(
+            init_path,
+            max_allowed_label_end=max_allowed_label_end,
+            expected_feature_set=expected_feature_set,
+            expected_bar_minutes=expected_bar_minutes,
+            require_provenance=require_init_provenance,
+        )
         init_model = CatBoostClassifier()
         init_model.load_model(str(init_path))
         logger.info(
@@ -834,6 +841,12 @@ class TrainingReport:
     conformal_q_alpha_0_10: float | None = None
     conformal_q_alpha_0_05: float | None = None
     conformal_n_calibration: int | None = None
+    holdout_end_iso: str | None = None
+    n_minutes_purged_at_holdout: int = 0
+    train_max_label_end_iso: str | None = None
+    calibrator_brier_post: float | None = None
+    calibrator_ece_post: float | None = None
+    conformal_probability_scale: str | None = None
 
     def to_json(self) -> str:
         """JSON-serialise the report. NaN/Inf are emitted as ``null`` so
@@ -850,6 +863,16 @@ class TrainingReport:
         return json.dumps(_scrub(asdict(self)), indent=2, default=str)
 
 
+def _compute_conformal_quantiles(scores: np.ndarray) -> tuple[float, float, int]:
+    """Compute Angelopoulos-Bates split-conformal quantiles at α ∈ {0.10, 0.05}."""
+    n_cal = int(len(scores))
+    q_values: dict[float, float] = {}
+    for alpha in (0.10, 0.05):
+        q_idx = math.ceil((n_cal + 1) * (1.0 - alpha)) / n_cal
+        q_values[alpha] = float(np.quantile(scores, min(1.0, max(0.0, q_idx))))
+    return q_values[0.10], q_values[0.05], n_cal
+
+
 def run_training(
     database_url: str,
     *,
@@ -859,6 +882,7 @@ def run_training(
     config: WalkForwardConfig | None = None,
     venue: str = "spot",
     init_from: str | Path | None = None,
+    now: datetime | None = None,
 ) -> TrainingReport:
     """Full training pipeline. Returns a ``TrainingReport`` for logging.
 
@@ -892,6 +916,26 @@ def run_training(
         "bar_minutes=%d feature_set=%s (resolved from %s)",
         bm, fs, cfg.feature_set,
     )
+
+    cutoff_ts, end_ts = resolve_holdout_bounds(
+        holdout_cutoff_iso=cfg.holdout_cutoff_iso,
+        holdout_end_iso=cfg.holdout_end_iso,
+        frozen_holdout_days=cfg.frozen_holdout_days,
+        now=now,
+    )
+    max_train_label_end_allowed = (
+        cutoff_ts - pd.Timedelta(minutes=bm * (cfg.embargo_bars + cfg.purge_bars))
+        if cutoff_ts is not None
+        else None
+    )
+    if init_from is not None:
+        validate_init_checkpoint(
+            init_from,
+            max_allowed_label_end=max_train_label_end_allowed,
+            expected_feature_set=fs,
+            expected_bar_minutes=bm,
+            require_provenance=cutoff_ts is not None,
+        )
 
     # cross_asset for ETH/BNB needs BTC's seconds at the SAME window so
     # the bar timestamps align after aggregation. BTC's own model has no
@@ -952,6 +996,7 @@ def run_training(
         df_secs,
         feature_set=cfg.feature_set,
         bar_minutes=bm,
+        horizon=cfg.horizon,
         reference_df_secs=reference_df_secs,
         target_symbol=symbol,
         futures_df_secs=futures_df_secs,
@@ -962,92 +1007,66 @@ def run_training(
         n_min_kept, 100.0 * n_min_kept / max(1, n_min),
     )
 
-    # Frozen holdout split. Bars with ``minute >= cutoff`` are
-    # reserved for ``tools/eval_frozen_holdout.py`` — neither
-    # walk-forward CV nor the final-model fit see them. This is the
-    # academic-grade "I have no leak" answer.
+    # Frozen holdout split (NC-006B): fixed UTC boundary takes precedence over
+    # relative ``frozen_holdout_days``. Purge all train rows whose label_end
+    # extends past ``cutoff_ts`` so no holdout price leaks into training/CV.
     n_in_holdout: int | None = None
+    n_purged_at_holdout = 0
     holdout_cutoff_iso: str | None = None
-    if cfg.frozen_holdout_days > 0 and not meta.empty:
-        from datetime import datetime as _dt, timedelta as _td, timezone as _tz
-        cutoff = _dt.now(tz=_tz.utc) - _td(days=int(cfg.frozen_holdout_days))
-        # Compare timezone-aware (meta["minute"] is tz-UTC by upstream contract).
-        cutoff_pd = pd.Timestamp(cutoff)
-        train_mask = meta["minute"] < cutoff_pd
-        n_in_holdout = int((~train_mask).sum())
-        holdout_cutoff_iso = cutoff_pd.isoformat()
-        if n_in_holdout > 0:
+    holdout_end_iso: str | None = end_ts.isoformat() if end_ts is not None else None
+    train_max_label_end_iso: str | None = None
+    if cutoff_ts is not None and not meta.empty:
+        split = split_holdout_by_label_end(
+            meta,
+            cutoff=cutoff_ts,
+            end=end_ts,
+            bar_minutes=bm,
+            horizon=cfg.horizon,
+            embargo_bars=cfg.embargo_bars,
+            purge_bars=cfg.purge_bars,
+        )
+        holdout_cutoff_iso = split.cutoff.isoformat()
+        n_in_holdout = split.n_holdout
+        n_purged_at_holdout = split.n_purged
+        train_max_label_end_iso = (
+            split.train_max_label_end.isoformat()
+            if split.train_max_label_end is not None else None
+        )
+        if n_in_holdout > 0 or n_purged_at_holdout > 0:
             logger.info(
-                "frozen-holdout: excluding %d bars at minute >= %s "
-                "(holdout_days=%d)",
-                n_in_holdout, holdout_cutoff_iso, cfg.frozen_holdout_days,
+                "frozen-holdout: excluding %d holdout bars (minute >= %s) and "
+                "purging %d boundary bars (label_end > cutoff)",
+                n_in_holdout, holdout_cutoff_iso, n_purged_at_holdout,
             )
-            X = X.loc[train_mask].reset_index(drop=True)
-            y = y.loc[train_mask].reset_index(drop=True)
-            meta = meta.loc[train_mask].reset_index(drop=True)
+        X = X.loc[split.train_mask].reset_index(drop=True)
+        y = y.loc[split.train_mask].reset_index(drop=True)
+        meta = meta.loc[split.train_mask].reset_index(drop=True)
+    elif cutoff_ts is not None:
+        holdout_cutoff_iso = cutoff_ts.isoformat()
+        n_in_holdout = 0
+    elif not meta.empty:
+        train_max_label_end_iso = resolve_label_end(
+            meta, bar_minutes=bm, horizon=cfg.horizon,
+        ).max().isoformat()
 
     base_rate = float(max(y.mean(), 1.0 - y.mean())) if len(y) else float("nan")
 
     folds, preds = walk_forward_evaluate(X, y, meta, config=cfg)
-    # Split-conformal nonconformity quantiles. Computed on the pooled
-    # walk-forward OOS predictions (which already approximate
-    # exchangeable calibration vs test data via rolling-origin
-    # contemporaneous folds). For each row the score is
-    # |proba_oos - y_true|; the (n+1)(1-α)/n quantile of those scores
-    # gives a 1-α-coverage prediction-interval halfwidth. Released as
-    # T.17.b. ``None`` when no folds (cold start).
-    conformal_q_alpha_0_10: float | None = None
-    conformal_q_alpha_0_05: float | None = None
-    conformal_n_calibration: int | None = None
-    if folds and len(preds) > 0:
-        proba_arr = preds["proba"].to_numpy()
-        y_arr = preds["y_true"].to_numpy()
-        scores = np.abs(proba_arr - y_arr)
-        n_cal = int(len(scores))
-        conformal_n_calibration = n_cal
-        # Inflated quantile per Angelopoulos & Bates 2023 — accounts
-        # for finite-sample exchangeability so coverage holds at
-        # the nominal 1-α level rather than slightly under.
-        for alpha, target in (
-            (0.10, "conformal_q_alpha_0_10"),
-            (0.05, "conformal_q_alpha_0_05"),
-        ):
-            q_idx = math.ceil((n_cal + 1) * (1.0 - alpha)) / n_cal
-            q_idx_clipped = min(1.0, max(0.0, q_idx))
-            q_value = float(np.quantile(scores, q_idx_clipped))
-            if target == "conformal_q_alpha_0_10":
-                conformal_q_alpha_0_10 = q_value
-            else:
-                conformal_q_alpha_0_05 = q_value
-        logger.info(
-            "conformal: q@α=0.10 = %.4f, q@α=0.05 = %.4f (n_cal=%d)",
-            conformal_q_alpha_0_10, conformal_q_alpha_0_05, n_cal,
-        )
 
     if folds:
         dir_acc_arr = np.array([f.dir_acc for f in folds])
         ll_arr = np.array([f.log_loss for f in folds])
-        # CI is built from per-prediction outcomes (not per-fold means)
-        # so it reflects sample size, not fold count.
         _, ci_lo, ci_hi = bootstrap_dir_acc_ci(
             preds["y_true"].to_numpy(), preds["y_pred"].to_numpy(),
             seed=cfg.random_seed,
         )
         dir_acc_mean = float(dir_acc_arr.mean())
         ll_mean = float(ll_arr.mean())
-        # One-sided p-value on the pooled predictions (same sample as
-        # the CI). Conservative: tests p > 0.5 strictly, so a model
-        # that happens to be biased toward the majority class doesn't
-        # get a free "significant" badge — it has to actually beat
-        # random by enough to overcome ``n_total`` worth of variance.
         n_correct_total = int(
             (preds["y_pred"].to_numpy() == preds["y_true"].to_numpy()).sum()
         )
         n_total = int(len(preds))
         dir_acc_p_value = binom_test_p_greater_half(n_correct_total, n_total)
-        # Bayesian credible interval — defence-grade companion to the
-        # bootstrap CI. Uniform Beta(1,1) prior so the posterior is
-        # essentially the data with Laplace smoothing.
         try:
             _, bayes_lo, bayes_hi = bayesian_dir_acc_ci(
                 n_correct=n_correct_total, n_total=n_total,
@@ -1061,12 +1080,22 @@ def run_training(
     weights_path: str | None = None
     calibrator_brier: float | None = None
     calibrator_ece: float | None = None
+    calibrator_brier_post: float | None = None
+    calibrator_ece_post: float | None = None
+    conformal_q_alpha_0_10: float | None = None
+    conformal_q_alpha_0_05: float | None = None
+    conformal_n_calibration: int | None = None
+    conformal_probability_scale: str | None = None
+
     if out_path is not None and len(X) >= cfg.min_train_samples:
-        clf = fit_final_model(X, y, config=cfg, init_from=init_from)
+        clf = fit_final_model(
+            X, y, config=cfg, init_from=init_from,
+            max_allowed_label_end=max_train_label_end_allowed,
+            expected_feature_set=fs,
+            expected_bar_minutes=bm,
+            require_init_provenance=cutoff_ts is not None,
+        )
         out_path.parent.mkdir(parents=True, exist_ok=True)
-        # Archive the existing weights (if any) BEFORE we overwrite —
-        # T.17.d production safety. If today's training produces a
-        # regressing model we can rollback in 1 command.
         try:
             from app.highfreq.model_archive import archive_existing
             archive_existing(out_path, keep_last_n=7)
@@ -1079,59 +1108,84 @@ def run_training(
         weights_path = str(out_path)
         logger.info("saved final model to %s", out_path)
 
-        # Probability calibration (release M.δ, 2026-04-29). Fit Platt
-        # scaler on the pooled OOS predictions from walk-forward CV
-        # — this is the most honest calibration data we have, since
-        # those probabilities were produced on data the model never
-        # saw at fit time. Save alongside the .cbm; predictor loads
-        # both. Computed reliability metrics surface in the report
-        # for the defence-grade reliability diagram.
+        # Purged chronological split between calibrator fit and split-conformal
+        # scoring so both calibrator and conformal quantiles are strictly OOS
+        # and operate on the identical calibrated probability scale served by
+        # LivePredictor (NC-006B).
+        saved_fresh_calibrator = False
         if folds and len(preds) > 0:
             try:
                 from app.highfreq.calibration import (
+                    apply_calibrator,
                     calibrator_path_for,
                     compute_reliability_curve,
-                    fit_platt_calibrator,
                     fit_isotonic_calibrator,
+                    fit_platt_calibrator,
                     save_calibrator,
                 )
-                # T.18.a (2026-05-03): default to isotonic regression
-                # for n_oos ≥ 1000 (Niculescu-Mizil & Caruana 2005
-                # crossover point). Fall back to Platt if env opts in.
-                cal_type = os.getenv("HF_CALIBRATOR_TYPE", "auto").strip().lower()
-                if cal_type == "platt":
-                    cal_fit = fit_platt_calibrator
-                elif cal_type == "isotonic":
-                    cal_fit = fit_isotonic_calibrator
-                else:  # auto
-                    cal_fit = (
-                        fit_isotonic_calibrator
-                        if len(preds) >= 1000
-                        else fit_platt_calibrator
-                    )
-                logger.info(
-                    "calibrator: %s (HF_CALIBRATOR_TYPE=%s, n_oos=%d)",
-                    cal_fit.__name__, cal_type, len(preds),
-                )
-                cal = cal_fit(
-                    preds["proba"].to_numpy(),
-                    preds["y_true"].to_numpy(),
-                )
-                cal_path = calibrator_path_for(out_path)
-                save_calibrator(cal, cal_path)
-                logger.info("saved calibrator to %s", cal_path)
-                # Pre-calibration reliability for reporting.
-                rc = compute_reliability_curve(
+                rc_raw = compute_reliability_curve(
                     preds["proba"].to_numpy(),
                     preds["y_true"].to_numpy(),
                     n_bins=10,
                 )
-                calibrator_brier = float(rc.brier_score)
-                calibrator_ece = float(rc.ece)
+                calibrator_brier = float(rc_raw.brier_score)
+                calibrator_ece = float(rc_raw.ece)
                 logger.info(
                     "raw model reliability: brier=%.4f ece=%.4f (lower is better)",
                     calibrator_brier, calibrator_ece,
                 )
+
+                cal_df, conf_df = split_calibration_and_conformal(
+                    preds,
+                    bar_minutes=bm,
+                    horizon=cfg.horizon,
+                    cal_fraction=0.5,
+                    embargo_bars=cfg.embargo_bars,
+                    purge_bars=cfg.purge_bars,
+                )
+                if len(cal_df) >= 2 and cal_df["y_true"].nunique() >= 2 and len(conf_df) >= 1:
+                    cal_type = os.getenv("HF_CALIBRATOR_TYPE", "auto").strip().lower()
+                    if cal_type == "platt":
+                        cal_fit = fit_platt_calibrator
+                    elif cal_type == "isotonic":
+                        cal_fit = fit_isotonic_calibrator
+                    else:  # auto
+                        cal_fit = (
+                            fit_isotonic_calibrator
+                            if len(cal_df) >= 1000
+                            else fit_platt_calibrator
+                        )
+                    logger.info(
+                        "calibrator: %s (HF_CALIBRATOR_TYPE=%s, n_cal_fit=%d, n_conf=%d)",
+                        cal_fit.__name__, cal_type, len(cal_df), len(conf_df),
+                    )
+                    cal = cal_fit(
+                        cal_df["proba"].to_numpy(),
+                        cal_df["y_true"].to_numpy(),
+                    )
+                    cal_proba_oos = apply_calibrator(cal, conf_df["proba"].to_numpy())
+                    y_conf = conf_df["y_true"].to_numpy()
+                    rc_post = compute_reliability_curve(cal_proba_oos, y_conf, n_bins=10)
+                    q10, q05, n_conf = _compute_conformal_quantiles(
+                        np.abs(cal_proba_oos - y_conf),
+                    )
+                    cal_path = calibrator_path_for(out_path)
+                    save_calibrator(cal, cal_path)
+                    saved_fresh_calibrator = True
+                    logger.info("saved calibrator to %s", cal_path)
+
+                    calibrator_brier_post = float(rc_post.brier_score)
+                    calibrator_ece_post = float(rc_post.ece)
+                    conformal_q_alpha_0_10 = q10
+                    conformal_q_alpha_0_05 = q05
+                    conformal_n_calibration = n_conf
+                    conformal_probability_scale = "calibrated"
+                else:
+                    logger.warning(
+                        "calibration: insufficient purged OOS split (n_cal=%d, n_conf=%d) — "
+                        "skipping calibrator save and scoring conformal on raw scale",
+                        len(cal_df), len(conf_df),
+                    )
             except Exception:
                 logger.warning(
                     "calibration fit/save failed (model still saved); "
@@ -1139,9 +1193,39 @@ def run_training(
                     exc_info=True,
                 )
 
+        if not saved_fresh_calibrator:
+            # Remove any stale companion calibrator from a previous model so
+            # LivePredictor never pairs fresh weights with an outdated calibrator.
+            from app.highfreq.calibration import calibrator_path_for
+            stale_cal = calibrator_path_for(out_path)
+            if stale_cal.exists():
+                try:
+                    stale_cal.unlink()
+                    logger.info("removed stale calibrator %s", stale_cal)
+                except OSError:
+                    logger.warning("failed to remove stale calibrator %s", stale_cal)
+
+    if folds and len(preds) > 0 and conformal_probability_scale is None:
+        scores = np.abs(preds["proba"].to_numpy() - preds["y_true"].to_numpy())
+        (
+            conformal_q_alpha_0_10,
+            conformal_q_alpha_0_05,
+            conformal_n_calibration,
+        ) = _compute_conformal_quantiles(scores)
+        conformal_probability_scale = "raw"
+
+    if conformal_q_alpha_0_10 is not None and conformal_q_alpha_0_05 is not None:
+        logger.info(
+            "conformal (%s): q@α=0.10 = %.4f, q@α=0.05 = %.4f (n_cal=%d)",
+            conformal_probability_scale,
+            conformal_q_alpha_0_10,
+            conformal_q_alpha_0_05,
+            conformal_n_calibration or 0,
+        )
+
     report = TrainingReport(
         symbol=symbol,
-        horizon_min=HORIZON_MIN,
+        horizon_min=int(cfg.horizon),
         neutral_band_bps=NEUTRAL_BAND_BPS,
         n_seconds_loaded=len(df_secs),
         n_minutes_after_aggregation=n_min,
@@ -1156,8 +1240,13 @@ def run_training(
         frozen_holdout_days=int(cfg.frozen_holdout_days),
         n_minutes_in_holdout=n_in_holdout,
         holdout_cutoff_iso=holdout_cutoff_iso,
+        holdout_end_iso=holdout_end_iso,
+        n_minutes_purged_at_holdout=n_purged_at_holdout,
+        train_max_label_end_iso=train_max_label_end_iso,
         calibrator_brier=calibrator_brier,
         calibrator_ece=calibrator_ece,
+        calibrator_brier_post=calibrator_brier_post,
+        calibrator_ece_post=calibrator_ece_post,
         dir_acc_bayesian_ci_low=bayes_lo,
         dir_acc_bayesian_ci_high=bayes_hi,
         bar_minutes=bm,
@@ -1165,10 +1254,8 @@ def run_training(
         conformal_q_alpha_0_10=conformal_q_alpha_0_10,
         conformal_q_alpha_0_05=conformal_q_alpha_0_05,
         conformal_n_calibration=conformal_n_calibration,
+        conformal_probability_scale=conformal_probability_scale,
         folds=[asdict(f) for f in folds],
-        # Cautious default: claim "we have skill" only when the 95 % CI
-        # lower bound is strictly above chance. NaN (no data) keeps the
-        # flag set so the UI doesn't show a misleading green badge.
         low_directional_skill=(math.isnan(ci_lo) or ci_lo <= 0.5),
         weights_path=weights_path,
         elapsed_seconds=time.monotonic() - started,
@@ -1228,6 +1315,19 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="reserve last N days from training/CV — used by "
              "eval_frozen_holdout.py for true OOS evaluation. "
              "Set 0 during early bootstrap when every bar matters.",
+    )
+    p.add_argument(
+        "--holdout-cutoff", default=None,
+        help="explicit fixed UTC ISO-8601 holdout boundary (overrides "
+             "--frozen-holdout-days so splits never shift with now()).",
+    )
+    p.add_argument(
+        "--holdout-end", default=None,
+        help="optional fixed UTC ISO-8601 upper bound for holdout evaluation.",
+    )
+    p.add_argument(
+        "--horizon", type=int, default=HORIZON_MIN,
+        help="forecast horizon in bars (default: 1).",
     )
     p.add_argument(
         "--bar-minutes", type=int, default=1,
@@ -1302,6 +1402,9 @@ def main(argv: list[str] | None = None) -> int:
         step_minutes=args.step_minutes,
         min_train_samples=args.min_train_samples,
         frozen_holdout_days=args.frozen_holdout_days,
+        holdout_cutoff_iso=args.holdout_cutoff,
+        holdout_end_iso=args.holdout_end,
+        horizon=args.horizon,
         bar_minutes=args.bar_minutes,
         feature_set=args.feature_set,
         sample_weight_half_life_bars=args.sample_weight_half_life_bars,

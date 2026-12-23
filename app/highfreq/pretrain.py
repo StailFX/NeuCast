@@ -88,6 +88,13 @@ class PretrainReport:
     feature_set: str = "long_horizon"
     weights_path: str | None = None
     elapsed_seconds: float = 0.0
+    n_train_bars: int = 0
+    n_in_holdout: int = 0
+    n_purged_at_holdout: int = 0
+    holdout_cutoff_iso: str | None = None
+    train_start_iso: str | None = None
+    train_end_iso: str | None = None
+    max_label_end_iso: str | None = None
 
     def to_json(self) -> str:
         def _scrub(o: Any) -> Any:
@@ -140,27 +147,26 @@ def run_pretrain(
     walk_forward: bool = True,
     cv_mode: str = "walk_forward",
     holdout_test_fraction: float = 0.20,
+    holdout_cutoff_iso: str | None = None,
+    include_holdout_in_final: bool = False,
 ) -> PretrainReport:
-    """Load parquet → build supervised → CV → fit final.
+    """Load parquet → build supervised → purged CV/holdout → fit checkpoint.
 
-    ``cv_mode`` (release T.15.i):
-    * ``"walk_forward"`` — original behaviour: many small CV folds via
-      ``walk_forward_evaluate``. Slow on millions of bars (26K+ folds
-      at 1m × 3y), but matches the trainer's CV semantics.
-    * ``"holdout"`` — single chronological split: train on first
-      ``1 - holdout_test_fraction`` of bars, test on the last
-      ``holdout_test_fraction``. Fast (one fit), large test sample
-      (236K bars at 1m × 3y), tight CI.
-    * ``"none"`` — skip CV entirely; only fit the final model. Used
-      when this script's job is just to produce the .cbm checkpoint
-      (e.g. when downstream fine-tuning will run its own CV).
-
-    The ``walk_forward=False`` legacy flag is preserved as an alias
-    for ``cv_mode='none'``.
+    When ``holdout_cutoff_iso`` is provided (fixed UTC boundary) or
+    ``cv_mode='holdout'`` is selected, train rows are strictly purged by
+    ``label_end <= cutoff`` and the saved checkpoint fits ONLY on the purged
+    training partition (never refitting on holdout data unless
+    ``include_holdout_in_final=True`` without a fixed cutoff).
     """
+    from app.highfreq.temporal_splits import (
+        resolve_label_end,
+        split_chronological_holdout_purged,
+        split_holdout_by_label_end,
+    )
     from app.highfreq.trainer import (
-        WalkForwardConfig, walk_forward_evaluate,
+        WalkForwardConfig,
         bootstrap_dir_acc_ci,
+        walk_forward_evaluate,
     )
     from datetime import datetime, timezone
 
@@ -202,8 +208,6 @@ def run_pretrain(
             f"need ≥200 for any meaningful walk-forward"
         )
 
-    base_rate = float(max(y.mean(), 1.0 - y.mean()))
-
     # Resolve cv_mode: legacy walk_forward=False == cv_mode='none'.
     if not walk_forward and cv_mode == "walk_forward":
         cv_mode = "none"
@@ -212,6 +216,55 @@ def run_pretrain(
             f"cv_mode must be 'none' / 'holdout' / 'walk_forward', "
             f"got {cv_mode!r}"
         )
+
+    # Partition strictly before CV and final fit when a fixed UTC holdout
+    # cutoff is supplied (or chronological holdout CV is requested).
+    resolved_cutoff_iso: str | None = None
+    n_in_holdout = 0
+    n_purged_at_holdout = 0
+    X_fit, y_fit, meta_fit = X, y, meta
+    X_cv_train, y_cv_train = X, y
+    X_holdout: pd.DataFrame | None = None
+    y_holdout: pd.Series | None = None
+
+    if holdout_cutoff_iso is not None and str(holdout_cutoff_iso).strip():
+        split = split_holdout_by_label_end(
+            meta,
+            cutoff=holdout_cutoff_iso,
+            bar_minutes=bar_minutes,
+            horizon=horizon,
+        )
+        resolved_cutoff_iso = split.cutoff.isoformat()
+        n_in_holdout = split.n_holdout
+        n_purged_at_holdout = split.n_purged
+        X_fit = X.loc[split.train_mask].reset_index(drop=True)
+        y_fit = y.loc[split.train_mask].reset_index(drop=True)
+        meta_fit = meta.loc[split.train_mask].reset_index(drop=True)
+        X_cv_train, y_cv_train = X_fit, y_fit
+        X_holdout = X.loc[split.holdout_mask].reset_index(drop=True)
+        y_holdout = y.loc[split.holdout_mask].reset_index(drop=True)
+    elif cv_mode == "holdout":
+        split = split_chronological_holdout_purged(
+            meta,
+            test_fraction=holdout_test_fraction,
+            bar_minutes=bar_minutes,
+            horizon=horizon,
+        )
+        resolved_cutoff_iso = split.cutoff.isoformat()
+        n_in_holdout = split.n_holdout
+        n_purged_at_holdout = split.n_purged
+        X_cv_train = X.loc[split.train_mask].reset_index(drop=True)
+        y_cv_train = y.loc[split.train_mask].reset_index(drop=True)
+        meta_tr_split = meta.loc[split.train_mask].reset_index(drop=True)
+        X_holdout = X.loc[split.holdout_mask].reset_index(drop=True)
+        y_holdout = y.loc[split.holdout_mask].reset_index(drop=True)
+        if not include_holdout_in_final:
+            X_fit, y_fit, meta_fit = X_cv_train, y_cv_train, meta_tr_split
+
+    if len(X_fit) == 0:
+        raise RuntimeError("0 training bars remain after purged holdout split")
+
+    base_rate = float(max(y_fit.mean(), 1.0 - y_fit.mean()))
 
     # CV step.
     n_folds = 0
@@ -228,15 +281,14 @@ def run_pretrain(
             catboost_depth=catboost_depth,
             catboost_learning_rate=catboost_learning_rate,
             bar_minutes=bar_minutes,
+            horizon=horizon,
             feature_set="long_horizon",
             sample_weight_half_life_bars=0,  # uniform on multi-year history
             frozen_holdout_days=0,
         )
-        # Reduce iterations during CV to avoid hours of compute on
-        # millions of bars. The final fit uses full iterations.
         cfg_cv = WalkForwardConfig(**{**asdict(cfg), "catboost_iterations": 200})
         logger.info("walk-forward CV…")
-        folds, preds = walk_forward_evaluate(X, y, meta, config=cfg_cv)
+        folds, preds = walk_forward_evaluate(X_fit, y_fit, meta_fit, config=cfg_cv)
         n_folds = len(folds)
         if folds:
             dir_acc_mean = float(np.array([f.dir_acc for f in folds]).mean())
@@ -250,28 +302,19 @@ def run_pretrain(
                 n_folds, dir_acc_mean, ci_lo, ci_hi, log_loss_mean,
             )
     elif cv_mode == "holdout":
-        # Single chronological split: train on first (1-frac), test on
-        # last frac. Captures the regime-of-deployment honestly: the
-        # test sample is the MOST RECENT data the model saw last —
-        # closest in distribution to live serving.
         from catboost import CatBoostClassifier
 
-        if not (0.0 < holdout_test_fraction < 1.0):
-            raise ValueError(
-                f"holdout_test_fraction must be in (0, 1), got "
-                f"{holdout_test_fraction}"
-            )
-        n_total = len(X)
-        n_train = int(n_total * (1.0 - holdout_test_fraction))
-        n_test = n_total - n_train
+        assert X_holdout is not None and y_holdout is not None
+        n_train = len(X_cv_train)
+        n_test = len(X_holdout)
         if n_test < 50:
             raise RuntimeError(
                 f"holdout test would be only {n_test} bars — too small "
                 f"to trust. Need either more data or smaller fraction."
             )
         logger.info(
-            "holdout split: %d train + %d test (test_fraction=%.2f)",
-            n_train, n_test, holdout_test_fraction,
+            "purged holdout split: %d train + %d purged + %d test (cutoff=%s)",
+            n_train, n_purged_at_holdout, n_test, resolved_cutoff_iso,
         )
         clf_cv = CatBoostClassifier(
             iterations=catboost_iterations,
@@ -283,20 +326,15 @@ def run_pretrain(
             verbose=False,
             allow_writing_files=False,
         )
-        clf_cv.fit(X.iloc[:n_train].values, y.iloc[:n_train].values)
-        proba = clf_cv.predict_proba(X.iloc[n_train:].values)[:, 1]
+        clf_cv.fit(X_cv_train.values, y_cv_train.values)
+        proba = clf_cv.predict_proba(X_holdout.values)[:, 1]
         y_pred = (proba >= 0.5).astype(np.int8)
-        y_true = y.iloc[n_train:].to_numpy()
+        y_true = y_holdout.to_numpy()
         dir_acc_mean = float((y_pred == y_true).mean())
-        n_folds = 1  # one holdout split == "1 fold"
-        # Wilson-style CI is tighter on this large n than bootstrap,
-        # but bootstrap is consistent with what the rest of the
-        # pipeline reports. Use bootstrap so cross-experiment numbers
-        # are comparable.
+        n_folds = 1
         _, ci_lo, ci_hi = bootstrap_dir_acc_ci(
             y_true, y_pred, seed=random_seed,
         )
-        # log-loss on the holdout test partition.
         eps = 1e-7
         p = np.clip(proba, eps, 1.0 - eps)
         log_loss_mean = float(
@@ -307,7 +345,7 @@ def run_pretrain(
             dir_acc_mean, ci_lo, ci_hi, log_loss_mean, n_test,
         )
 
-    # Final fit on FULL data — this is the pre-trained checkpoint.
+    # Fit checkpoint strictly on X_fit / y_fit (excludes holdout by default).
     weights_path: str | None = None
     if out_path is not None:
         from catboost import CatBoostClassifier
@@ -321,13 +359,15 @@ def run_pretrain(
             verbose=False,
             allow_writing_files=False,
         )
-        logger.info("fitting final CatBoost on %d bars (this is the pretrain)…", len(X))
-        clf.fit(X.values, y.values)
+        logger.info("fitting pretrain checkpoint on %d bars…", len(X_fit))
+        clf.fit(X_fit.values, y_fit.values)
         out_path.parent.mkdir(parents=True, exist_ok=True)
         clf.save_model(str(out_path), format="cbm")
         weights_path = str(out_path)
         logger.info("saved pretrained checkpoint to %s", out_path)
 
+    fit_minutes = pd.to_datetime(meta_fit["minute"], utc=True)
+    fit_label_ends = resolve_label_end(meta_fit, bar_minutes=bar_minutes, horizon=horizon)
     return PretrainReport(
         symbol=symbol,
         pretrained_at=datetime.now(tz=timezone.utc).isoformat(),
@@ -343,6 +383,13 @@ def run_pretrain(
         bar_minutes=bar_minutes,
         weights_path=weights_path,
         elapsed_seconds=time.monotonic() - started,
+        n_train_bars=len(X_fit),
+        n_in_holdout=n_in_holdout,
+        n_purged_at_holdout=n_purged_at_holdout,
+        holdout_cutoff_iso=resolved_cutoff_iso,
+        train_start_iso=fit_minutes.min().isoformat(),
+        train_end_iso=fit_minutes.max().isoformat(),
+        max_label_end_iso=fit_label_ends.max().isoformat(),
     )
 
 
@@ -382,6 +429,16 @@ def main(argv: list[str] | None = None) -> int:
              "Test partition is chronologically the LAST X% — closest "
              "in distribution to live serving.",
     )
+    p.add_argument(
+        "--holdout-cutoff", default=None,
+        help="explicit fixed UTC ISO-8601 holdout cutoff; both CV and final "
+             "checkpoint are strictly bounded by label_end <= cutoff.",
+    )
+    p.add_argument(
+        "--include-holdout-in-final", action="store_true",
+        help="explicitly refit final checkpoint on all bars even when "
+             "--cv-mode holdout is used (ignored when --holdout-cutoff is set).",
+    )
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--log-level", default=os.getenv("LOG_LEVEL", "INFO"))
     args = p.parse_args(argv)
@@ -416,6 +473,8 @@ def main(argv: list[str] | None = None) -> int:
         walk_forward=not args.no_walk_forward,
         cv_mode=args.cv_mode,
         holdout_test_fraction=args.holdout_test_fraction,
+        holdout_cutoff_iso=args.holdout_cutoff,
+        include_holdout_in_final=args.include_holdout_in_final,
     )
     report_path.write_text(report.to_json())
     logger.info(
