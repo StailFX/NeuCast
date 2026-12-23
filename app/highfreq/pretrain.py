@@ -61,7 +61,7 @@ import math
 import os
 import sys
 import time
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
@@ -107,6 +107,7 @@ def _build_supervised(
     *,
     horizon: int,
     neutral_band_bps: float,
+    bar_minutes: int = 1,
 ) -> tuple[pd.DataFrame, pd.Series, pd.DataFrame]:
     """Same shape as trainer._make_supervised_for_feature_set, but
     operates on a minute-bar DataFrame already aggregated (klines, not
@@ -120,19 +121,19 @@ def _build_supervised(
 
     targeted = build_target(
         minute_df, horizon=horizon, neutral_band_bps=neutral_band_bps,
+        bar_minutes=bar_minutes,
     )
+    meta_columns = ["symbol", "minute", "microprice_close", "return_bps", "label_end"]
     if targeted.empty:
         empty_X = pd.DataFrame(columns=LONG_HORIZON_FEATURE_COLUMNS)
         empty_y = pd.Series(dtype=np.int8, name="y")
-        empty_meta = pd.DataFrame(
-            columns=["symbol", "minute", "microprice_close", "return_bps"],
-        )
+        empty_meta = targeted.reindex(columns=meta_columns)
         return empty_X, empty_y, empty_meta
     keep = (targeted["y"] != -1) & (~targeted["in_neutral_band"])
     targeted = targeted.loc[keep].reset_index(drop=True)
     X = build_long_horizon_features(targeted)[LONG_HORIZON_FEATURE_COLUMNS]
     y = targeted["y"].astype(np.int8)
-    meta = targeted[["symbol", "minute", "microprice_close", "return_bps"]].copy()
+    meta = targeted[meta_columns].copy()
     return X, y, meta
 
 
@@ -202,6 +203,7 @@ def run_pretrain(
 
     X, y, meta = _build_supervised(
         df, horizon=horizon, neutral_band_bps=neutral_band_bps,
+        bar_minutes=bar_minutes,
     )
     logger.info(
         "after target+neutral-band drop: %d bars (%.1f%% kept)",
@@ -367,7 +369,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--report", default=None,
                    help="output JSON path; default same dir as --out, .json")
     p.add_argument("--bar-minutes", type=int, default=1)
-    p.add_argument("--horizon", type=int, default=1)
+    p.add_argument("--horizon", type=int, default=1,
+                   help="Forecast horizon in bars of --bar-minutes each.")
     p.add_argument("--neutral-band-bps", type=float, default=1.0)
     p.add_argument("--iterations", type=int, default=800)
     p.add_argument("--depth", type=int, default=5)

@@ -46,7 +46,8 @@ logger = logging.getLogger(__name__)
 # Configuration constants (shared across train/serve)
 # ────────────────────────────────────────────────────────────────────────────
 
-#: Forecast horizon in minutes. We predict ``sign(microprice_close[t+H] -
+#: Default horizon in bars (one minute for the base pipeline).
+#: We predict ``sign(microprice_close[t+H] -
 #: microprice_close[t])``. Sub-minute on Binance Spot is dominated by
 #: tick noise; OFI signal-to-noise improves with aggregation
 #: (Cont-Kukanov-Stoikov 2014, §5). See ADR-003.
@@ -129,10 +130,10 @@ def aggregate_to_minute(df_seconds: pd.DataFrame, *,
         fewer than ``bar_minutes × MIN_SECONDS_PER_MINUTE`` covered
         seconds are dropped (logged at INFO).
     """
+    if not pd.api.types.is_integer(bar_minutes) or bar_minutes <= 0:
+        raise ValueError(f"bar_minutes must be a positive integer, got {bar_minutes}")
     if df_seconds.empty:
         return df_seconds.copy()
-    if bar_minutes <= 0:
-        raise ValueError(f"bar_minutes must be positive, got {bar_minutes}")
 
     df = df_seconds.copy()
     df["ts"] = pd.to_datetime(df["ts"], utc=True)
@@ -141,6 +142,9 @@ def aggregate_to_minute(df_seconds: pd.DataFrame, *,
     # Aggregate. ``microprice_open`` and ``microprice_close`` are picked
     # by event-time order — sort_values enforces that within each group.
     df = df.sort_values("ts")
+    # Serving uses the last available price. Labels also require a price
+    # on the final observed tick, which GroupBy.last would skip if null.
+    df["price_observed"] = df["microprice"].notna()
     grouped = df.groupby(["symbol", "minute"], sort=True)
 
     out = grouped.agg(
@@ -150,6 +154,7 @@ def aggregate_to_minute(df_seconds: pd.DataFrame, *,
         ofi_std=("ofi", "std"),
         microprice_open=("microprice", "first"),
         microprice_close=("microprice", "last"),
+        close_observed=("price_observed", "last"),
         microprice_high=("microprice", "max"),
         microprice_low=("microprice", "min"),
         depth_imb_mean=("depth_imb", "mean"),
@@ -175,7 +180,10 @@ def aggregate_to_minute(df_seconds: pd.DataFrame, *,
             "(bar_minutes=%d)",
             dropped, min_seconds, bar_minutes,
         )
-    return out.loc[keep].reset_index(drop=True)
+    bars = out.loc[keep].reset_index(drop=True)
+    # Preserve the declared grid even when coverage filtering removes bars.
+    bars.attrs["bar_minutes"] = int(bar_minutes)
+    return bars
 
 
 def build_triple_barrier_labels(
@@ -299,6 +307,7 @@ def build_target(
     *,
     horizon: int = HORIZON_MIN,
     neutral_band_bps: float = NEUTRAL_BAND_BPS,
+    bar_minutes: int | None = None,
 ) -> pd.DataFrame:
     """Append ``return_bps`` and binary ``y`` columns to a per-minute frame.
 
@@ -315,31 +324,56 @@ def build_target(
     Bars with absolute return below ``neutral_band_bps`` are flagged
     ``in_neutral_band = True`` so the caller can drop them.
 
+    ``minute`` denotes the bar open in UTC. ``horizon`` counts whole bars.
+    The duration comes from aggregate_to_minute or an explicit bar_minutes
+    for pre-aggregated inputs. Unannotated frames default to one minute.
+
     Returns a copy of ``df_minutes`` with these added columns:
 
+    * ``label_end`` — scheduled close of the target bar, even if missing
+    * ``microprice_future`` — price at the exact horizon for this symbol
     * ``return_bps`` (float) — forward return in basis points
     * ``y`` (int8) — 1 if return > 0, 0 otherwise; sentinel ``-1`` if
-      the future bar is missing (last ``horizon`` rows of the frame)
+      the endpoint is missing or the price pair or return is invalid
     * ``in_neutral_band`` (bool)
     """
+    if not pd.api.types.is_integer(horizon) or horizon <= 0:
+        raise ValueError(f"horizon must be a positive integer, got {horizon}")
+    if bar_minutes is None:
+        bar_minutes = df_minutes.attrs.get("bar_minutes", 1)
+    if not pd.api.types.is_integer(bar_minutes) or bar_minutes <= 0:
+        raise ValueError(f"bar_minutes must be a positive integer, got {bar_minutes}")
+
+    out = df_minutes.copy()
     if df_minutes.empty:
-        out = df_minutes.copy()
+        out["label_end"] = pd.Series(dtype="datetime64[ns, UTC]")
+        out["microprice_future"] = pd.Series(dtype=float)
         out["return_bps"] = pd.Series(dtype=float)
         out["y"] = pd.Series(dtype="int8")
         out["in_neutral_band"] = pd.Series(dtype=bool)
         return out
 
-    out = df_minutes.copy().sort_values(["symbol", "minute"]).reset_index(drop=True)
-    # Forward microprice within the same symbol; -horizon shift.
-    out["microprice_future"] = (
-        out.groupby("symbol")["microprice_close"].shift(-horizon)
-    )
-    # bps return.
-    out["return_bps"] = (
-        (out["microprice_future"] - out["microprice_close"])
-        / out["microprice_close"]
-        * 1e4
-    )
+    out["minute"] = pd.to_datetime(out["minute"], utc=True)
+    keys = ["symbol", "minute"]
+    if out[keys].isna().any().any():
+        raise ValueError("target requires a symbol and timestamp for each bar")
+    if out.duplicated(keys).any():
+        raise ValueError("duplicate (symbol, minute) bars")
+    out = out.sort_values(keys, ignore_index=True)
+
+    duration = pd.Timedelta(minutes=int(bar_minutes))
+    future_open = out["minute"] + int(horizon) * duration
+    out["label_end"] = future_open + duration
+    close = pd.to_numeric(out["microprice_close"], errors="coerce").astype(float)
+    if "close_observed" in out:
+        close = close.where(out["close_observed"])
+    close = close.where(np.isfinite(close) & (close > 0))
+    prices = close.set_axis(pd.MultiIndex.from_frame(out[keys]))
+    future_keys = pd.MultiIndex.from_arrays([out["symbol"], future_open])
+    out["microprice_future"] = prices.reindex(future_keys).to_numpy()
+    with np.errstate(over="ignore"):
+        returns = (out["microprice_future"] - close) / close * 1e4
+    out["return_bps"] = returns.where(np.isfinite(returns))
     out["in_neutral_band"] = out["return_bps"].abs() < neutral_band_bps
     out["y"] = np.where(
         out["return_bps"].isna(),
@@ -428,10 +462,10 @@ def make_supervised(
     """Convenience: 1-second rows → ``(X, y, meta)`` ready for training.
 
     ``meta`` carries ``symbol``, ``minute``, ``microprice_close``,
-    ``return_bps`` so the caller can join predictions back for
+    ``return_bps``, ``label_end`` so the caller can join predictions back for
     sim-backtest P&L computation in :mod:`app.highfreq.backtest`.
 
-    Bars with missing future returns (the last ``horizon`` rows) and
+    Bars with missing or invalid forward returns and
     bars in the neutral band are dropped — the trainer does not learn
     on noise.
 
@@ -441,8 +475,10 @@ def make_supervised(
     """
     minute_df = aggregate_to_minute(df_seconds, bar_minutes=bar_minutes)
     targeted = build_target(
-        minute_df, horizon=horizon, neutral_band_bps=neutral_band_bps
+        minute_df, horizon=horizon, neutral_band_bps=neutral_band_bps,
+        bar_minutes=bar_minutes,
     )
+    meta_columns = ["symbol", "minute", "microprice_close", "return_bps", "label_end"]
 
     # Defensive empty-input path: caller queried a symbol that produced
     # no rows (e.g. case mismatch, brand-new symbol with no history yet,
@@ -452,7 +488,7 @@ def make_supervised(
     if targeted.empty:
         empty_X = pd.DataFrame(columns=FEATURE_COLUMNS)
         empty_y = pd.Series(dtype=np.int8, name="y")
-        empty_meta = pd.DataFrame(columns=["symbol", "minute", "microprice_close", "return_bps"])
+        empty_meta = targeted.reindex(columns=meta_columns)
         return empty_X, empty_y, empty_meta
 
     # Drop unobservable / noise bars.
@@ -461,7 +497,7 @@ def make_supervised(
 
     X = build_features(targeted)
     y = targeted["y"].astype(np.int8)
-    meta = targeted[["symbol", "minute", "microprice_close", "return_bps"]].copy()
+    meta = targeted[meta_columns].copy()
     return X, y, meta
 
 

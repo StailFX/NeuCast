@@ -117,6 +117,25 @@ def test_build_target_forward_shift_and_bps():
     assert (observable["y"] == 1).all(), "monotonic up drift → y == 1 everywhere"
 
 
+def test_preaggregated_hourly_targets_skip_gaps_without_inferring_frequency():
+    from app.highfreq.pretrain import _build_supervised
+
+    # Klines arrive as bar rows without aggregate_to_minute's duration metadata.
+    bars = aggregate_to_minute(_seconds_frame(n_minutes=4))
+    bars.attrs.clear()
+    start = pd.Timestamp("2026-01-01", tz="UTC")
+    bars["minute"] = start + pd.to_timedelta([0, 1, 3, 4], unit="h")
+    bars["microprice_close"] = [100.0, 101.0, 200.0, 199.0]
+    X, y, meta = _build_supervised(
+        bars, horizon=1, bar_minutes=60, neutral_band_bps=0.0,
+    )
+    assert y.tolist() == [1, 0]
+    assert meta.minute.tolist() == [start, start + pd.Timedelta(hours=3)]
+    assert meta.label_end.tolist() == [start + pd.Timedelta(hours=h) for h in (2, 5)]
+    np.testing.assert_allclose(meta.return_bps, [100.0, -50.0])
+    assert "label_end" not in X
+
+
 def test_build_target_neutral_band_flag():
     df = _seconds_frame(n_minutes=4, drift_per_min_bps=0.5)
     minute_df = aggregate_to_minute(df)

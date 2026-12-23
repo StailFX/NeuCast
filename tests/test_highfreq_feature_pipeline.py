@@ -19,11 +19,14 @@ from __future__ import annotations
 
 import numpy as np
 import pandas as pd
+import pytest
 
 from app.highfreq.feature_pipeline import (
     FEATURE_COLUMNS,
+    aggregate_to_minute,
     build_latest_feature_row,
     build_latest_inference_bar,
+    build_target,
     make_supervised,
 )
 
@@ -249,6 +252,94 @@ def test_build_latest_inference_bar_close_matches_last_seconds_microprice():
 # ───────── make_supervised: defensive empty-input path ─────────
 
 
+def test_target_matches_exact_time_within_symbol_and_preserves_input():
+    bars = pd.DataFrame({
+        "symbol": ["ETH", "BTC", "ETH", "BTC"],
+        "minute": pd.to_datetime(["00:01", "00:02", "00:00", "00:00"],
+                                 format="%H:%M", utc=True),
+        "microprice_close": [201, 101, 200, 100],
+    })
+    original = bars.copy()
+    result = build_target(bars)
+
+    assert result.symbol.tolist() == ["BTC", "BTC", "ETH", "ETH"]
+    assert result.y.tolist() == [-1, -1, 1, -1]
+    np.testing.assert_allclose(result.return_bps, [np.nan, np.nan, 50, np.nan])
+    assert result.microprice_future.isna().tolist() == [True, True, False, True]
+    assert result.label_end.equals(result.minute + pd.Timedelta(minutes=2))
+    pd.testing.assert_frame_equal(result, build_target(bars))
+    pd.testing.assert_frame_equal(bars, original)
+
+    # A two-bar forecast can use the exact endpoint across this gap.
+    longer = build_target(bars, horizon=2)
+    assert longer.y.tolist() == [1, -1, -1, -1]
+    assert longer.label_end.equals(longer.minute + pd.Timedelta(minutes=3))
+
+
+@pytest.mark.parametrize("price", [0.0, -1.0, np.nan, np.inf, -np.inf])
+def test_invalid_close_censors_both_adjacent_returns(price):
+    seconds = _seconds_frame(n_minutes=4)
+    seconds.loc[119, "microprice"] = price
+    result = build_target(aggregate_to_minute(seconds))
+    assert result.y.tolist() == [-1, -1, 1, -1]
+    assert result.return_bps.isna().tolist() == [True, True, False, True]
+    assert not result.in_neutral_band.any()
+    X, y, meta = make_supervised(seconds)
+    assert len(X) == len(y) == len(meta) == 1
+    assert meta.minute.dt.minute.tolist() == [2]
+
+
+def test_missing_last_tick_keeps_serving_price_but_censors_label():
+    seconds = _seconds_frame(n_minutes=3)
+    seconds.loc[119, "microprice"] = np.nan
+    _, price = build_latest_inference_bar(seconds)
+    assert price == seconds.loc[118, "microprice"]
+    result = build_target(aggregate_to_minute(seconds))
+    assert result.y.tolist() == [-1, -1, -1]
+
+
+def test_nullable_price_in_preaggregated_bars_is_unobservable():
+    bars = aggregate_to_minute(_seconds_frame(n_minutes=3))
+    bars["microprice_close"] = [100, pd.NA, 101]
+    result = build_target(bars)
+    assert result.y.tolist() == [-1, -1, -1]
+    assert result.return_bps.isna().all()
+
+
+def test_target_censors_overflow_for_finite_prices():
+    bars = aggregate_to_minute(_seconds_frame(n_minutes=2))
+    bars["microprice_close"] = [1e-300, 1e300]
+    result = build_target(bars)
+    assert result.return_bps.isna().all()
+    assert result.y.tolist() == [-1, -1]
+
+
+@pytest.mark.parametrize("bar_minutes", [5, 15, 60])
+def test_target_uses_declared_bar_duration_and_reports_close_time(bar_minutes):
+    seconds = _seconds_frame(n_minutes=3 * bar_minutes)
+    bars = aggregate_to_minute(seconds, bar_minutes=bar_minutes)
+    result = build_target(bars)
+    assert result.y.tolist() == [1, 1, -1]
+    assert result.label_end.equals(bars.minute + pd.Timedelta(minutes=2 * bar_minutes))
+    assert build_target(bars.iloc[[0, 2]]).y.tolist() == [-1, -1]
+    X, y, meta = make_supervised(seconds, bar_minutes=bar_minutes)
+    assert list(X.columns) == FEATURE_COLUMNS
+    assert y.tolist() == [1, 1]
+    assert meta.label_end.equals(result.label_end.iloc[:2])
+
+
+@pytest.mark.parametrize("horizon", [0, -1, 1.5])
+def test_target_rejects_invalid_horizon(horizon):
+    with pytest.raises(ValueError, match="horizon"):
+        build_target(aggregate_to_minute(_seconds_frame()), horizon=horizon)
+
+
+def test_target_rejects_ambiguous_duplicate_keys():
+    bars = aggregate_to_minute(_seconds_frame())
+    with pytest.raises(ValueError, match="duplicate"):
+        build_target(bars.iloc[[0, 1, 1]])
+
+
 def test_make_supervised_empty_input_returns_well_typed_empty():
     """A caller that queries with a wrong-case symbol or during an
     outage gets a 0-row DataFrame back. ``make_supervised`` must
@@ -269,5 +360,6 @@ def test_make_supervised_empty_input_returns_well_typed_empty():
     assert y.dtype == np.int8
     assert meta.empty
     assert list(meta.columns) == [
-        "symbol", "minute", "microprice_close", "return_bps",
+        "symbol", "minute", "microprice_close", "return_bps", "label_end",
     ]
+    assert str(meta.label_end.dtype) == "datetime64[ns, UTC]"
