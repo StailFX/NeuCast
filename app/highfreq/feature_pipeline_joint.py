@@ -124,65 +124,24 @@ def make_joint_supervised(
     """Pool seconds frames across symbols and build a unified
     (X, y, meta) supervised dataset.
 
-    The trickiest invariant: ``build_target`` shifts microprice within
-    each symbol's group, NOT across symbol boundaries. We rely on
-    ``aggregate_to_minute``'s groupby preserving per-symbol ordering
-    + ``build_target``'s ``groupby("symbol")`` shift.
-
-    Returns
-    -------
-    X : pd.DataFrame
-        Feature matrix in JOINT_FEATURE_COLUMNS order, multi-symbol pooled.
-    y : pd.Series
-        Binary direction target.
-    meta : pd.DataFrame
-        ``symbol``, ``minute``, ``microprice_close``, ``return_bps`` —
-        for join-back to predictions.
+    Build histories per symbol before filtering by the target. Restore
+    chronological ordering across symbols for pooled walk-forward splits.
     """
-    from app.highfreq.feature_pipeline import (
-        aggregate_to_minute,
-        build_target,
-    )
+    from app.highfreq.feature_pipeline import aggregate_to_minute, select_supervised_rows
 
-    if not df_secs_by_symbol:
-        return (
-            pd.DataFrame(columns=JOINT_FEATURE_COLUMNS),
-            pd.Series(dtype=np.int8),
-            pd.DataFrame(columns=["symbol", "minute", "microprice_close", "return_bps"]),
-        )
-
-    pooled_secs = pd.concat(
-        df_secs_by_symbol.values(), ignore_index=True, sort=False,
+    frames = [df for df in df_secs_by_symbol.values() if not df.empty]
+    pooled = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
+    bars = aggregate_to_minute(pooled, bar_minutes=bar_minutes)
+    builder = (
+        build_joint_long_horizon_features if use_long_horizon_features else build_joint_features
     )
-    minute_df = aggregate_to_minute(pooled_secs, bar_minutes=bar_minutes)
-    if minute_df.empty:
-        return (
-            pd.DataFrame(columns=JOINT_FEATURE_COLUMNS),
-            pd.Series(dtype=np.int8),
-            pd.DataFrame(columns=["symbol", "minute", "microprice_close", "return_bps"]),
-        )
-    targeted = build_target(
-        minute_df, horizon=horizon, neutral_band_bps=neutral_band_bps,
+    X, y, meta = select_supervised_rows(
+        bars, builder(bars), horizon=horizon,
+        neutral_band_bps=neutral_band_bps, bar_minutes=bar_minutes,
     )
-    if targeted.empty:
-        return (
-            pd.DataFrame(columns=JOINT_FEATURE_COLUMNS),
-            pd.Series(dtype=np.int8),
-            pd.DataFrame(columns=["symbol", "minute", "microprice_close", "return_bps"]),
-        )
-
-    keep = (targeted["y"] != -1) & (~targeted["in_neutral_band"])
-    targeted = targeted.loc[keep].reset_index(drop=True)
-    if use_long_horizon_features:
-        X = build_joint_long_horizon_features(targeted)
-    else:
-        X = build_joint_features(targeted)
-    # CRITICAL: walk-forward CV needs chronological ordering. Joint
-    # data has multiple symbols at the same minute — within-minute
-    # order doesn't matter for training, but we sort by `minute` so
-    # the train/test split happens on a clean time boundary.
-    order = targeted["minute"].argsort(kind="stable")
-    X = X.iloc[order].reset_index(drop=True)
-    y = targeted["y"].astype(np.int8).iloc[order].reset_index(drop=True)
-    meta = targeted[["symbol", "minute", "microprice_close", "return_bps"]].iloc[order].reset_index(drop=True)
-    return X, y, meta
+    order = meta["minute"].argsort(kind="stable")
+    return (
+        X.iloc[order].reset_index(drop=True),
+        y.iloc[order].reset_index(drop=True),
+        meta.iloc[order].reset_index(drop=True),
+    )

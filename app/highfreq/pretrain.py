@@ -5,12 +5,11 @@ Pipeline
 
 1. Load a parquet of minute-bars produced by
    ``tools.binance_klines_download``.
-2. Build target (``sign(microprice_close[t+H] - microprice_close[t])``)
-   + neutral-band drop, identical to the live trainer's pipeline.
-3. Build features via ``feature_pipeline_long_horizon`` — OHLC + EMA +
+2. Build features via ``feature_pipeline_long_horizon`` — OHLC + EMA +
    RSI + Bollinger + calendar features. These don't need OFI / depth /
    spread (Klines doesn't carry those), so the pipeline is happy with
    the zero-filled neutral columns from the downloader.
+3. Build targets and select observable, non-neutral rows.
 4. Walk-forward CV (1-day folds across multi-year history → ~700+ folds).
 5. Fit final CatBoost model on the FULL multi-year history.
 6. Save .cbm + a small metrics.json.
@@ -113,28 +112,17 @@ def _build_supervised(
     operates on a minute-bar DataFrame already aggregated (klines, not
     seconds). Avoids re-running ``aggregate_to_minute`` since klines
     are pre-aggregated."""
-    from app.highfreq.feature_pipeline import build_target
-    from app.highfreq.feature_pipeline_long_horizon import (
-        LONG_HORIZON_FEATURE_COLUMNS,
-        build_long_horizon_features,
-    )
+    from app.highfreq.feature_pipeline import select_supervised_rows
+    from app.highfreq.feature_pipeline_long_horizon import build_long_horizon_features
 
-    targeted = build_target(
-        minute_df, horizon=horizon, neutral_band_bps=neutral_band_bps,
-        bar_minutes=bar_minutes,
+    bars = minute_df
+    if not bars.empty:
+        bars = bars.assign(minute=pd.to_datetime(bars["minute"], utc=True))
+        bars = bars.sort_values(["symbol", "minute"], ignore_index=True)
+    return select_supervised_rows(
+        bars, build_long_horizon_features(bars), horizon=horizon,
+        neutral_band_bps=neutral_band_bps, bar_minutes=bar_minutes,
     )
-    meta_columns = ["symbol", "minute", "microprice_close", "return_bps", "label_end"]
-    if targeted.empty:
-        empty_X = pd.DataFrame(columns=LONG_HORIZON_FEATURE_COLUMNS)
-        empty_y = pd.Series(dtype=np.int8, name="y")
-        empty_meta = targeted.reindex(columns=meta_columns)
-        return empty_X, empty_y, empty_meta
-    keep = (targeted["y"] != -1) & (~targeted["in_neutral_band"])
-    targeted = targeted.loc[keep].reset_index(drop=True)
-    X = build_long_horizon_features(targeted)[LONG_HORIZON_FEATURE_COLUMNS]
-    y = targeted["y"].astype(np.int8)
-    meta = targeted[meta_columns].copy()
-    return X, y, meta
 
 
 def run_pretrain(
@@ -199,7 +187,6 @@ def run_pretrain(
 
     # Filter to the right symbol if the parquet has multiple.
     df = df[df["symbol"].str.upper() == symbol.upper()].copy()
-    df = df.sort_values("minute").reset_index(drop=True)
 
     X, y, meta = _build_supervised(
         df, horizon=horizon, neutral_band_bps=neutral_band_bps,

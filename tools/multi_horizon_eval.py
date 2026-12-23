@@ -197,69 +197,20 @@ def evaluate_one_horizon(
       (LONG_HORIZON_FEATURE_COLUMNS). Hypothesis: works better at 5m+
       where microstructure decays.
     """
-    from app.highfreq.feature_pipeline import (
-        aggregate_to_minute,
-        build_features,
-        build_target,
-    )
-    if feature_set == "long_horizon":
-        from app.highfreq.feature_pipeline_long_horizon import (
-            LONG_HORIZON_FEATURE_COLUMNS as ACTIVE_FEATURE_COLUMNS,
-            build_long_horizon_features as _build_features_active,
-        )
-    elif feature_set == "cross_asset":
-        from app.highfreq.feature_pipeline_cross_asset import (
-            build_cross_asset_features,
-            feature_columns_for,
-        )
-        # Cross-asset features need a reference symbol — for ETH/BNB
-        # we point at BTC; for BTC itself we have no reference and
-        # fall back to base + lagged.
-        reference_symbol = (
-            None if symbol.upper() == "BTCUSDT" else "BTCUSDT"
-        )
-        ACTIVE_FEATURE_COLUMNS = feature_columns_for(reference_symbol)
-        # Curry into the same single-arg signature the other branches use.
-        _ref_minutes_holder: dict = {"ref": None}
-        def _build_features_active(targeted_df: pd.DataFrame) -> pd.DataFrame:
-            return build_cross_asset_features(
-                targeted_df,
-                reference_minutes=_ref_minutes_holder["ref"],
-                reference_symbol=reference_symbol,
-            )
-    else:
-        from app.highfreq.feature_pipeline import (
-            FEATURE_COLUMNS as ACTIVE_FEATURE_COLUMNS,
-            build_features as _build_features_active,
-        )
+    from app.highfreq.feature_pipeline import aggregate_to_minute, select_supervised_rows
+    from app.highfreq.trainer import build_bar_features
 
     n_seconds_loaded = int(len(df_secs))
-
-    # 1) Aggregate to bars + count after coverage drop.
     minute_df = aggregate_to_minute(df_secs, bar_minutes=bar_minutes)
     n_bars_agg = int(len(minute_df))
-
-    # 1b) For cross_asset mode: also aggregate the reference symbol's
-    #     seconds at the SAME horizon, then stash for the closure.
-    if feature_set == "cross_asset" and reference_df_secs is not None:
-        ref_minutes = aggregate_to_minute(reference_df_secs, bar_minutes=bar_minutes)
-        _ref_minutes_holder["ref"] = ref_minutes
-
-    # 2) Build target + features using the SELECTED pipeline.
-    #    (Cannot reuse make_supervised because it hardcodes the
-    #    microstructure pipeline; we inline its logic here so we can
-    #    swap _build_features_active.)
-    targeted = build_target(minute_df, horizon=1, neutral_band_bps=neutral_band_bps)
-    if targeted.empty:
-        X = pd.DataFrame(columns=ACTIVE_FEATURE_COLUMNS)
-        y = pd.Series(dtype=np.int8)
-    else:
-        keep_mask = (targeted["y"] != -1) & (~targeted["in_neutral_band"])
-        targeted = targeted.loc[keep_mask].reset_index(drop=True)
-        X = _build_features_active(targeted)
-        # Reorder to canonical column order — defence against silent drift.
-        X = X[ACTIVE_FEATURE_COLUMNS]
-        y = targeted["y"].astype(np.int8)
+    features = build_bar_features(
+        minute_df, feature_set=feature_set, bar_minutes=bar_minutes,
+        reference_df_secs=reference_df_secs, target_symbol=symbol,
+    )
+    X, y, _ = select_supervised_rows(
+        minute_df, features, horizon=1, neutral_band_bps=neutral_band_bps,
+        bar_minutes=bar_minutes,
+    )
     n_bars_kept = int(len(X))
 
     # mean |return| in bps — across all post-aggregation bars BEFORE

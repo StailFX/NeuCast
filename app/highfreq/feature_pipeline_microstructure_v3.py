@@ -66,7 +66,6 @@ Defence narrative
 from __future__ import annotations
 
 import logging
-from typing import Any
 
 import numpy as np
 import pandas as pd
@@ -156,7 +155,7 @@ def build_futures_basis_block(
     mark = joined["mark_price_mean"].astype(float)
 
     basis_bps = ((fut_close - spot_close) / spot_close * 1e4).fillna(0.0)
-    basis_change = basis_bps.diff().fillna(0.0)
+    basis_change = basis_bps.groupby(joined["symbol"], sort=False).diff().fillna(0.0)
     ofi_diff = (joined["fut_ofi_sum"].astype(float).fillna(0.0)
                 - joined["spot_ofi_sum"].astype(float).fillna(0.0))
     funding_bps = (joined["funding_rate_mean"].astype(float) * 1e4).fillna(0.0)
@@ -199,9 +198,8 @@ def build_microstructure_v3_features(
     Parameters
     ----------
     targeted_minute_df
-        Spot minute-frame after ``build_target`` (expected to carry
-        ``minute``, ``symbol``, plus the columns ``build_features``
-        consumes).
+        All observed spot bars in chronological order for each symbol,
+        before any target-based filtering.
     futures_seconds_df
         Raw seconds rows from ``highfreq_futures_ofi_1s`` joined by
         symbol. ``None`` or empty → zero-fill.
@@ -272,11 +270,6 @@ def build_latest_inference_bar_microstructure_v3(
     if minute_df.empty:
         return None
 
-    # build_microstructure_v3_features expects the same shape that
-    # build_target outputs for the trainer — but at inference time
-    # there's no target. We pass the minute-frame directly; build_features
-    # only reads the columns aggregate_to_minute produced. The 5 futures
-    # cols are computed from futures_df_seconds and joined by `minute`.
     feats = build_microstructure_v3_features(
         minute_df,
         futures_seconds_df=futures_df_seconds,

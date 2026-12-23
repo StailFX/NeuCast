@@ -32,13 +32,11 @@ from __future__ import annotations
 import argparse
 import json
 import logging
-import math
 import os
 import sys
 import time
 from dataclasses import dataclass, asdict
 from pathlib import Path
-from typing import Any
 
 import numpy as np
 import pandas as pd
@@ -88,50 +86,26 @@ def _build_supervised_with_tbl(
     bars (tbl_y == -1) are dropped — the binary classifier learns
     to discriminate "long would have hit TP" vs "long would have
     hit SL", which is what's actionable for a paper-trader."""
-    from app.highfreq.feature_pipeline import (
-        aggregate_to_minute,
-        build_triple_barrier_labels,
-        build_features,
-        FEATURE_COLUMNS,
-    )
+    from app.highfreq.feature_pipeline import aggregate_to_minute, build_triple_barrier_labels
+    from app.highfreq.trainer import build_bar_features
 
     minute_df = aggregate_to_minute(df_secs, bar_minutes=bar_minutes)
     if minute_df.empty:
         return pd.DataFrame(), pd.Series(dtype=np.int8), pd.DataFrame()
 
+    features = build_bar_features(
+        minute_df, feature_set=feature_set, bar_minutes=bar_minutes,
+        reference_df_secs=reference_df_secs, target_symbol=target_symbol,
+    )
     labelled = build_triple_barrier_labels(
         minute_df,
         tp_bps=tp_bps, sl_bps=sl_bps, time_stop_bars=time_stop_bars,
     )
-    keep = labelled["tbl_y"].isin([0, 1])  # drop -1 + 2
-    labelled = labelled.loc[keep].reset_index(drop=True)
-    if labelled.empty:
+    keep = labelled["tbl_y"].isin([0, 1])
+    if not keep.any():
         return pd.DataFrame(), pd.Series(dtype=np.int8), pd.DataFrame()
-
-    if feature_set == "long_horizon":
-        from app.highfreq.feature_pipeline_long_horizon import (
-            LONG_HORIZON_FEATURE_COLUMNS,
-            build_long_horizon_features,
-        )
-        X = build_long_horizon_features(labelled)[LONG_HORIZON_FEATURE_COLUMNS]
-    elif feature_set == "cross_asset":
-        from app.highfreq.feature_pipeline_cross_asset import (
-            build_cross_asset_features, feature_columns_for,
-        )
-        sym_upper = (target_symbol or "").upper()
-        ref_sym = None if sym_upper == "BTCUSDT" else "BTCUSDT"
-        ref_minutes: pd.DataFrame | None = None
-        if ref_sym is not None and reference_df_secs is not None:
-            ref_minutes = aggregate_to_minute(
-                reference_df_secs, bar_minutes=bar_minutes,
-            )
-        X = build_cross_asset_features(
-            labelled, reference_minutes=ref_minutes, reference_symbol=ref_sym,
-        )
-        X = X[feature_columns_for(ref_sym)]
-    else:
-        X = build_features(labelled)[FEATURE_COLUMNS]
-
+    X = features.loc[keep].reset_index(drop=True)
+    labelled = labelled.loc[keep].reset_index(drop=True)
     y_tbl = labelled["tbl_y"].astype(np.int8)
     meta = labelled[
         ["symbol", "minute", "microprice_close",
@@ -291,10 +265,6 @@ def main(argv: list[str] | None = None) -> int:
 
     symbols = [s.upper() for s in (args.symbol or ["BTCUSDT", "ETHUSDT", "BNBUSDT"])]
 
-    # Per-symbol feature_set: BTC microstructure, ETH/BNB cross_asset
-    # (matches production T.13).
-    fs_for = lambda s: "microstructure" if s == "BTCUSDT" else "cross_asset"
-
     results: list[ABResult] = []
     for sym in symbols:
         logger.info("=" * 60)
@@ -307,7 +277,7 @@ def main(argv: list[str] | None = None) -> int:
                 symbol=sym,
                 since_hours=args.since_hours,
                 bar_minutes=args.bar_minutes,
-                feature_set=fs_for(sym),
+                feature_set="microstructure" if sym == "BTCUSDT" else "cross_asset",
                 tp_bps=args.tp_bps,
                 sl_bps=args.sl_bps,
                 time_stop_bars=args.time_stop_bars,

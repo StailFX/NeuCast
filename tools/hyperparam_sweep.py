@@ -137,56 +137,14 @@ def evaluate_one_combo(
     random_seed: int = 42,
 ) -> SweepResult:
     """One combo: aggregate, build features, walk-forward CV, score."""
-    from app.highfreq.feature_pipeline import (
-        aggregate_to_minute,
-        build_target,
-    )
-    if feature_set == "long_horizon":
-        from app.highfreq.feature_pipeline_long_horizon import (
-            LONG_HORIZON_FEATURE_COLUMNS as ACTIVE_COLS,
-            build_long_horizon_features as _build,
-        )
-        ref_minutes = None
-    elif feature_set == "cross_asset":
-        from app.highfreq.feature_pipeline_cross_asset import (
-            build_cross_asset_features,
-            feature_columns_for,
-        )
-        reference_symbol = None if symbol.upper() == "BTCUSDT" else "BTCUSDT"
-        ACTIVE_COLS = feature_columns_for(reference_symbol)
-        ref_minutes = (
-            aggregate_to_minute(reference_df_secs, bar_minutes=bar_minutes)
-            if reference_df_secs is not None and reference_symbol is not None
-            else None
-        )
-        def _build(d):
-            return build_cross_asset_features(
-                d, reference_minutes=ref_minutes, reference_symbol=reference_symbol,
-            )
-    else:
-        from app.highfreq.feature_pipeline import (
-            FEATURE_COLUMNS as ACTIVE_COLS,
-            build_features as _build,
-        )
+    from app.highfreq.trainer import _make_supervised_for_feature_set
 
     started = time.monotonic()
-    minute_df = aggregate_to_minute(df_secs, bar_minutes=bar_minutes)
-    targeted = build_target(
-        minute_df, horizon=1, neutral_band_bps=neutral_band_bps,
+    X, y, _ = _make_supervised_for_feature_set(
+        df_secs, feature_set=feature_set, bar_minutes=bar_minutes,
+        horizon=1, neutral_band_bps=neutral_band_bps,
+        reference_df_secs=reference_df_secs, target_symbol=symbol,
     )
-    if targeted.empty:
-        return SweepResult(
-            symbol=symbol, bar_minutes=bar_minutes, feature_set=feature_set,
-            depth=depth, iterations=iterations, learning_rate=learning_rate,
-            l2_leaf_reg=l2_leaf_reg, n_folds=0, n_bars_after_neutral_drop=0,
-            dir_acc=None, dir_acc_ci_low=None, dir_acc_ci_high=None,
-            dir_acc_p_value=None, log_loss=None,
-            elapsed_seconds=time.monotonic() - started,
-        )
-    keep_mask = (targeted["y"] != -1) & (~targeted["in_neutral_band"])
-    targeted = targeted.loc[keep_mask].reset_index(drop=True)
-    X = _build(targeted)[ACTIVE_COLS]
-    y = targeted["y"].astype(np.int8)
     n_kept = len(X)
 
     if n_kept < initial_train_bars + test_fold_bars:

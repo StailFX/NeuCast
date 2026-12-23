@@ -76,14 +76,15 @@ logger = logging.getLogger(__name__)
 # ``feature_pipeline``; do not redefine these names here.
 
 from app.highfreq.feature_pipeline import (  # noqa: E402  (re-export)
-    FEATURE_COLUMNS,
+    FEATURE_COLUMNS as FEATURE_COLUMNS,
     HORIZON_MIN,
-    MIN_SECONDS_PER_MINUTE,
+    MIN_SECONDS_PER_MINUTE as MIN_SECONDS_PER_MINUTE,
     NEUTRAL_BAND_BPS,
     aggregate_to_minute,
     build_features,
-    build_target,
-    make_supervised,
+    build_target as build_target,
+    make_supervised as make_supervised,
+    select_supervised_rows,
 )
 
 
@@ -119,167 +120,60 @@ def _make_supervised_for_feature_set(
     target_symbol: str | None = None,
     futures_df_secs: pd.DataFrame | None = None,
 ) -> tuple[pd.DataFrame, pd.Series, pd.DataFrame]:
-    """Pipeline-aware (X, y, meta) builder.
+    """Build features on every observed bar, then select eligible targets."""
+    bars = aggregate_to_minute(df_secs, bar_minutes=bar_minutes)
+    features = build_bar_features(
+        bars, feature_set=feature_set, bar_minutes=bar_minutes,
+        reference_df_secs=reference_df_secs, target_symbol=target_symbol,
+        futures_df_secs=futures_df_secs,
+    )
+    return select_supervised_rows(
+        bars, features, horizon=horizon, neutral_band_bps=neutral_band_bps,
+        bar_minutes=bar_minutes,
+    )
 
-    For ``microstructure`` calls the canonical :func:`make_supervised`.
-    For ``long_horizon`` inlines the same shape: aggregate → target →
-    drop unobservable + neutral-band → build long-horizon features.
-    For ``cross_asset`` builds base + lagged + (optionally) BTC-reference
-    features — needs ``reference_df_secs`` (BTC's seconds) when the
-    target symbol is ETH/BNB.
 
-    Returns the same ``(X, y, meta)`` triple regardless of source so
-    walk-forward CV / fit_final_model don't care about the pipeline.
-    """
+def build_bar_features(
+    bars: pd.DataFrame,
+    *,
+    feature_set: str,
+    bar_minutes: int,
+    reference_df_secs: pd.DataFrame | None = None,
+    target_symbol: str | None = None,
+    futures_df_secs: pd.DataFrame | None = None,
+) -> pd.DataFrame:
+    """Dispatch an unfiltered (symbol, minute) grid to the serving builders."""
     resolved = _resolve_feature_set(feature_set, bar_minutes)
     if resolved == "microstructure":
-        return make_supervised(
-            df_secs,
-            horizon=horizon,
-            neutral_band_bps=neutral_band_bps,
-            bar_minutes=bar_minutes,
-        )
-
+        return build_features(bars)
     if resolved == "long_horizon":
-        # long_horizon path. We replicate make_supervised's logic but swap
-        # build_features for build_long_horizon_features.
-        from app.highfreq.feature_pipeline_long_horizon import (
-            LONG_HORIZON_FEATURE_COLUMNS,
-            build_long_horizon_features,
-        )
-        minute_df = aggregate_to_minute(df_secs, bar_minutes=bar_minutes)
-        targeted = build_target(
-            minute_df, horizon=horizon, neutral_band_bps=neutral_band_bps,
-        )
-        if targeted.empty:
-            empty_X = pd.DataFrame(columns=LONG_HORIZON_FEATURE_COLUMNS)
-            empty_y = pd.Series(dtype=np.int8, name="y")
-            empty_meta = pd.DataFrame(columns=[
-                "symbol", "minute", "microprice_close", "return_bps",
-            ])
-            return empty_X, empty_y, empty_meta
-        keep = (targeted["y"] != -1) & (~targeted["in_neutral_band"])
-        targeted = targeted.loc[keep].reset_index(drop=True)
-        X = build_long_horizon_features(targeted)[LONG_HORIZON_FEATURE_COLUMNS]
-        y = targeted["y"].astype(np.int8)
-        meta = targeted[
-            ["symbol", "minute", "microprice_close", "return_bps"]
-        ].copy()
-        return X, y, meta
+        from app.highfreq.feature_pipeline_long_horizon import build_long_horizon_features
 
-    if resolved == "microstructure_v3":
-        # T.23 (2026-05-04): base 18 microstructure cols + 5
-        # futures-basis cols (basis_bps, basis_change, ofi_diff,
-        # funding_bps, mark_premium_bps). T.24 A/B at production
-        # geometry measured +20pp dir_acc lift. The futures seconds
-        # come in via the new ``futures_df_secs`` param.
-        from app.highfreq.feature_pipeline_microstructure_v3 import (
-            build_microstructure_v3_features,
-            microstructure_v3_feature_columns,
-        )
-        cols_v3 = microstructure_v3_feature_columns()
-        minute_df = aggregate_to_minute(df_secs, bar_minutes=bar_minutes)
-        targeted = build_target(
-            minute_df, horizon=horizon, neutral_band_bps=neutral_band_bps,
-        )
-        if targeted.empty:
-            empty_X = pd.DataFrame(columns=cols_v3)
-            empty_y = pd.Series(dtype=np.int8, name="y")
-            empty_meta = pd.DataFrame(columns=[
-                "symbol", "minute", "microprice_close", "return_bps",
-            ])
-            return empty_X, empty_y, empty_meta
-        keep = (targeted["y"] != -1) & (~targeted["in_neutral_band"])
-        targeted = targeted.loc[keep].reset_index(drop=True)
-        X = build_microstructure_v3_features(
-            targeted, futures_seconds_df=futures_df_secs,
-            bar_minutes=bar_minutes,
-        )
-        X = X[cols_v3]
-        y = targeted["y"].astype(np.int8)
-        meta = targeted[
-            ["symbol", "minute", "microprice_close", "return_bps"]
-        ].copy()
-        return X, y, meta
-
+        return build_long_horizon_features(bars)
     if resolved == "microstructure_v2":
-        # T.18.c (2026-05-03): base 18 microstructure cols +
-        # 4 trade-flow rolling features. Same supervised contract
-        # as base — just a wider feature matrix.
-        from app.highfreq.feature_pipeline_microstructure_v2 import (
-            MICROSTRUCTURE_V2_FEATURE_COLUMNS,
-            build_microstructure_v2_features,
-        )
-        minute_df = aggregate_to_minute(df_secs, bar_minutes=bar_minutes)
-        targeted = build_target(
-            minute_df, horizon=horizon, neutral_band_bps=neutral_band_bps,
-        )
-        if targeted.empty:
-            empty_X = pd.DataFrame(columns=MICROSTRUCTURE_V2_FEATURE_COLUMNS)
-            empty_y = pd.Series(dtype=np.int8, name="y")
-            empty_meta = pd.DataFrame(columns=[
-                "symbol", "minute", "microprice_close", "return_bps",
-            ])
-            return empty_X, empty_y, empty_meta
-        keep = (targeted["y"] != -1) & (~targeted["in_neutral_band"])
-        targeted = targeted.loc[keep].reset_index(drop=True)
-        X = build_microstructure_v2_features(targeted)
-        X = X[MICROSTRUCTURE_V2_FEATURE_COLUMNS]
-        y = targeted["y"].astype(np.int8)
-        meta = targeted[
-            ["symbol", "minute", "microprice_close", "return_bps"]
-        ].copy()
-        return X, y, meta
+        from app.highfreq.feature_pipeline_microstructure_v2 import build_microstructure_v2_features
 
-    # cross_asset path (release T 2026-04-29). For BTC the reference is
-    # itself, so we just don't add cross-asset features (only base+lagged).
-    # For ETH/BNB we point at BTC and need reference seconds.
-    from app.highfreq.feature_pipeline_cross_asset import (
-        build_cross_asset_features,
-        feature_columns_for,
-    )
-    sym_upper = (target_symbol or "").upper()
-    reference_symbol: str | None = (
-        None if sym_upper == "BTCUSDT" else "BTCUSDT"
-    )
-    cols = feature_columns_for(reference_symbol)
+        return build_microstructure_v2_features(bars)
+    if resolved == "microstructure_v3":
+        from app.highfreq.feature_pipeline_microstructure_v3 import build_microstructure_v3_features
 
-    minute_df = aggregate_to_minute(df_secs, bar_minutes=bar_minutes)
-    ref_minutes: pd.DataFrame | None = None
-    if reference_symbol is not None and reference_df_secs is not None:
-        ref_minutes = aggregate_to_minute(
-            reference_df_secs, bar_minutes=bar_minutes,
-        )
-    elif reference_symbol is not None:
-        logger.warning(
-            "cross_asset requested for %s but no reference_df_secs "
-            "provided — falling back to base + lagged only",
-            target_symbol,
+        return build_microstructure_v3_features(
+            bars, futures_seconds_df=futures_df_secs, bar_minutes=bar_minutes,
         )
 
-    targeted = build_target(
-        minute_df, horizon=horizon, neutral_band_bps=neutral_band_bps,
+    from app.highfreq.feature_pipeline_cross_asset import build_cross_asset_features
+
+    reference_symbol = None if (target_symbol or "").upper() == "BTCUSDT" else "BTCUSDT"
+    reference_bars = None
+    if reference_symbol and not bars.empty:
+        if reference_df_secs is None:
+            raise ValueError("cross_asset requires BTCUSDT reference data")
+        reference_bars = aggregate_to_minute(reference_df_secs, bar_minutes=bar_minutes)
+        if reference_bars.empty:
+            reference_bars = pd.DataFrame(columns=["symbol", "minute"])
+    return build_cross_asset_features(
+        bars, reference_minutes=reference_bars, reference_symbol=reference_symbol,
     )
-    if targeted.empty:
-        empty_X = pd.DataFrame(columns=cols)
-        empty_y = pd.Series(dtype=np.int8, name="y")
-        empty_meta = pd.DataFrame(columns=[
-            "symbol", "minute", "microprice_close", "return_bps",
-        ])
-        return empty_X, empty_y, empty_meta
-    keep = (targeted["y"] != -1) & (~targeted["in_neutral_band"])
-    targeted = targeted.loc[keep].reset_index(drop=True)
-    X = build_cross_asset_features(
-        targeted,
-        reference_minutes=ref_minutes,
-        reference_symbol=reference_symbol,
-    )
-    X = X[cols]
-    y = targeted["y"].astype(np.int8)
-    meta = targeted[
-        ["symbol", "minute", "microprice_close", "return_bps"]
-    ].copy()
-    return X, y, meta
 
 
 # ────────────────────────────────────────────────────────────────────────────

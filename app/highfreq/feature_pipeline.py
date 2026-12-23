@@ -474,30 +474,52 @@ def make_supervised(
     original 1-minute trainer contract.
     """
     minute_df = aggregate_to_minute(df_seconds, bar_minutes=bar_minutes)
-    targeted = build_target(
-        minute_df, horizon=horizon, neutral_band_bps=neutral_band_bps,
+    return select_supervised_rows(
+        minute_df, build_features(minute_df), horizon=horizon,
+        neutral_band_bps=neutral_band_bps, bar_minutes=bar_minutes,
+    )
+
+
+def select_supervised_rows(
+    bars: pd.DataFrame,
+    features: pd.DataFrame,
+    *,
+    horizon: int,
+    neutral_band_bps: float,
+    bar_minutes: int,
+) -> tuple[pd.DataFrame, pd.Series, pd.DataFrame]:
+    """Apply label eligibility once, after computing features on all bars.
+
+    Both frames must follow aggregate_to_minute's (symbol, minute) order.
+    A neutral or unobservable label does not invalidate the bar as history.
+    """
+    targets = build_target(
+        bars, horizon=horizon, neutral_band_bps=neutral_band_bps,
         bar_minutes=bar_minutes,
     )
     meta_columns = ["symbol", "minute", "microprice_close", "return_bps", "label_end"]
+    if targets.empty:
+        if not features.empty:
+            raise ValueError("features must have one aligned row per bar")
+        return (
+            features.reset_index(drop=True),
+            targets["y"].reset_index(drop=True),
+            targets.reindex(columns=meta_columns).reset_index(drop=True),
+        )
+    if len(features) != len(targets) or not (
+        features.index.equals(bars.index) or features.index.equals(targets.index)
+    ):
+        raise ValueError("features must have one aligned row per bar")
 
-    # Defensive empty-input path: caller queried a symbol that produced
-    # no rows (e.g. case mismatch, brand-new symbol with no history yet,
-    # DB outage). Return well-typed empty (X, y, meta) so downstream
-    # walk_forward_evaluate / pd.concat can no-op cleanly instead of
-    # raising KeyError on missing columns.
-    if targeted.empty:
-        empty_X = pd.DataFrame(columns=FEATURE_COLUMNS)
-        empty_y = pd.Series(dtype=np.int8, name="y")
-        empty_meta = targeted.reindex(columns=meta_columns)
-        return empty_X, empty_y, empty_meta
-
-    # Drop unobservable / noise bars.
-    keep = (targeted["y"] != -1) & (~targeted["in_neutral_band"])
-    targeted = targeted.loc[keep].reset_index(drop=True)
-
-    X = build_features(targeted)
-    y = targeted["y"].astype(np.int8)
-    meta = targeted[meta_columns].copy()
+    # build_target sorts by key. Reject reordered keys before applying its mask.
+    if not bars[["symbol", "minute"]].reset_index(drop=True).equals(
+        targets[["symbol", "minute"]]
+    ):
+        raise ValueError("bars must be sorted by symbol and UTC minute")
+    keep = (targets["y"] != -1) & ~targets["in_neutral_band"]
+    X = features.iloc[keep.to_numpy()].reset_index(drop=True)
+    y = targets.loc[keep, "y"].reset_index(drop=True)
+    meta = targets.loc[keep, meta_columns].reset_index(drop=True)
     return X, y, meta
 
 
