@@ -20,7 +20,7 @@ import asyncio
 import logging
 import math
 import statistics
-from collections import defaultdict, deque
+from collections import deque
 from dataclasses import dataclass, field
 from typing import Iterable
 
@@ -98,21 +98,65 @@ class Aggregator:
         *,
         depth_levels: int = 10,
         flush_batch_size: int = 5,
+        max_pending_rows: int = 3600,
+        max_snapshot_gap_ms: int | None = 5_000,
     ) -> None:
+        if isinstance(depth_levels, bool) or not isinstance(depth_levels, int) or depth_levels < 1:
+            raise ValueError(f"depth_levels must be a positive integer, got {depth_levels!r}")
+        if (
+            isinstance(flush_batch_size, bool)
+            or not isinstance(flush_batch_size, int)
+            or flush_batch_size < 1
+        ):
+            raise ValueError(
+                f"flush_batch_size must be a positive integer, got {flush_batch_size!r}"
+            )
+        if (
+            isinstance(max_pending_rows, bool)
+            or not isinstance(max_pending_rows, int)
+            or max_pending_rows < 1
+        ):
+            raise ValueError(
+                f"max_pending_rows must be a positive integer, got {max_pending_rows!r}"
+            )
+        if max_pending_rows < flush_batch_size:
+            raise ValueError(
+                f"max_pending_rows ({max_pending_rows}) must be >= "
+                f"flush_batch_size ({flush_batch_size})"
+            )
+        if max_snapshot_gap_ms is not None and (
+            isinstance(max_snapshot_gap_ms, bool)
+            or not isinstance(max_snapshot_gap_ms, int)
+            or max_snapshot_gap_ms < 1
+        ):
+            raise ValueError(
+                "max_snapshot_gap_ms must be a positive integer or None, "
+                f"got {max_snapshot_gap_ms!r}"
+            )
+
         self.database_url = database_url
         self.symbols = [s.upper() for s in symbols]
         self.depth_levels = depth_levels
         self.flush_batch_size = flush_batch_size
+        self.max_pending_rows = max_pending_rows
+        self.max_snapshot_gap_ms = max_snapshot_gap_ms
         # State.
         self._pool: asyncpg.Pool | None = None
         self._prev_snap: dict[str, L2Snapshot | None] = {s: None for s in self.symbols}
         self._buckets: dict[tuple[str, int], _SecondBucket] = {}
         self._jitter: dict[tuple[str, int], tuple[int, int]] = {}  # (min_ms, max_ms)
+        self._last_emitted_second_ms: dict[str, int] = {}
         self._pending_writes: deque[AggregatedRow] = deque()
         self._lock = asyncio.Lock()
         # Counters.
         self.rows_emitted = 0
         self.rows_written = 0
+        self.rows_per_symbol: dict[str, int] = {s: 0 for s in self.symbols}
+        self.flush_failures = 0
+        self.rows_dropped_overflow = 0
+        self.late_events_dropped = 0
+        self.trade_only_buckets_dropped = 0
+        self.discontinuity_resets = 0
 
     # ──────────────────────────────────────────────────────────────────
     # Lifecycle
@@ -129,8 +173,26 @@ class Aggregator:
             await self._pool.close()
             self._pool = None
 
-    async def flush(self) -> None:
-        """Force-write any pending rows (called on shutdown)."""
+    def reset_state(self, symbol: str | None = None) -> None:
+        """Clear previous-snapshot feature state on feed discontinuity."""
+        if symbol is None:
+            for s in list(self._prev_snap.keys()):
+                self._prev_snap[s] = None
+        else:
+            self._prev_snap[symbol.upper()] = None
+        self.discontinuity_resets += 1
+
+    def on_reconnect(self) -> None:
+        """Reconnect discontinuity hook wired into :class:`L2Consumer`."""
+        self.reset_state()
+
+    async def flush(self, *, include_inflight: bool = False) -> None:
+        """Force-write pending rows (optionally draining valid in-flight buckets)."""
+        if include_inflight:
+            for key in sorted(list(self._buckets.keys())):
+                bucket = self._buckets.pop(key)
+                jitter = self._jitter.pop(key, (0, 0))
+                self._queue_bucket_if_valid(bucket, jitter)
         async with self._lock:
             await self._flush_locked()
 
@@ -139,7 +201,22 @@ class Aggregator:
     # ──────────────────────────────────────────────────────────────────
 
     async def on_snapshot(self, snap: L2Snapshot) -> None:
+        second_ms = (snap.event_time_ms // 1000) * 1000
+        watermark = self._last_emitted_second_ms.get(snap.symbol)
+        if watermark is not None and second_ms <= watermark:
+            self.late_events_dropped += 1
+            return
+
         prev = self._prev_snap.get(snap.symbol)
+        if prev is not None:
+            gap_ms = snap.event_time_ms - prev.event_time_ms
+            if gap_ms < 0 or (
+                self.max_snapshot_gap_ms is not None
+                and gap_ms > self.max_snapshot_gap_ms
+            ):
+                prev = None
+                self.discontinuity_resets += 1
+
         feat = features_from_snapshot(snap, prev, depth_levels=self.depth_levels)
         self._prev_snap[snap.symbol] = snap
         await self._add_to_bucket(snap.symbol, snap.event_time_ms, snap.local_recv_ms, feat)
@@ -147,6 +224,10 @@ class Aggregator:
     async def on_trade(self, t: Trade) -> None:
         # Trades go into the same 1-s bucket as snapshots based on event time.
         second_ms = (t.event_time_ms // 1000) * 1000
+        watermark = self._last_emitted_second_ms.get(t.symbol)
+        if watermark is not None and second_ms <= watermark:
+            self.late_events_dropped += 1
+            return
         key = (t.symbol, second_ms)
         bucket = self._buckets.get(key)
         if bucket is None:
@@ -157,6 +238,40 @@ class Aggregator:
     # ──────────────────────────────────────────────────────────────────
     # Internals
     # ──────────────────────────────────────────────────────────────────
+
+    def _trim_pending_backlog(self) -> None:
+        overflow = len(self._pending_writes) - self.max_pending_rows
+        if overflow > 0:
+            for _ in range(overflow):
+                self._pending_writes.popleft()
+            self.rows_dropped_overflow += overflow
+            logger.warning(
+                "Aggregator pending backlog exceeded max_pending_rows=%d; "
+                "dropped %d oldest rows (total_dropped=%d)",
+                self.max_pending_rows,
+                overflow,
+                self.rows_dropped_overflow,
+            )
+
+    def _queue_bucket_if_valid(
+        self, bucket: _SecondBucket, jitter: tuple[int, int],
+    ) -> None:
+        prev_wm = self._last_emitted_second_ms.get(bucket.symbol)
+        if prev_wm is None or bucket.second_ms > prev_wm:
+            self._last_emitted_second_ms[bucket.symbol] = bucket.second_ms
+
+        if bucket.n_updates <= 0 or not bucket.microprice_values:
+            self.trade_only_buckets_dropped += 1
+            return
+
+        row = self._finalize(bucket, jitter)
+        if not math.isfinite(row.microprice) or row.microprice <= 0.0:
+            self.trade_only_buckets_dropped += 1
+            return
+
+        self._pending_writes.append(row)
+        self._trim_pending_backlog()
+        self.rows_emitted += 1
 
     async def _add_to_bucket(
         self, symbol: str, event_time_ms: int, local_recv_ms: int, feat: FrameFeatures
@@ -179,17 +294,23 @@ class Aggregator:
         await self._emit_completed(symbol, second_ms)
 
     async def _emit_completed(self, symbol: str, current_second_ms: int) -> None:
+        # Advance the per-symbol closed-second watermark to current_second_ms - 1000
+        # even across multi-second gaps or before any prior bucket existed so late
+        # trades/snapshots cannot spawn zombie buckets or overwrite _prev_snap.
+        closed_wm = current_second_ms - 1000
+        prev_wm = self._last_emitted_second_ms.get(symbol)
+        if prev_wm is None or closed_wm > prev_wm:
+            self._last_emitted_second_ms[symbol] = closed_wm
+
         # Find buckets strictly older than current second — they're complete.
-        completed_keys = [
+        completed_keys = sorted(
             k for k in self._buckets
             if k[0] == symbol and k[1] < current_second_ms
-        ]
+        )
         for key in completed_keys:
             bucket = self._buckets.pop(key)
             jitter = self._jitter.pop(key, (0, 0))
-            row = self._finalize(bucket, jitter)
-            self._pending_writes.append(row)
-            self.rows_emitted += 1
+            self._queue_bucket_if_valid(bucket, jitter)
 
         if len(self._pending_writes) >= self.flush_batch_size:
             async with self._lock:
@@ -262,9 +383,27 @@ class Aggregator:
                     """,
                     records,
                 )
-            self.rows_written += len(rows)
+        except asyncio.CancelledError:
+            self._pending_writes.extendleft(reversed(rows))
+            self._trim_pending_backlog()
+            raise
         except Exception:  # noqa: BLE001
-            logger.exception("Aggregator flush failed (%d rows dropped)", len(rows))
+            self.flush_failures += 1
+            self._pending_writes.extendleft(reversed(rows))
+            self._trim_pending_backlog()
+            logger.exception(
+                "Aggregator flush failed (%d rows retained for retry; pending=%d dropped_overflow=%d)",
+                len(rows),
+                len(self._pending_writes),
+                self.rows_dropped_overflow,
+            )
+            return
+
+        self.rows_written += len(rows)
+        for row in rows:
+            self.rows_per_symbol[row.symbol] = (
+                self.rows_per_symbol.get(row.symbol, 0) + 1
+            )
 
 
 def _safe(x: float) -> float:

@@ -90,6 +90,7 @@ async def _main() -> None:
         on_snapshot=aggregator.on_snapshot,
         on_trade=aggregator.on_trade,
         on_mark_price=aggregator.on_mark_price,
+        on_reconnect=aggregator.on_reconnect,
         depth_levels=depth_levels,
         update_speed_ms=update_speed_ms,
     )
@@ -137,13 +138,18 @@ async def _main() -> None:
                 pass
             logger.info(
                 "futures health: frames=%d snaps=%d trades=%d "
-                "marks=%d rows_emitted=%d rows_written=%d reconnects=%d",
+                "marks=%d rows_emitted=%d rows_written=%d flush_failures=%d "
+                "overflow_dropped=%d late_dropped=%d trade_only_dropped=%d reconnects=%d",
                 consumer.frames_received,
                 consumer.snapshots_dispatched,
                 consumer.trades_dispatched,
                 consumer.mark_price_dispatched,
                 aggregator.rows_emitted,
                 aggregator.rows_written,
+                aggregator.flush_failures,
+                aggregator.rows_dropped_overflow,
+                aggregator.late_events_dropped,
+                aggregator.trade_only_buckets_dropped,
                 consumer.reconnect_count,
             )
 
@@ -153,7 +159,7 @@ async def _main() -> None:
         await consumer_task
     finally:
         health_task.cancel()
-        await aggregator.flush()
+        await aggregator.flush(include_inflight=True)
         await aggregator.close()
         logger.info(
             "stopped: frames=%d marks=%d rows_written=%d",

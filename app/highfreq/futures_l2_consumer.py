@@ -62,20 +62,21 @@ the funding rate across 1-second bars when @markPrice@1s lags slightly
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import logging
+import math
 import random
 import time
 from dataclasses import dataclass
 from typing import Awaitable, Callable, Iterable
 
 import websockets
-from websockets.exceptions import ConnectionClosed
 
 # Reuse spot's L2Snapshot + Trade — the message shape is identical
 # between spot and futures @depth + @trade streams. The MarkPriceUpdate
 # dataclass below is futures-specific.
-from app.highfreq.l2_consumer import L2Snapshot, Trade
+from app.highfreq.l2_consumer import L2Snapshot, ReconnectCB, Trade, _opt_int
 
 logger = logging.getLogger(__name__)
 
@@ -139,6 +140,7 @@ class FuturesL2Consumer:
         on_snapshot: SnapshotCB | None = None,
         on_trade: TradeCB | None = None,
         on_mark_price: MarkPriceCB | None = None,
+        on_reconnect: ReconnectCB | None = None,
         depth_levels: int = 20,
         update_speed_ms: int = 100,
     ) -> None:
@@ -152,6 +154,7 @@ class FuturesL2Consumer:
         self.on_snapshot = on_snapshot
         self.on_trade = on_trade
         self.on_mark_price = on_mark_price
+        self.on_reconnect = on_reconnect
         self.depth_levels = depth_levels
         self.update_speed_ms = update_speed_ms
         self._stop = asyncio.Event()
@@ -160,6 +163,9 @@ class FuturesL2Consumer:
         self.snapshots_dispatched = 0
         self.trades_dispatched = 0
         self.mark_price_dispatched = 0
+        self.snapshots_per_symbol: dict[str, int] = {s: 0 for s in self.symbols}
+        self.trades_per_symbol: dict[str, int] = {s: 0 for s in self.symbols}
+        self.mark_price_per_symbol: dict[str, int] = {s: 0 for s in self.symbols}
         self.last_event_time_ms: dict[str, int] = {}
         self.reconnect_count = 0
 
@@ -167,16 +173,31 @@ class FuturesL2Consumer:
     # Public API (mirrors L2Consumer for substitutability in callers)
     # ──────────────────────────────────────────────────────────────────
 
+    async def _notify_reconnect(self) -> None:
+        if self.on_reconnect is None:
+            return
+        try:
+            res = self.on_reconnect()
+            if inspect.isawaitable(res):
+                await res
+        except Exception:  # noqa: BLE001
+            logger.exception("FuturesL2Consumer on_reconnect hook failed")
+
     async def run_forever(self) -> None:
         backoff_s = 1.0
         while not self._stop.is_set():
             try:
                 await self._connect_and_consume()
                 backoff_s = 1.0
+                if not self._stop.is_set():
+                    await self._notify_reconnect()
             except asyncio.CancelledError:
                 raise
             except Exception as e:  # noqa: BLE001 — top-level retry loop
+                if self._stop.is_set():
+                    break
                 self.reconnect_count += 1
+                await self._notify_reconnect()
                 jitter = random.uniform(0.5, 1.5)
                 wait_s = min(60.0, backoff_s * jitter)
                 logger.warning(
@@ -243,6 +264,9 @@ class FuturesL2Consumer:
             mp = self._parse_mark_price(data, local_recv_ms)
             if mp is not None:
                 self.mark_price_dispatched += 1
+                self.mark_price_per_symbol[mp.symbol] = (
+                    self.mark_price_per_symbol.get(mp.symbol, 0) + 1
+                )
                 self.last_event_time_ms[mp.symbol] = mp.event_time_ms
                 if self.on_mark_price is not None:
                     await self.on_mark_price(mp)
@@ -258,6 +282,9 @@ class FuturesL2Consumer:
             snap = self._parse_snapshot(data, stream, local_recv_ms)
             if snap is not None:
                 self.snapshots_dispatched += 1
+                self.snapshots_per_symbol[snap.symbol] = (
+                    self.snapshots_per_symbol.get(snap.symbol, 0) + 1
+                )
                 self.last_event_time_ms[snap.symbol] = snap.event_time_ms
                 if self.on_snapshot is not None:
                     await self.on_snapshot(snap)
@@ -267,6 +294,9 @@ class FuturesL2Consumer:
             trade = self._parse_trade(data, local_recv_ms)
             if trade is not None:
                 self.trades_dispatched += 1
+                self.trades_per_symbol[trade.symbol] = (
+                    self.trades_per_symbol.get(trade.symbol, 0) + 1
+                )
                 self.last_event_time_ms[trade.symbol] = trade.event_time_ms
                 if self.on_trade is not None:
                     await self.on_trade(trade)
@@ -290,22 +320,50 @@ class FuturesL2Consumer:
         so this parser also tolerates a shape regression where Binance
         normalises one venue toward the other (defensive).
         """
-        event_time_ms = int(data.get("E", local_recv_ms))
+        raw_e = data.get("E")
+        if raw_e is not None:
+            exchange_event_time_ms = _opt_int(raw_e)
+            if exchange_event_time_ms is None:
+                return None
+            event_time_ms = exchange_event_time_ms
+        else:
+            exchange_event_time_ms = None
+            event_time_ms = int(local_recv_ms)
+        raw_uid = data.get("lastUpdateId")
+        if raw_uid is None:
+            raw_uid = data.get("u")
+        last_update_id = _opt_int(raw_uid)
         if "@" in stream:
             symbol = stream.split("@", 1)[0].upper()
         else:
-            symbol = data.get("s", "").upper()
+            raw_s = data.get("s")
+            symbol = raw_s.upper() if isinstance(raw_s, str) else ""
         if not symbol:
             return None
         # Try long form first (spot convention) then short form (futures).
         bids_raw = data.get("bids") if "bids" in data else data.get("b", [])
         asks_raw = data.get("asks") if "asks" in data else data.get("a", [])
         try:
-            bids = tuple((float(p), float(q)) for p, q in bids_raw)
-            asks = tuple((float(p), float(q)) for p, q in asks_raw)
+            bids_list: list[tuple[float, float]] = []
+            for p, q in bids_raw:
+                if isinstance(p, bool) or isinstance(q, bool):
+                    return None
+                bids_list.append((float(p), float(q)))
+            asks_list: list[tuple[float, float]] = []
+            for p, q in asks_raw:
+                if isinstance(p, bool) or isinstance(q, bool):
+                    return None
+                asks_list.append((float(p), float(q)))
+            bids = tuple(bids_list)
+            asks = tuple(asks_list)
         except (TypeError, ValueError):
             return None
         if not bids or not asks:
+            return None
+        if any(
+            not (math.isfinite(p) and p > 0.0 and math.isfinite(q) and q >= 0.0)
+            for p, q in (*bids, *asks)
+        ):
             return None
         return L2Snapshot(
             event_time_ms=event_time_ms,
@@ -313,21 +371,49 @@ class FuturesL2Consumer:
             symbol=symbol,
             bids=bids,
             asks=asks,
+            exchange_event_time_ms=exchange_event_time_ms,
+            last_update_id=last_update_id,
         )
 
     @staticmethod
     def _parse_trade(data: dict, local_recv_ms: int) -> Trade | None:
-        try:
-            return Trade(
-                event_time_ms=int(data["E"]),
-                local_recv_ms=local_recv_ms,
-                symbol=str(data["s"]).upper(),
-                price=float(data["p"]),
-                qty=float(data["q"]),
-                is_buyer_maker=bool(data.get("m", False)),
-            )
-        except (KeyError, ValueError, TypeError):
+        raw_p = data.get("p")
+        raw_q = data.get("q")
+        raw_s = data.get("s")
+        event_time_ms = _opt_int(data.get("E"))
+        if (
+            event_time_ms is None
+            or raw_p is None
+            or raw_q is None
+            or not isinstance(raw_s, str)
+            or not raw_s.strip()
+            or isinstance(raw_p, bool)
+            or isinstance(raw_q, bool)
+        ):
             return None
+        try:
+            price = float(raw_p)
+            qty = float(raw_q)
+            symbol = raw_s.upper()
+        except (ValueError, TypeError):
+            return None
+        if not (math.isfinite(price) and price > 0.0 and math.isfinite(qty) and qty >= 0.0):
+            return None
+        raw_tid = data.get("t")
+        if raw_tid is None:
+            raw_tid = data.get("a")
+        trade_id = _opt_int(raw_tid)
+        trade_time_ms = _opt_int(data.get("T"))
+        return Trade(
+            event_time_ms=event_time_ms,
+            local_recv_ms=local_recv_ms,
+            symbol=symbol,
+            price=price,
+            qty=qty,
+            is_buyer_maker=bool(data.get("m", False)),
+            trade_id=trade_id,
+            trade_time_ms=trade_time_ms,
+        )
 
     @staticmethod
     def _parse_mark_price(
@@ -336,21 +422,60 @@ class FuturesL2Consumer:
         """Parse the futures-specific @markPrice@1s frame.
 
         Robust to:
-        * Missing optional fields (i / P / T): treated as None / 0.
+        * Missing optional fields (i / P / T / r): treated as 0.0 / 0.
         * String numerics (Binance always sends strings) — coerce to float.
-        * Wrong event type: returns None.
+        * Wrong event type or invalid/corrupt numeric values: returns None.
         """
         if data.get("e") != "markPriceUpdate":
             return None
-        try:
-            return MarkPriceUpdate(
-                event_time_ms=int(data["E"]),
-                local_recv_ms=local_recv_ms,
-                symbol=str(data["s"]).upper(),
-                mark_price=float(data["p"]),
-                index_price=float(data.get("i", 0.0)),
-                funding_rate=float(data.get("r", 0.0)),
-                next_funding_ms=int(data.get("T", 0)),
-            )
-        except (KeyError, ValueError, TypeError):
+        event_time_ms = _opt_int(data.get("E"))
+        raw_s = data.get("s")
+        raw_p = data.get("p")
+        if (
+            event_time_ms is None
+            or not isinstance(raw_s, str)
+            or not raw_s.strip()
+            or raw_p is None
+            or isinstance(raw_p, bool)
+        ):
             return None
+
+        raw_i = data.get("i", 0.0)
+        raw_r = data.get("r", 0.0)
+        if isinstance(raw_i, bool) or isinstance(raw_r, bool):
+            return None
+
+        raw_t = data.get("T")
+        if raw_t is None:
+            next_funding_ms = 0
+        else:
+            parsed_t = _opt_int(raw_t)
+            if parsed_t is None:
+                return None
+            next_funding_ms = parsed_t
+
+        try:
+            mark_price = float(raw_p)
+            index_price = 0.0 if raw_i is None else float(raw_i)
+            funding_rate = 0.0 if raw_r is None else float(raw_r)
+        except (ValueError, TypeError):
+            return None
+
+        if not (
+            math.isfinite(mark_price)
+            and mark_price > 0.0
+            and math.isfinite(index_price)
+            and index_price >= 0.0
+            and math.isfinite(funding_rate)
+        ):
+            return None
+
+        return MarkPriceUpdate(
+            event_time_ms=event_time_ms,
+            local_recv_ms=local_recv_ms,
+            symbol=raw_s.upper(),
+            mark_price=mark_price,
+            index_price=index_price,
+            funding_rate=funding_rate,
+            next_funding_ms=next_funding_ms,
+        )

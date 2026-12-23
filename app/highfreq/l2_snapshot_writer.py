@@ -112,10 +112,13 @@ class L2SnapshotWriter:
         # sample_every_n == 0 → write this snapshot.
         self._counters: dict[str, int] = {}
 
-        # Stats — exposed for the runner's health log.
+        # Stats — exposed for the runner's health log & Prometheus.
         self.snapshots_sampled: int = 0  # how many we kept (post-sub-sampling)
         self.snapshots_written: int = 0  # how many made it to Postgres
         self.snapshots_skipped: int = 0  # sub-sampled out (not kept)
+        self.snapshots_written_per_symbol: dict[str, int] = {}
+        self.flush_failures: int = 0
+        self.snapshots_dropped: int = 0
 
     async def start(self) -> None:
         """Open the asyncpg pool. Idempotent."""
@@ -186,10 +189,20 @@ class L2SnapshotWriter:
             async with self._pool.acquire() as conn:
                 await conn.executemany(_INSERT_SQL, rows)
             self.snapshots_written += len(rows)
+            for row in rows:
+                sym = row[1]
+                self.snapshots_written_per_symbol[sym] = (
+                    self.snapshots_written_per_symbol.get(sym, 0) + 1
+                )
         except Exception:
+            self.flush_failures += 1
+            self.snapshots_dropped += len(rows)
             logger.exception(
-                "L2SnapshotWriter: flush of %d rows failed — dropping batch",
+                "L2SnapshotWriter: flush of %d rows failed — dropping batch "
+                "(flush_failures=%d snapshots_dropped=%d)",
                 len(rows),
+                self.flush_failures,
+                self.snapshots_dropped,
             )
             # Don't re-buffer — we're sub-sampled archival data, dropping
             # one batch is acceptable and prevents memory growth on

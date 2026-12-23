@@ -120,6 +120,7 @@ async def _main() -> None:
         symbols=symbols,
         on_snapshot=snapshot_cb,
         on_trade=aggregator.on_trade,
+        on_reconnect=aggregator.on_reconnect,
         depth_levels=depth_levels,
         update_speed_ms=update_speed_ms,
     )
@@ -168,7 +169,7 @@ async def _main() -> None:
 
     def _sync_counter(counter, label_value, current: int, key: str, sub_key: str | None = None):
         bucket = last_seen[key] if sub_key is None else last_seen[key].get(sub_key, 0)
-        delta = current - (bucket if sub_key is None else last_seen[key][sub_key])
+        delta = current - bucket
         if delta > 0:
             if label_value is None:
                 counter.inc(delta)
@@ -211,20 +212,25 @@ async def _main() -> None:
                 if snapshot_writer is not None:
                     _sync_counter(
                         M.l2_snapshots_written_total, sym,
-                        snapshot_writer._counters.get(sym, 0) // snapshot_writer.sample_every_n,
+                        snapshot_writer.snapshots_written_per_symbol.get(sym, 0),
                         "l2_per_sym", sym,
                     )
 
             snap_stats = (
                 f" l2snaps_written={snapshot_writer.snapshots_written}"
+                f" l2snaps_dropped={snapshot_writer.snapshots_dropped}"
                 if snapshot_writer is not None else ""
             )
             logger.info(
                 "health: frames=%d snaps=%d trades=%d rows_emitted=%d "
-                "rows_written=%d reconnects=%d%s",
+                "rows_written=%d flush_failures=%d overflow_dropped=%d "
+                "late_dropped=%d trade_only_dropped=%d reconnects=%d%s",
                 consumer.frames_received, consumer.snapshots_dispatched,
                 consumer.trades_dispatched, aggregator.rows_emitted,
-                aggregator.rows_written, consumer.reconnect_count, snap_stats,
+                aggregator.rows_written, aggregator.flush_failures,
+                aggregator.rows_dropped_overflow, aggregator.late_events_dropped,
+                aggregator.trade_only_buckets_dropped,
+                consumer.reconnect_count, snap_stats,
             )
 
     health_task = asyncio.create_task(_health_log())
@@ -233,7 +239,7 @@ async def _main() -> None:
         await consumer_task
     finally:
         health_task.cancel()
-        await aggregator.flush()
+        await aggregator.flush(include_inflight=True)
         await aggregator.close()
         if snapshot_writer is not None:
             await snapshot_writer.close()
