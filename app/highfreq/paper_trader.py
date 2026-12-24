@@ -63,6 +63,7 @@ positions in the middle of a bar).
 """
 from __future__ import annotations
 
+import hashlib
 import logging
 import math
 from dataclasses import dataclass, field, asdict
@@ -79,6 +80,54 @@ from app.highfreq.fee_policy import (
 )
 
 logger = logging.getLogger(__name__)
+
+_BOOL_TYPES = (bool, np.bool_)
+_HALT_PRIORITY: tuple[str, ...] = (
+    "manual_kill_switch",
+    "loss_streak",
+    "daily_loss",
+    "anti_skill",
+    "event",
+)
+
+
+def _ensure_utc(ts: datetime) -> datetime:
+    if ts.tzinfo is None:
+        return ts.replace(tzinfo=timezone.utc)
+    return ts.astimezone(timezone.utc)
+
+
+def _parse_iso_utc(raw: Any, *, field_name: str) -> datetime:
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError(f"{field_name} must be a non-empty ISO-8601 timestamp string")
+    try:
+        dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise ValueError(f"{field_name} invalid ISO-8601 timestamp: {raw!r}") from exc
+    return _ensure_utc(dt)
+
+
+def _require_finite_float(raw: Any, *, field_name: str, positive: bool = False, non_negative: bool = False) -> float:
+    if isinstance(raw, _BOOL_TYPES) or not isinstance(raw, (int, float, np.integer, np.floating)):
+        raise ValueError(f"{field_name} must be a finite number, got {raw!r}")
+    val = float(raw)
+    if not math.isfinite(val):
+        raise ValueError(f"{field_name} must be finite, got {raw!r}")
+    if positive and val <= 0.0:
+        raise ValueError(f"{field_name} must be positive, got {val!r}")
+    if non_negative and val < 0.0:
+        raise ValueError(f"{field_name} must be non-negative, got {val!r}")
+    return val
+
+
+def _has_control_chars(value: str) -> bool:
+    return any(ord(ch) < 32 or ord(ch) == 127 for ch in value)
+
+
+def _require_non_negative_int(raw: Any, *, field_name: str) -> int:
+    if isinstance(raw, _BOOL_TYPES) or not isinstance(raw, (int, np.integer)) or int(raw) < 0:
+        raise ValueError(f"{field_name} must be a non-negative integer, got {raw!r}")
+    return int(raw)
 
 
 # ────────────────────────────────────────────────────────────────────────────
@@ -358,11 +407,17 @@ def decide_entry_side(
     the model will be more accurate at — a single bias term applied
     here would silently bake one in.
     """
-    if not (0.0 <= prob_up <= 1.0):
+    if (
+        isinstance(prob_up, _BOOL_TYPES)
+        or not isinstance(prob_up, (int, float, np.integer, np.floating))
+    ):
+        return None
+    p = float(prob_up)
+    if not math.isfinite(p) or not (0.0 <= p <= 1.0):
         return None  # garbage input; bail
-    if prob_up >= config.entry_long_threshold:
+    if p >= config.entry_long_threshold:
         return "long"
-    if prob_up <= config.entry_short_threshold:
+    if p <= config.entry_short_threshold:
         return "short"
     return None
 
@@ -387,7 +442,48 @@ class PaperPosition:
 
     def elapsed_minutes(self, now: datetime) -> float:
         """Minutes since entry — drives the time-stop check."""
-        return max(0.0, (now - self.entry_ts).total_seconds() / 60.0)
+        now_utc = _ensure_utc(now)
+        entry_utc = _ensure_utc(self.entry_ts)
+        return max(0.0, (now_utc - entry_utc).total_seconds() / 60.0)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "symbol": self.symbol,
+            "side": self.side,
+            "qty": float(self.qty),
+            "entry_ts": _ensure_utc(self.entry_ts).isoformat(),
+            "entry_price": float(self.entry_price),
+            "entry_prob_up": float(self.entry_prob_up),
+            "fee_paid_entry": float(self.fee_paid_entry),
+            "model_version": self.model_version,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "PaperPosition":
+        if not isinstance(data, dict):
+            raise ValueError("open_position must be a dict")
+        sym = data.get("symbol")
+        if not isinstance(sym, str) or not sym.strip() or _has_control_chars(sym):
+            raise ValueError("open_position.symbol must be non-empty string without control chars")
+        side = data.get("side")
+        if side not in ("long", "short"):
+            raise ValueError(f"open_position.side invalid: {side!r}")
+        prob = _require_finite_float(data.get("entry_prob_up"), field_name="open_position.entry_prob_up")
+        if not (0.0 <= prob <= 1.0):
+            raise ValueError(f"open_position.entry_prob_up out of [0,1]: {prob!r}")
+        mv = data.get("model_version")
+        if not isinstance(mv, str) or not mv.strip() or _has_control_chars(mv):
+            raise ValueError("open_position.model_version must be non-empty string without control chars")
+        return cls(
+            symbol=sym.strip().upper(),
+            side=side,
+            qty=_require_finite_float(data.get("qty"), field_name="open_position.qty", positive=True),
+            entry_ts=_parse_iso_utc(data.get("entry_ts"), field_name="open_position.entry_ts"),
+            entry_price=_require_finite_float(data.get("entry_price"), field_name="open_position.entry_price", positive=True),
+            entry_prob_up=prob,
+            fee_paid_entry=_require_finite_float(data.get("fee_paid_entry"), field_name="open_position.fee_paid_entry", non_negative=True),
+            model_version=mv,
+        )
 
 
 ExitReason = Literal[
@@ -423,9 +519,60 @@ class PaperTrade:
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
         # Serialize datetimes for JSON; the DB writer keeps them aware.
-        d["entry_ts"] = self.entry_ts.isoformat()
-        d["exit_ts"] = self.exit_ts.isoformat()
+        d["entry_ts"] = _ensure_utc(self.entry_ts).isoformat()
+        d["exit_ts"] = _ensure_utc(self.exit_ts).isoformat()
         return d
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "PaperTrade":
+        if not isinstance(data, dict):
+            raise ValueError("PaperTrade payload must be a dict")
+        sym = data.get("symbol")
+        if not isinstance(sym, str) or not sym.strip() or _has_control_chars(sym):
+            raise ValueError("trade.symbol must be non-empty string without control chars")
+        side = data.get("side")
+        if side not in ("long", "short"):
+            raise ValueError(f"trade.side invalid: {side!r}")
+        reason = data.get("exit_reason")
+        if reason not in ("time_stop", "halt_close"):
+            raise ValueError(f"trade.exit_reason invalid: {reason!r}")
+        entry_ts = _parse_iso_utc(data.get("entry_ts"), field_name="trade.entry_ts")
+        exit_ts = _parse_iso_utc(data.get("exit_ts"), field_name="trade.exit_ts")
+        if exit_ts < entry_ts:
+            raise ValueError("trade.exit_ts precedes trade.entry_ts")
+        prob = _require_finite_float(data.get("entry_prob_up"), field_name="trade.entry_prob_up")
+        if not (0.0 <= prob <= 1.0):
+            raise ValueError(f"trade.entry_prob_up out of [0,1]: {prob!r}")
+        mv = data.get("model_version")
+        if not isinstance(mv, str) or not mv.strip() or _has_control_chars(mv):
+            raise ValueError("trade.model_version must be non-empty string without control chars")
+        return cls(
+            symbol=sym.strip().upper(),
+            side=side,
+            qty=_require_finite_float(data.get("qty"), field_name="trade.qty", positive=True),
+            entry_ts=entry_ts,
+            entry_price=_require_finite_float(data.get("entry_price"), field_name="trade.entry_price", positive=True),
+            entry_prob_up=prob,
+            exit_ts=exit_ts,
+            exit_price=_require_finite_float(data.get("exit_price"), field_name="trade.exit_price", positive=True),
+            exit_reason=reason,
+            fee_paid_total_usd=_require_finite_float(data.get("fee_paid_total_usd"), field_name="trade.fee_paid_total_usd", non_negative=True),
+            pnl_usd=_require_finite_float(data.get("pnl_usd"), field_name="trade.pnl_usd"),
+            pnl_bps=_require_finite_float(data.get("pnl_bps"), field_name="trade.pnl_bps"),
+            model_version=mv,
+        )
+
+
+def trade_idempotency_key(trade: PaperTrade) -> str:
+    """Deterministic idempotency fingerprint for a closed :class:`PaperTrade`."""
+    raw = "|".join([
+        trade.symbol.upper(),
+        trade.side,
+        _ensure_utc(trade.entry_ts).isoformat(),
+        _ensure_utc(trade.exit_ts).isoformat(),
+        trade.exit_reason,
+    ])
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
 # ────────────────────────────────────────────────────────────────────────────
@@ -447,9 +594,13 @@ class _NoOpReason(Enum):
     SKIP_NOT_CALIBRATED = "skip_not_calibrated"
     SKIP_HALTED_DAILY_LOSS = "skip_halted_daily_loss"
     SKIP_HALTED_LOSS_STREAK = "skip_halted_loss_streak"
+    SKIP_HALTED_MANUAL = "skip_halted_manual"
+    SKIP_HALTED_ANTI_SKILL = "skip_halted_anti_skill"
+    SKIP_HALTED_EVENT = "skip_halted_event"
     SKIP_NEUTRAL_SIGNAL = "skip_neutral_signal"
     SKIP_POSITION_OPEN = "skip_position_already_open"
     SKIP_BAD_PRICE = "skip_bad_microprice"
+    SKIP_DUPLICATE_TICK = "skip_duplicate_tick"
 
 
 @dataclass
@@ -460,10 +611,31 @@ class PaperTraderState:
     closed_today: list[PaperTrade] = field(default_factory=list)
     daily_pnl_usd: float = 0.0
     consecutive_losses: int = 0
-    halted_reason: Optional[str] = None  # None when not halted
+    active_halts: set[str] = field(default_factory=set)
     current_day_utc: Optional[datetime] = None  # midnight floor of "today"
     last_no_op: Optional[_NoOpReason] = None
     total_trades: int = 0  # lifetime, not reset daily
+    last_processed_bar_ts: Optional[datetime] = None
+    pending_trades: list[PaperTrade] = field(default_factory=list)
+
+    @property
+    def halted_reason(self) -> Optional[str]:
+        """Highest-priority active halt reason (or ``None`` if trading is enabled)."""
+        if not self.active_halts:
+            return None
+        for reason in _HALT_PRIORITY:
+            if reason in self.active_halts:
+                return reason
+        return sorted(self.active_halts)[0]
+
+    @halted_reason.setter
+    def halted_reason(self, value: Optional[str]) -> None:
+        if value is None:
+            self.active_halts.clear()
+            return
+        if not isinstance(value, str) or not value.strip() or _has_control_chars(value):
+            raise ValueError(f"halted_reason must be a non-empty string or None, got {value!r}")
+        self.active_halts.add(value.strip())
 
 
 class PaperTrader:
@@ -505,6 +677,41 @@ class PaperTrader:
     # Public API
     # ──────────────────────────────────────────────────────────────────
 
+    def set_halt(self, reason: str) -> None:
+        """Engage a named halt without clobbering any other active halt."""
+        if not isinstance(reason, str) or not reason.strip() or _has_control_chars(reason):
+            raise ValueError(f"halt reason must be a non-empty string without control chars, got {reason!r}")
+        self.state.active_halts.add(reason.strip())
+
+    def clear_halt(self, reason: str) -> None:
+        """Clear ONLY ``reason`` from active halts, preserving all other halts."""
+        if not isinstance(reason, str) or not reason.strip():
+            return
+        self.state.active_halts.discard(reason.strip())
+
+    def activate_kill_switch(self) -> None:
+        """Engage persistent manual kill switch (survives day rollover & restarts)."""
+        self.set_halt("manual_kill_switch")
+
+    def deactivate_kill_switch(self) -> None:
+        """Disengage manual kill switch (does not clear loss_streak/daily_loss)."""
+        self.clear_halt("manual_kill_switch")
+
+    def stage_pending_trade(self, trade: PaperTrade) -> None:
+        """Record a closed trade in the durable outbox (deduplicated by key)."""
+        key = trade_idempotency_key(trade)
+        if any(trade_idempotency_key(t) == key for t in self.state.pending_trades):
+            return
+        self.state.pending_trades.append(trade)
+
+    def mark_trade_persisted(self, trade: PaperTrade) -> None:
+        """Remove a DB-confirmed trade from the durable outbox."""
+        key = trade_idempotency_key(trade)
+        self.state.pending_trades = [
+            t for t in self.state.pending_trades
+            if trade_idempotency_key(t) != key
+        ]
+
     def on_bar_close(
         self,
         *,
@@ -528,30 +735,55 @@ class PaperTrader:
         a new position was opened (we don't generate a trade row until
         it closes).
         """
+        ts_utc = _ensure_utc(ts)
+
+        # 0. Strict bar-timestamp idempotency (F13 / NC-010): replaying the
+        #    same bar or an older bar after a restart MUST NEVER open a second
+        #    position, double-close, or mutate counters.
+        if (
+            self.state.last_processed_bar_ts is not None
+            and ts_utc <= _ensure_utc(self.state.last_processed_bar_ts)
+        ):
+            self.state.last_no_op = _NoOpReason.SKIP_DUPLICATE_TICK
+            return None
+
         # 1. UTC-midnight rollover — reset daily counters and un-halt
         #    if the only halt cause was a daily-loss cap.
-        self._maybe_rollover_day(ts)
+        self._maybe_rollover_day(ts_utc)
 
         # 2. If we have an open position, check time-stop first. We want
         #    to exit even when halted (cleaner state) — but won't open
-        #    a new one this call.
+        #    a new one this call. Never fabricate an exit on invalid price.
         closed: Optional[PaperTrade] = None
+        price_valid = isinstance(microprice, (int, float, np.integer, np.floating)) and not isinstance(microprice, _BOOL_TYPES) and math.isfinite(float(microprice)) and float(microprice) > 0.0
         if self.state.open_position is not None:
-            elapsed = self.state.open_position.elapsed_minutes(ts)
+            elapsed = self.state.open_position.elapsed_minutes(ts_utc)
             if elapsed >= self.config.horizon_minutes:
+                if not price_valid:
+                    self.state.last_no_op = _NoOpReason.SKIP_BAD_PRICE
+                    self.state.last_processed_bar_ts = ts_utc
+                    return None
                 closed = self._close_position(
-                    ts=ts, exit_price=microprice, reason="time_stop",
+                    ts=ts_utc, exit_price=float(microprice), reason="time_stop",
                 )
                 self.state.last_no_op = _NoOpReason.OK_CLOSED
 
+        self.state.last_processed_bar_ts = ts_utc
+
         # 3. Halted? Don't open new positions but DO emit the close above.
-        if self.state.halted_reason is not None:
+        halt_reason = self.state.halted_reason
+        if halt_reason is not None:
             if closed is None:
-                self.state.last_no_op = (
-                    _NoOpReason.SKIP_HALTED_LOSS_STREAK
-                    if self.state.halted_reason == "loss_streak"
-                    else _NoOpReason.SKIP_HALTED_DAILY_LOSS
-                )
+                if halt_reason == "manual_kill_switch":
+                    self.state.last_no_op = _NoOpReason.SKIP_HALTED_MANUAL
+                elif halt_reason == "loss_streak":
+                    self.state.last_no_op = _NoOpReason.SKIP_HALTED_LOSS_STREAK
+                elif halt_reason == "anti_skill":
+                    self.state.last_no_op = _NoOpReason.SKIP_HALTED_ANTI_SKILL
+                elif halt_reason == "event":
+                    self.state.last_no_op = _NoOpReason.SKIP_HALTED_EVENT
+                else:
+                    self.state.last_no_op = _NoOpReason.SKIP_HALTED_DAILY_LOSS
             return closed
 
         # 4. Don't open if we already have a (non-time-stopped) position.
@@ -569,7 +801,7 @@ class PaperTrader:
         # 6. Bad price → bail. asyncpg gives us aware timestamps and
         #    floats; if microprice is 0 / NaN something upstream is
         #    broken and we should not pretend to open a trade.
-        if not (microprice > 0):
+        if not price_valid:
             if closed is None:
                 self.state.last_no_op = _NoOpReason.SKIP_BAD_PRICE
             return closed
@@ -582,8 +814,8 @@ class PaperTrader:
             return closed
 
         self._open_position(
-            ts=ts,
-            entry_price=microprice,
+            ts=ts_utc,
+            entry_price=float(microprice),
             entry_prob_up=prob_up,
             side=side,
             model_version=model_version,
@@ -607,7 +839,7 @@ class PaperTrader:
                 {
                     "side": op.side,
                     "qty": op.qty,
-                    "entry_ts": op.entry_ts.isoformat(),
+                    "entry_ts": _ensure_utc(op.entry_ts).isoformat(),
                     "entry_price": op.entry_price,
                     "entry_prob_up": op.entry_prob_up,
                     "model_version": op.model_version,
@@ -617,13 +849,20 @@ class PaperTrader:
             ),
             "halted": self.state.halted_reason is not None,
             "halted_reason": self.state.halted_reason,
+            "active_halts": sorted(self.state.active_halts),
             "daily_pnl_usd": round(self.state.daily_pnl_usd, 4),
             "consecutive_losses": self.state.consecutive_losses,
             "trades_today": len(self.state.closed_today),
             "total_trades": self.state.total_trades,
+            "pending_trades": len(self.state.pending_trades),
             "current_day_utc": (
                 self.state.current_day_utc.isoformat()
                 if self.state.current_day_utc is not None
+                else None
+            ),
+            "last_processed_bar_ts": (
+                _ensure_utc(self.state.last_processed_bar_ts).isoformat()
+                if self.state.last_processed_bar_ts is not None
                 else None
             ),
             "last_no_op": (
@@ -639,11 +878,180 @@ class PaperTrader:
         """Emergency close — used by runner shutdown to flatten before exit.
 
         Returns the closing :class:`PaperTrade` (or ``None`` if there
-        was no open position). Does not touch the halt state.
+        was no open position or if ``microprice`` is missing/invalid —
+        never fabricates an exit price). Does not touch the halt state.
         """
         if self.state.open_position is None:
             return None
-        return self._close_position(ts=ts, exit_price=microprice, reason=reason)
+        if (
+            isinstance(microprice, _BOOL_TYPES)
+            or not isinstance(microprice, (int, float, np.integer, np.floating))
+            or not math.isfinite(float(microprice))
+            or float(microprice) <= 0.0
+        ):
+            logger.warning(
+                "PaperTrader[%s]: refusing force_close with invalid microprice=%r; "
+                "keeping open_position intact for durable recovery",
+                self.symbol, microprice,
+            )
+            return None
+        ts_utc = _ensure_utc(ts)
+        entry_utc = _ensure_utc(self.state.open_position.entry_ts)
+        if ts_utc < entry_utc:
+            raise ValueError(
+                f"force_close ts ({ts_utc.isoformat()}) precedes entry_ts ({entry_utc.isoformat()})"
+            )
+        return self._close_position(ts=ts_utc, exit_price=float(microprice), reason=reason)
+
+    def to_state_dict(self) -> dict[str, Any]:
+        """Serialize complete durable trader state into a plain JSON-safe dict."""
+        return {
+            "symbol": self.symbol,
+            "venue": self.config.venue,
+            "horizon_minutes": int(self.config.horizon_minutes),
+            "open_position": (
+                self.state.open_position.to_dict()
+                if self.state.open_position is not None
+                else None
+            ),
+            "closed_today": [t.to_dict() for t in self.state.closed_today],
+            "daily_pnl_usd": float(self.state.daily_pnl_usd),
+            "consecutive_losses": int(self.state.consecutive_losses),
+            "active_halts": sorted(self.state.active_halts),
+            "current_day_utc": (
+                _ensure_utc(self.state.current_day_utc).isoformat()
+                if self.state.current_day_utc is not None
+                else None
+            ),
+            "last_no_op": (
+                self.state.last_no_op.value
+                if self.state.last_no_op is not None
+                else None
+            ),
+            "total_trades": int(self.state.total_trades),
+            "last_processed_bar_ts": (
+                _ensure_utc(self.state.last_processed_bar_ts).isoformat()
+                if self.state.last_processed_bar_ts is not None
+                else None
+            ),
+            "pending_trades": [t.to_dict() for t in self.state.pending_trades],
+        }
+
+    def load_state_dict(self, data: dict[str, Any]) -> None:
+        """Validate and restore durable state atomically (fail-closed on mismatch)."""
+        if not isinstance(data, dict):
+            raise ValueError("state payload must be a dict")
+        required_keys = {
+            "symbol",
+            "venue",
+            "horizon_minutes",
+            "open_position",
+            "closed_today",
+            "daily_pnl_usd",
+            "consecutive_losses",
+            "active_halts",
+            "current_day_utc",
+            "last_no_op",
+            "total_trades",
+            "last_processed_bar_ts",
+            "pending_trades",
+        }
+        missing_keys = sorted(required_keys - set(data.keys()))
+        if missing_keys:
+            raise ValueError(f"state payload missing required keys: {missing_keys!r}")
+        sym = data["symbol"]
+        if not isinstance(sym, str) or sym.strip().upper() != self.symbol:
+            raise ValueError(
+                f"state symbol mismatch: expected {self.symbol!r}, got {sym!r}"
+            )
+        venue = data["venue"]
+        if venue != self.config.venue:
+            raise ValueError(
+                f"state venue mismatch: expected {self.config.venue!r}, got {venue!r}"
+            )
+        hz = data["horizon_minutes"]
+        if isinstance(hz, _BOOL_TYPES) or not isinstance(hz, (int, np.integer)) or int(hz) != self.config.horizon_minutes:
+            raise ValueError(
+                f"state horizon_minutes mismatch: expected {self.config.horizon_minutes!r}, got {hz!r}"
+            )
+
+        raw_pos = data["open_position"]
+        open_pos = PaperPosition.from_dict(raw_pos) if raw_pos is not None else None
+        if open_pos is not None and open_pos.symbol != self.symbol:
+            raise ValueError(
+                f"open_position symbol ({open_pos.symbol!r}) != trader symbol ({self.symbol!r})"
+            )
+
+        raw_closed = data["closed_today"]
+        if not isinstance(raw_closed, list):
+            raise ValueError("closed_today must be a list")
+        closed_today = [PaperTrade.from_dict(item) for item in raw_closed]
+        closed_keys: set[str] = set()
+        for tr in closed_today:
+            if tr.symbol != self.symbol:
+                raise ValueError(f"closed_today trade symbol ({tr.symbol!r}) != {self.symbol!r}")
+            tk = trade_idempotency_key(tr)
+            if tk in closed_keys:
+                raise ValueError(f"closed_today contains duplicate trade key: {tk}")
+            closed_keys.add(tk)
+
+        raw_pending = data["pending_trades"]
+        if not isinstance(raw_pending, list):
+            raise ValueError("pending_trades must be a list")
+        pending_trades = [PaperTrade.from_dict(item) for item in raw_pending]
+        pending_keys: set[str] = set()
+        for tr in pending_trades:
+            if tr.symbol != self.symbol:
+                raise ValueError(f"pending_trades trade symbol ({tr.symbol!r}) != {self.symbol!r}")
+            tk = trade_idempotency_key(tr)
+            if tk in pending_keys:
+                raise ValueError(f"pending_trades contains duplicate trade key: {tk}")
+            pending_keys.add(tk)
+
+        daily_pnl = _require_finite_float(data["daily_pnl_usd"], field_name="daily_pnl_usd")
+        consec_losses = _require_non_negative_int(data["consecutive_losses"], field_name="consecutive_losses")
+        total_trades = _require_non_negative_int(data["total_trades"], field_name="total_trades")
+        if total_trades < len(closed_today):
+            raise ValueError(
+                f"total_trades ({total_trades}) cannot be less than len(closed_today) ({len(closed_today)})"
+            )
+
+        raw_halts = data["active_halts"]
+        if not isinstance(raw_halts, list) or any(
+            not isinstance(h, str) or not h.strip() or _has_control_chars(h)
+            for h in raw_halts
+        ):
+            raise ValueError(f"active_halts must be a list of non-empty strings, got {raw_halts!r}")
+        active_halts = {h.strip() for h in raw_halts}
+
+        raw_day = data["current_day_utc"]
+        current_day = _parse_iso_utc(raw_day, field_name="current_day_utc") if raw_day is not None else None
+        raw_last_ts = data["last_processed_bar_ts"]
+        last_bar_ts = _parse_iso_utc(raw_last_ts, field_name="last_processed_bar_ts") if raw_last_ts is not None else None
+
+        raw_noop = data["last_no_op"]
+        last_noop: Optional[_NoOpReason] = None
+        if raw_noop is not None:
+            if not isinstance(raw_noop, str):
+                raise ValueError(f"last_no_op must be string or None, got {raw_noop!r}")
+            try:
+                last_noop = _NoOpReason(raw_noop)
+            except ValueError as exc:
+                raise ValueError(f"unknown last_no_op value: {raw_noop!r}") from exc
+
+        self.state = PaperTraderState(
+            open_position=open_pos,
+            closed_today=closed_today,
+            daily_pnl_usd=daily_pnl,
+            consecutive_losses=consec_losses,
+            active_halts=active_halts,
+            current_day_utc=current_day,
+            last_no_op=last_noop,
+            total_trades=total_trades,
+            last_processed_bar_ts=last_bar_ts,
+            pending_trades=pending_trades,
+        )
+        self._maybe_engage_risk_caps()
 
     # ──────────────────────────────────────────────────────────────────
     # Internals
@@ -763,20 +1171,19 @@ class PaperTrader:
         return trade
 
     def _maybe_engage_risk_caps(self) -> None:
-        """Evaluate kill switches; flip ``halted_reason`` on first breach."""
+        """Evaluate kill switches; record all breached caps in ``active_halts``."""
         if self.state.consecutive_losses >= self.risk_caps.max_consecutive_losses:
-            if self.state.halted_reason is None:
-                self.state.halted_reason = "loss_streak"
+            if "loss_streak" not in self.state.active_halts:
+                self.state.active_halts.add("loss_streak")
                 logger.warning(
                     "PaperTrader[%s]: HALTED on consecutive_losses=%d (cap=%d)",
                     self.symbol,
                     self.state.consecutive_losses,
                     self.risk_caps.max_consecutive_losses,
                 )
-            return
         if self.state.daily_pnl_usd <= -self.risk_caps.max_daily_loss_usd:
-            if self.state.halted_reason is None:
-                self.state.halted_reason = "daily_loss"
+            if "daily_loss" not in self.state.active_halts:
+                self.state.active_halts.add("daily_loss")
                 logger.warning(
                     "PaperTrader[%s]: HALTED on daily_pnl_usd=%.4f (cap=-%.2f)",
                     self.symbol,
@@ -788,20 +1195,17 @@ class PaperTrader:
         """Reset daily counters when the UTC date changes.
 
         We compare ``ts.date()`` (UTC) to the previously-stored day; on
-        change, zero the counters and clear any halt that was driven by
-        the daily-loss cap (loss-streak halts persist across days —
-        documented choice; a long losing streak shouldn't auto-clear
-        just because the clock ticked).
+        change, zero the counters and clear ONLY ``daily_loss`` halt
+        (``loss_streak`` and ``manual_kill_switch`` persist across days).
         """
-        if ts.tzinfo is None:
-            ts = ts.replace(tzinfo=timezone.utc)
-        midnight = ts.replace(hour=0, minute=0, second=0, microsecond=0)
+        ts_utc = _ensure_utc(ts)
+        midnight = ts_utc.replace(hour=0, minute=0, second=0, microsecond=0)
 
         if self.state.current_day_utc is None:
             self.state.current_day_utc = midnight
             return
 
-        if midnight > self.state.current_day_utc:
+        if midnight > _ensure_utc(self.state.current_day_utc):
             logger.info(
                 "PaperTrader[%s]: day rollover %s → %s, resetting daily counters",
                 self.symbol, self.state.current_day_utc, midnight,
@@ -809,6 +1213,5 @@ class PaperTrader:
             self.state.current_day_utc = midnight
             self.state.daily_pnl_usd = 0.0
             self.state.closed_today = []
-            # Loss-streak halt persists; daily-loss halt clears.
-            if self.state.halted_reason == "daily_loss":
-                self.state.halted_reason = None
+            # Loss-streak and manual kill switch persist; only daily-loss clears.
+            self.state.active_halts.discard("daily_loss")

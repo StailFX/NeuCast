@@ -65,12 +65,22 @@ written, and (c) we explicitly gate it on testnet validation.
 from __future__ import annotations
 
 import logging
+import math
 import os
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Protocol, runtime_checkable
 
+import numpy as np
+
+from app.highfreq.fee_policy import (
+    FeePolicy,
+    default_fee_policy,
+    get_fee_policy,
+)
+
 logger = logging.getLogger(__name__)
+_BOOL_TYPES = (bool, np.bool_)
 
 
 @dataclass(frozen=True)
@@ -144,13 +154,85 @@ class OrderExecutor(Protocol):
 class SimulatedExecutor:
     """Sim path: fill at the bar's microprice with quoted maker fee.
 
-    Stateless except for the fee config — re-uses the trader's
-    existing ``compute_pnl`` / ``fee_per_side`` math, just behind the
-    executor surface. Output of ``open_long(symbol, qty, ts, microprice)``
-    is byte-identical to what ``PaperTrader._open_position`` records
-    today.
+    Synchronized with :mod:`app.highfreq.fee_policy` (NC-010 / F11 / F14) so
+    executor fees match :class:`~app.highfreq.paper_trader.PaperTraderConfig`
+    for both ``spot`` (7.5 bps default) and ``futures`` (2.0 bps default) as
+    well as named ``fee_policy_id`` overrides.
     """
-    maker_fee_bps_per_side: float = 7.5  # mirror PaperTraderConfig default
+    maker_fee_bps_per_side: float = None  # type: ignore[assignment]
+    venue: str = "spot"
+    fee_policy_id: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.venue not in ("spot", "futures"):
+            raise ValueError(f"venue must be 'spot' or 'futures', got {self.venue!r}")
+        if self.fee_policy_id is not None:
+            policy = get_fee_policy(self.fee_policy_id)
+            if policy.venue != self.venue and policy.policy_id != "frictionless_reference":
+                raise ValueError(
+                    f"fee_policy_id={self.fee_policy_id!r} targets venue "
+                    f"{policy.venue!r}, incompatible with venue={self.venue!r}"
+                )
+        else:
+            policy = default_fee_policy(self.venue)
+
+        if self.maker_fee_bps_per_side is None:
+            fee_val = float(policy.maker_fee_bps)
+        else:
+            if isinstance(self.maker_fee_bps_per_side, _BOOL_TYPES):
+                raise ValueError(
+                    f"maker_fee_bps_per_side must be numeric, got bool {self.maker_fee_bps_per_side!r}"
+                )
+            try:
+                fee_val = float(self.maker_fee_bps_per_side)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(
+                    f"maker_fee_bps_per_side must be numeric, got {self.maker_fee_bps_per_side!r}"
+                ) from exc
+            if not math.isfinite(fee_val):
+                raise ValueError(
+                    f"maker_fee_bps_per_side must be finite, got {self.maker_fee_bps_per_side!r}"
+                )
+        if fee_val < 0.0:
+            raise ValueError(
+                f"maker_fee_bps_per_side={fee_val!r} is negative (rebate); "
+                "SimulatedExecutor does not model negative maker rebates."
+            )
+        object.__setattr__(self, "maker_fee_bps_per_side", fee_val)
+
+    def fee_policy(self) -> FeePolicy:
+        """Return the active versioned :class:`FeePolicy` for this executor."""
+        if self.fee_policy_id is not None:
+            base = get_fee_policy(self.fee_policy_id)
+            if self.maker_fee_bps_per_side == base.maker_fee_bps and base.venue == self.venue:
+                return base
+            if self.maker_fee_bps_per_side == base.maker_fee_bps:
+                return FeePolicy(
+                    policy_id=base.policy_id,
+                    venue=self.venue,  # type: ignore[arg-type]
+                    maker_fee_bps=float(base.maker_fee_bps),
+                    taker_fee_bps=float(base.taker_fee_bps),
+                    version=base.version,
+                    description=base.description,
+                    is_historical_assumption=base.is_historical_assumption,
+                )
+            return FeePolicy(
+                policy_id=f"{base.policy_id}_override",
+                venue=self.venue,  # type: ignore[arg-type]
+                maker_fee_bps=float(self.maker_fee_bps_per_side),
+                taker_fee_bps=float(base.taker_fee_bps),
+                description=f"Custom maker override on {base.policy_id}.",
+            )
+        base = default_fee_policy(self.venue)
+        if self.maker_fee_bps_per_side == base.maker_fee_bps:
+            return base
+        return FeePolicy(
+            policy_id=f"custom_{self.venue}",
+            venue=self.venue,  # type: ignore[arg-type]
+            maker_fee_bps=float(self.maker_fee_bps_per_side),
+            taker_fee_bps=float(base.taker_fee_bps),
+            description=f"Custom maker override on default {self.venue} policy.",
+        )
 
     async def open_long(
         self, *, symbol: str, qty: float, ts: datetime, microprice: float,
@@ -182,9 +264,25 @@ class SimulatedExecutor:
         self, *, qty: float, microprice: float, ts: datetime,
     ) -> ExecutedFill:
         from app.highfreq.paper_trader import fee_per_side
-        fee = fee_per_side(qty, microprice, self.maker_fee_bps_per_side)
+        if (
+            isinstance(qty, _BOOL_TYPES)
+            or not isinstance(qty, (int, float, np.integer, np.floating))
+        ):
+            raise ValueError(f"qty must be a positive finite number, got {qty!r}")
+        if (
+            isinstance(microprice, _BOOL_TYPES)
+            or not isinstance(microprice, (int, float, np.integer, np.floating))
+        ):
+            raise ValueError(f"microprice must be a positive finite number, got {microprice!r}")
+        qty_f = float(qty)
+        px_f = float(microprice)
+        if not (math.isfinite(qty_f) and qty_f > 0.0):
+            raise ValueError(f"qty must be positive and finite, got {qty!r}")
+        if not (math.isfinite(px_f) and px_f > 0.0):
+            raise ValueError(f"microprice must be positive and finite, got {microprice!r}")
+        fee = fee_per_side(qty_f, px_f, self.maker_fee_bps_per_side)
         return ExecutedFill(
-            fill_price=float(microprice),
+            fill_price=px_f,
             fill_ts=ts,
             fee_usd=float(fee),
             venue_order_id=None,
@@ -320,14 +418,18 @@ class BinanceLiveExecutor:
 # ──────────────────────────────────────────────────────────────────────
 
 
-def make_executor(*, maker_fee_bps_per_side: float = 7.5) -> OrderExecutor:
+def make_executor(
+    *,
+    maker_fee_bps_per_side: float | None = None,
+    venue: str = "spot",
+    fee_policy_id: str | None = None,
+) -> OrderExecutor:
     """Construct an executor from ``HF_EXECUTOR_KIND`` (default ``sim``).
 
     Recognised values:
 
-    * ``sim`` (default) — :class:`SimulatedExecutor`. Production path
-      until the trader is refactored to call through executors and
-      until the model is calibrated.
+    * ``sim`` (default) — :class:`SimulatedExecutor` configured via
+      :mod:`app.highfreq.fee_policy`.
     * ``testnet`` — :class:`BinanceTestnetExecutor`. Requires
       ``BINANCE_TESTNET_API_KEY`` + ``BINANCE_TESTNET_API_SECRET`` env.
       Currently a stub — calls will raise.
@@ -338,7 +440,11 @@ def make_executor(*, maker_fee_bps_per_side: float = 7.5) -> OrderExecutor:
     """
     kind = os.environ.get("HF_EXECUTOR_KIND", "sim").strip().lower()
     if kind == "sim":
-        return SimulatedExecutor(maker_fee_bps_per_side=maker_fee_bps_per_side)
+        return SimulatedExecutor(
+            maker_fee_bps_per_side=maker_fee_bps_per_side,  # type: ignore[arg-type]
+            venue=venue,
+            fee_policy_id=fee_policy_id,
+        )
     if kind == "testnet":
         api_key = os.environ.get("BINANCE_TESTNET_API_KEY", "")
         api_secret = os.environ.get("BINANCE_TESTNET_API_SECRET", "")
@@ -363,4 +469,8 @@ def make_executor(*, maker_fee_bps_per_side: float = 7.5) -> OrderExecutor:
         "Recognised values: sim, testnet, live.",
         kind,
     )
-    return SimulatedExecutor(maker_fee_bps_per_side=maker_fee_bps_per_side)
+    return SimulatedExecutor(
+        maker_fee_bps_per_side=maker_fee_bps_per_side,  # type: ignore[arg-type]
+        venue=venue,
+        fee_policy_id=fee_policy_id,
+    )

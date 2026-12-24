@@ -232,6 +232,16 @@ _SELECT_RECENT_ROWS_SQL = """
      ORDER BY ts ASC
 """
 
+# Futures base-schema SELECT for venue="futures" paper-trading runners (F14 / NC-010).
+_SELECT_RECENT_FUTURES_BASE_SQL = """
+    SELECT ts, symbol, ofi, microprice, depth_imb,
+           spread_bps, trade_imb, n_updates
+      FROM highfreq_futures_ofi_1s
+     WHERE symbol = $1
+       AND ts > now() - make_interval(secs => $2)
+     ORDER BY ts ASC
+"""
+
 # T.23.b (2026-05-04): futures-side per-second fetch for the
 # microstructure_v3 inference path. Carries the two extra columns
 # (mark_price + funding_rate) the v3 feature pipeline consumes.
@@ -248,33 +258,59 @@ _SELECT_RECENT_FUTURES_ROWS_SQL = """
      ORDER BY ts ASC
 """
 
-# INSERT for closed paper trades.
+# Idempotent INSERT for closed paper trades (F13 / NC-010): preserves exact
+# 13 positional parameters ($1..$13) while preventing duplicates on crash/retry.
 _INSERT_PAPER_TRADE_SQL = """
-    INSERT INTO paper_trades (
-        symbol, side, qty,
-        entry_ts, entry_price, entry_prob_up,
-        exit_ts, exit_price, exit_reason,
-        fee_paid_total_usd, pnl_usd, pnl_bps,
-        model_version
-    ) VALUES (
-        $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13
+    WITH ins AS (
+        INSERT INTO paper_trades (
+            symbol, side, qty,
+            entry_ts, entry_price, entry_prob_up,
+            exit_ts, exit_price, exit_reason,
+            fee_paid_total_usd, pnl_usd, pnl_bps,
+            model_version
+        )
+        SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13
+        WHERE NOT EXISTS (
+            SELECT 1 FROM paper_trades
+             WHERE symbol = $1
+               AND side = $2
+               AND entry_ts = $4
+               AND exit_ts = $7
+               AND exit_reason = $9
+        )
+        RETURNING id
     )
-    RETURNING id
+    SELECT id FROM ins
+    UNION ALL
+    SELECT id FROM paper_trades
+     WHERE symbol = $1
+       AND side = $2
+       AND entry_ts = $4
+       AND exit_ts = $7
+       AND exit_reason = $9
+    LIMIT 1
 """
 
 
 async def fetch_recent_seconds(
-    pool: asyncpg.Pool, symbol: str, lookback_seconds: int = LOOKBACK_SECONDS,
+    pool: asyncpg.Pool,
+    symbol: str,
+    lookback_seconds: int = LOOKBACK_SECONDS,
+    *,
+    venue: str = "spot",
 ) -> pd.DataFrame:
-    """Fetch the last ``lookback_seconds`` of 1-s rows for ``symbol``.
+    """Fetch the last ``lookback_seconds`` of 1-s rows for ``symbol`` on ``venue``.
 
-    Returns an empty DataFrame on no rows (NOT None — we want to
-    distinguish "DB returned nothing" from "DB unreachable", and the
-    latter raises). Caller handles cold-start (empty frame) downstream
-    via :func:`feature_pipeline.build_latest_feature_row`.
+    Routes ``venue="spot"`` to ``highfreq_ofi_1s`` and ``venue="futures"`` to
+    ``highfreq_futures_ofi_1s`` so spot and futures runners never mix feeds.
+    Returns an empty DataFrame on no rows (NOT None — we want to distinguish
+    "DB returned nothing" from "DB unreachable", and the latter raises).
     """
+    if venue not in ("spot", "futures"):
+        raise ValueError(f"venue must be 'spot' or 'futures', got {venue!r}")
+    sql = _SELECT_RECENT_ROWS_SQL if venue == "spot" else _SELECT_RECENT_FUTURES_BASE_SQL
     async with pool.acquire() as conn:
-        rows = await conn.fetch(_SELECT_RECENT_ROWS_SQL, symbol, lookback_seconds)
+        rows = await conn.fetch(sql, symbol, lookback_seconds)
     if not rows:
         return pd.DataFrame(columns=[
             "ts", "symbol", "ofi", "microprice", "depth_imb",
@@ -349,6 +385,7 @@ async def process_one_tick(
     symbol: str,
     now: datetime,
     max_staleness_bars: int | None = 0,
+    state_store: object = None,
 ) -> Optional[PaperTrade]:
     """Run one minute-tick of the runner. Returns the closed trade if any.
 
@@ -358,10 +395,20 @@ async def process_one_tick(
     * Feature row is None (cold-start, sparse minute, or stale stream) →
       log + return ``None``.
     * ``predict`` returns None → log + return ``None``.
-    * Trader returns a trade → INSERT, return the trade.
+    * Trader returns a trade → stage in durable outbox + INSERT + mark persisted.
     * Trader returns None (no decision / opened position / skipped) → return ``None``.
     """
     bar_close_ts = bar_close_ts_for(now)
+
+    # Drain any previously staged outbox trades before running the next tick.
+    if state_store is not None and trader.state.pending_trades:
+        from app.highfreq.paper_state_store import flush_pending_trades_async
+        await flush_pending_trades_async(pool, trader, state_store=state_store)
+
+    # Enforce manual kill switch if set via env.
+    if os.environ.get("HF_PAPER_KILL_SWITCH", "").strip().lower() in ("1", "true", "yes"):
+        trader.activate_kill_switch()
+
     p_status = predictor.status()
 
     if not p_status.has_model:
@@ -380,7 +427,12 @@ async def process_one_tick(
         else 1
     )
     lookback = required_lookback_seconds(fs, bm, min_seconds=LOOKBACK_SECONDS)
-    df = await fetch_recent_seconds(pool, symbol, lookback_seconds=lookback)
+    if trader.config.venue != "spot":
+        df = await fetch_recent_seconds(
+            pool, symbol, lookback_seconds=lookback, venue=trader.config.venue,
+        )
+    else:
+        df = await fetch_recent_seconds(pool, symbol, lookback_seconds=lookback)
     if df.empty:
         logger.info(
             "tick %s: DB returned no rows in the last %ds — ingest down?",
@@ -565,10 +617,8 @@ async def process_one_tick(
     except Exception:
         logger.warning("predictions_log write failed", exc_info=True)
 
-    # Inline backfill: the row at (ts - 1 min) had its realized_*
-    # columns NULL when written. Now we know the t+1 microprice (it
-    # IS this bar's close) — fill it. Single UPDATE per tick, no
-    # JOIN needed since we already have the value.
+    # Inline backfill: the row at (ts - horizon_minutes) had its realized_*
+    # columns NULL when written. Now we know the target bar's close — fill it.
     try:
         from app.highfreq.predictions_backfill import backfill_inline_async
         await backfill_inline_async(
@@ -576,6 +626,7 @@ async def process_one_tick(
             symbol=symbol,
             current_ts=bar_close_ts,
             current_microprice=float(microprice_close),
+            horizon_minutes=int(trader.config.horizon_minutes),
         )
     except Exception:
         logger.warning("predictions_backfill inline failed", exc_info=True)
@@ -629,19 +680,14 @@ async def process_one_tick(
                 event_decision.event_ts_iso,
                 event_decision.minutes_until_event or 0.0,
             )
-            trader.state.halted_reason = "event"
-        elif trader.state.halted_reason == "event":
-            # 2026-05-09 hot-fix: the event window has passed but the
-            # halt flag was sticky. Without this branch the trader
-            # remained in halted_reason="event" indefinitely — we found
-            # all 3 paper traders frozen for 5+ days post-FOMC/NFP.
-            # Only clear flags WE set here (``"event"``); never touch
-            # ``"loss_streak"`` / ``"daily_loss"`` / ``"anti_skill"``
-            # — those have their own owners + clear semantics.
+            trader.set_halt("event")
+        elif "event" in trader.state.active_halts:
+            # Clear ONLY our own "event" halt; hard risk caps (loss_streak,
+            # daily_loss, manual_kill_switch) are preserved untouched.
             logger.info(
                 "event-halt cleared for %s (event window passed)", symbol,
             )
-            trader.state.halted_reason = None
+            trader.clear_halt("event")
     except Exception:
         logger.warning("event-calendar check failed", exc_info=True)
 
@@ -674,10 +720,7 @@ async def process_one_tick(
                 anti_skill_report.note,
             )
             if policy == "halt":
-                # Use the trader's existing halt mechanism — same
-                # codepath as max_consecutive_losses. Setting the
-                # reason makes the no-op logger explain itself.
-                trader.state.halted_reason = "anti_skill"
+                trader.set_halt("anti_skill")
             elif policy == "invert":
                 # Flip the probability around 0.5 so the entry-side
                 # decision inverts. trader.on_bar_close still applies
@@ -685,16 +728,13 @@ async def process_one_tick(
                 effective_prob_up = 1.0 - float(prob_up)
             # 'alert' = pass through; the warning log + future
             # Telegram hook is the only response.
-        elif trader.state.halted_reason == "anti_skill":
-            # 2026-05-09 hot-fix: same sticky-halt bug as event-halt.
-            # If anti-skill recovers (winrate CI again >= 0.5) the flag
-            # must auto-clear. Mirrors the event branch above; same
-            # rule "only clear flags we set".
+        elif "anti_skill" in trader.state.active_halts:
+            # Clear ONLY our own "anti_skill" halt; preserve hard risk caps.
             logger.info(
                 "anti-skill halt cleared for %s (detector reports healthy)",
                 symbol,
             )
-            trader.state.halted_reason = None
+            trader.clear_halt("anti_skill")
     except Exception:
         logger.warning("anti_skill check failed — proceeding without", exc_info=True)
 
@@ -714,9 +754,8 @@ async def process_one_tick(
     halt_reason = trader.state.halted_reason or "none"
     # Two-step: clear all halt-state combos for this symbol, then set the
     # current one. Keeps the gauge unambiguous (only one label combination
-    # is 1 at a time). Includes "anti_skill" (release I) and "event"
-    # (release L) reasons.
-    for r in ("loss_streak", "daily_loss", "anti_skill", "event", "none"):
+    # is 1 at a time).
+    for r in ("manual_kill_switch", "loss_streak", "daily_loss", "anti_skill", "event", "none"):
         M.paper_trader_halted.labels(symbol=symbol, reason=r).set(
             1.0 if r == halt_reason else 0.0,
         )
@@ -741,6 +780,12 @@ async def process_one_tick(
         ).inc()
 
     if trade is not None:
+        # Stage in durable outbox BEFORE attempting DB write so a transient
+        # DB failure or crash never loses a closed trade (F13 / NC-010).
+        if state_store is not None:
+            trader.stage_pending_trade(trade)
+            state_store.save(trader, now=bar_close_ts)
+
         # Counters BEFORE the DB write — even if the write fails, the
         # trader's accounting already counted this trade. The metric
         # should reflect that.
@@ -754,16 +799,17 @@ async def process_one_tick(
 
         try:
             new_id = await write_paper_trade(pool, trade)
+            if state_store is not None:
+                trader.mark_trade_persisted(trade)
+                state_store.save(trader, now=bar_close_ts)
             logger.info(
                 "PaperTrade #%d written: %s side=%s entry=%.2f exit=%.2f pnl_usd=%.4f reason=%s",
                 new_id, trade.symbol, trade.side, trade.entry_price,
                 trade.exit_price, trade.pnl_usd, trade.exit_reason,
             )
         except Exception:
-            # We logged + computed the trade; if INSERT fails we don't
-            # want to lose the trader's accounting (it's already updated
-            # state). Re-raise so systemd restarts us — better than
-            # silently dropping P&L rows.
+            # Trade remains safely staged in state_store.pending_trades for
+            # idempotent retry on next tick or startup recovery.
             logger.exception("write_paper_trade failed for trade=%s", trade)
             raise
 
@@ -819,6 +865,8 @@ async def process_one_tick(
             logger.warning(
                 "telegram trade-close notification failed", exc_info=True,
             )
+    elif state_store is not None:
+        state_store.save(trader, now=bar_close_ts)
 
     return trade
 
@@ -866,6 +914,7 @@ async def run_loop(
     shutdown: _ShutdownFlag,
     sleep_fn=asyncio.sleep,
     now_fn=lambda: datetime.now(tz=timezone.utc),
+    state_store: object = None,
 ) -> None:
     """Main minute-cadence loop.
 
@@ -879,6 +928,13 @@ async def run_loop(
         symbol, LOOKBACK_SECONDS, BAR_GRACE_SECONDS,
     )
 
+    if state_store is not None:
+        from app.highfreq.paper_state_store import reconcile_trader_on_startup
+        rec = await reconcile_trader_on_startup(
+            pool, trader, state_store=state_store, now=now_fn(),
+        )
+        logger.info("startup reconciliation for %s: %s", symbol, rec)
+
     while not shutdown.is_set():
         # Sleep until next bar boundary (+ grace).
         sleep_for = sleep_until_next_tick(now_fn())
@@ -890,6 +946,7 @@ async def run_loop(
             await process_one_tick(
                 pool=pool, predictor=predictor, trader=trader,
                 symbol=symbol, now=now_fn(),
+                state_store=state_store,
             )
         except Exception:
             # One bad tick must not kill the loop. systemd will restart
@@ -900,31 +957,73 @@ async def run_loop(
         if tick_count % STATUS_LOG_EVERY_N_TICKS == 0:
             logger.info("status snapshot: %s", trader.status())
 
-    # Graceful shutdown: flatten any open position via force_close.
+    # Graceful shutdown: flatten open position ONLY when a real, valid live
+    # price is available. Never fabricate an exit at entry_price if DB fails
+    # (preserve open_position in state_store for clean recovery on restart).
     logger.info("shutdown requested — checking for open position to force-close")
     if trader.state.open_position is not None:
-        # Use the most recent microprice we can get cheaply. If the DB
-        # is unavailable here, fall back to the entry price (zero gross
-        # P&L recorded by force_close → close logic).
+        import math as _math
+        last_price: Optional[float] = None
         try:
-            df = await fetch_recent_seconds(pool, symbol, lookback_seconds=10)
-            last_price = (
-                float(df["microprice"].iloc[-1]) if not df.empty
-                else trader.state.open_position.entry_price
-            )
+            if trader.config.venue != "spot":
+                df = await fetch_recent_seconds(
+                    pool, symbol, lookback_seconds=10, venue=trader.config.venue,
+                )
+            else:
+                df = await fetch_recent_seconds(pool, symbol, lookback_seconds=10)
+            if not df.empty:
+                raw_vals = df["microprice"].tolist()
+                valid_vals = [
+                    float(v)
+                    for v in raw_vals
+                    if not isinstance(v, bool)
+                    and isinstance(v, (int, float))
+                    and _math.isfinite(float(v))
+                    and float(v) > 0.0
+                ]
+                if valid_vals:
+                    last_price = valid_vals[-1]
         except Exception:
-            logger.exception("could not fetch last price for force_close; using entry")
-            last_price = trader.state.open_position.entry_price
+            logger.exception(
+                "could not fetch live price for force_close; preserving open position durably"
+            )
+            last_price = None
 
-        forced_trade = trader.force_close(
-            ts=now_fn(), microprice=last_price, reason="halt_close",
-        )
-        if forced_trade is not None:
+        if last_price is not None:
+            forced_trade = None
             try:
-                new_id = await write_paper_trade(pool, forced_trade)
-                logger.info("force-closed trade #%d on shutdown: %s", new_id, forced_trade)
-            except Exception:
-                logger.exception("write_paper_trade for force_close failed")
+                forced_trade = trader.force_close(
+                    ts=now_fn(), microprice=last_price, reason="halt_close",
+                )
+            except ValueError as exc:
+                logger.warning(
+                    "shutdown force_close skipped (%s); preserving open position durably",
+                    exc,
+                )
+            if forced_trade is not None:
+                if state_store is not None:
+                    trader.stage_pending_trade(forced_trade)
+                    state_store.save(trader, now=now_fn())
+                try:
+                    new_id = await write_paper_trade(pool, forced_trade)
+                    if state_store is not None:
+                        trader.mark_trade_persisted(forced_trade)
+                        state_store.save(trader, now=now_fn())
+                    logger.info("force-closed trade #%d on shutdown: %s", new_id, forced_trade)
+                except Exception:
+                    logger.exception("write_paper_trade for force_close failed")
+            elif state_store is not None:
+                state_store.save(trader, now=now_fn())
+        else:
+            logger.warning(
+                "shutdown without valid live microprice for %s — skipping fabricated "
+                "force_close and persisting open_position for startup recovery",
+                symbol,
+            )
+            if state_store is not None:
+                state_store.save(trader, now=now_fn())
+    elif state_store is not None:
+        state_store.save(trader, now=now_fn())
 
     logger.info("paper_trader_runner exited cleanly")
 
@@ -1028,6 +1127,18 @@ async def main() -> None:
         risk_caps=RiskCaps(),
     )
 
+    from app.highfreq.paper_state_store import PaperStateStore, default_state_path
+    state_dir_raw = (os.environ.get("HF_PAPER_STATE_DIR") or "").strip()
+    state_dir = Path(state_dir_raw) if state_dir_raw else (weights_path.parent / "state")
+    state_store = PaperStateStore(
+        default_state_path(
+            state_dir,
+            symbol=symbol,
+            venue=venue,
+            horizon_minutes=horizon_minutes,
+        )
+    )
+
     pool = await asyncpg.create_pool(
         dsn=database_url, min_size=POOL_MIN_SIZE, max_size=POOL_MAX_SIZE,
         command_timeout=10.0,
@@ -1040,6 +1151,7 @@ async def main() -> None:
         await run_loop(
             pool=pool, predictor=predictor, trader=trader,
             symbol=symbol, shutdown=shutdown,
+            state_store=state_store,
         )
     finally:
         await pool.close()
