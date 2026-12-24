@@ -141,11 +141,20 @@ def test_render_thesis_bundle_positive_and_negative_end_to_end(tmp_path):
     assert summary_disk["outcome"]["outcome"] == res.manifest.outcome
     assert summary_disk["outcome"]["negative_results_retained"] is True
     assert len(summary_disk["predictive_table"]) >= 5
+    full_row = next(r for r in summary_disk["predictive_table"] if r["variant"] == "full_microstructure")
+    assert full_row["n_samples"] is not None and full_row["n_samples"] > 0
+    assert full_row["balanced_acc"] is not None
+    assert full_row["ess"] is not None and full_row["ess"] > 0
+    assert full_row["paired_lift_mean"] is not None
     assert {row["scenario"] for row in summary_disk["economic_table"]} == {
         "frictionless_reference",
         "realistic_taker",
         "conservative_maker",
     }
+    taker_row = next(r for r in summary_disk["economic_table"] if r["scenario"] == "realistic_taker")
+    assert taker_row["total_fees_usd"] is not None
+    assert taker_row["max_drawdown_pct"] is not None
+    assert taker_row["turnover_usd"] is not None
 
     md = rendered_1.markdown_path.read_text(encoding="utf-8")
     assert res.manifest.experiment_id in md

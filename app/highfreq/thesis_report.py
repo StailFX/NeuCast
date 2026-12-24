@@ -62,11 +62,13 @@ _VARIANT_PRIORITY: dict[str, int] = {
     "random_uniform": 0,
     "train_majority": 1,
     "last_return_persistence": 2,
-    "price_only_logistic": 3,
-    "price_only_gbdt": 4,
-    "ofi_only": 5,
-    "microstructure_without_ofi": 6,
-    "full_microstructure": 7,
+    "price_only": 3,
+    "price_only_logistic": 4,
+    "price_only_gbdt": 5,
+    "ofi_only": 6,
+    "microstructure_no_ofi": 7,
+    "microstructure_without_ofi": 7,
+    "full_microstructure": 8,
 }
 _LATEX_ESCAPE_MAP: dict[str, str] = {
     "\\": r"\textbackslash{}",
@@ -313,20 +315,49 @@ def build_thesis_summary(manifest: ExperimentManifest) -> dict[str, Any]:
             predictive_table.append({
                 "variant": str(v_name),
                 "kind": str(v_data.get("kind") or "model"),
-                "n_samples": _safe_int(metrics.get("n_samples")),
-                "coverage": _safe_float(metrics.get("coverage")),
+                "n_samples": _safe_int(
+                    metrics.get("n_covered")
+                    if metrics.get("n_covered") is not None
+                    else (
+                        metrics.get("n_total")
+                        if metrics.get("n_total") is not None
+                        else metrics.get("n_samples")
+                    )
+                ),
+                "coverage": _safe_float(
+                    metrics.get("coverage_rate")
+                    if metrics.get("coverage_rate") is not None
+                    else metrics.get("coverage")
+                ),
                 "dir_acc": _safe_float(metrics.get("dir_acc")),
-                "balanced_acc": _safe_float(metrics.get("balanced_acc")),
-                "f1": _safe_float(metrics.get("f1")),
+                "balanced_acc": _safe_float(
+                    metrics.get("balanced_accuracy")
+                    if metrics.get("balanced_accuracy") is not None
+                    else metrics.get("balanced_acc")
+                ),
+                "f1": _safe_float(
+                    metrics.get("f1_macro")
+                    if metrics.get("f1_macro") is not None
+                    else metrics.get("f1")
+                ),
                 "log_loss": _safe_float(metrics.get("log_loss")),
                 "brier_score": _safe_float(metrics.get("brier_score")),
                 "ece": _safe_float(metrics.get("ece")),
                 "ci_low": _safe_float(ci.get("ci_low")),
                 "ci_high": _safe_float(ci.get("ci_high")),
-                "ess": _safe_float(ci.get("effective_sample_size")),
-                "paired_lift_mean": _safe_float(paired.get("mean_diff")),
+                "ess": _safe_float(
+                    ci.get("effective_n")
+                    if ci.get("effective_n") is not None
+                    else ci.get("effective_sample_size")
+                ),
+                "paired_lift_mean": _safe_float(
+                    paired.get("point_diff")
+                    if paired.get("point_diff") is not None
+                    else paired.get("mean_diff")
+                ),
                 "paired_lift_ci_low": _safe_float(paired.get("ci_low")),
                 "paired_lift_ci_high": _safe_float(paired.get("ci_high")),
+                "paired_lift_p_value": _safe_float(paired.get("p_value_one_sided")),
                 "is_negative_or_null": bool(v_data.get("is_negative_or_null", False)),
             })
 
@@ -348,16 +379,45 @@ def build_thesis_summary(manifest: ExperimentManifest) -> dict[str, Any]:
             s_data = raw_scenarios.get(s_name)
             if not isinstance(s_data, dict):
                 continue
+            n_trades_val = _safe_int(s_data.get("n_trades"))
+            n_unfilled_val = _safe_int(s_data.get("n_unfilled_maker"))
+            fill_rate_val = _safe_float(s_data.get("fill_rate"))
+            if fill_rate_val is None and n_trades_val is not None:
+                denom = n_trades_val + (n_unfilled_val or 0)
+                if denom > 0:
+                    fill_rate_val = float(n_trades_val) / float(denom)
+
+            max_dd_pct = _safe_float(s_data.get("max_drawdown_pct"))
+            if max_dd_pct is None:
+                dd_frac = _safe_float(s_data.get("max_drawdown_capital_pct"))
+                if dd_frac is not None:
+                    max_dd_pct = dd_frac * 100.0
+
+            turnover_usd = _safe_float(s_data.get("turnover_usd"))
+            if turnover_usd is None:
+                t_mult = _safe_float(s_data.get("turnover_multiple"))
+                init_cap = _safe_float(s_data.get("initial_capital_usd"))
+                if t_mult is not None and init_cap is not None:
+                    turnover_usd = t_mult * init_cap
+
             economic_table.append({
                 "scenario": str(s_name),
-                "n_trades": _safe_int(s_data.get("n_trades")),
-                "fill_rate": _safe_float(s_data.get("fill_rate")),
+                "n_trades": n_trades_val,
+                "fill_rate": fill_rate_val,
                 "gross_pnl_usd": _safe_float(s_data.get("gross_pnl_usd")),
-                "total_fees_usd": _safe_float(s_data.get("total_fees_usd")),
+                "total_fees_usd": _safe_float(
+                    s_data.get("fees_usd")
+                    if s_data.get("fees_usd") is not None
+                    else s_data.get("total_fees_usd")
+                ),
                 "net_pnl_usd": _safe_float(s_data.get("net_pnl_usd")),
-                "periodic_sharpe_ann": _safe_float(s_data.get("periodic_sharpe_ann")),
-                "max_drawdown_pct": _safe_float(s_data.get("max_drawdown_pct")),
-                "turnover_usd": _safe_float(s_data.get("turnover_usd")),
+                "periodic_sharpe_ann": _safe_float(
+                    s_data.get("sharpe_periodic_annualised")
+                    if s_data.get("sharpe_periodic_annualised") is not None
+                    else s_data.get("periodic_sharpe_ann")
+                ),
+                "max_drawdown_pct": max_dd_pct,
+                "turnover_usd": turnover_usd,
             })
 
     return _scrub_json({
@@ -494,6 +554,16 @@ def render_thesis_markdown(summary: dict[str, Any]) -> str:
     if isinstance(holdout, dict):
         hm = holdout.get("metrics") if isinstance(holdout.get("metrics"), dict) else {}
         hci = holdout.get("dir_acc_ci") if isinstance(holdout.get("dir_acc_ci"), dict) else {}
+        ho_bal = (
+            hm.get("balanced_accuracy")
+            if hm.get("balanced_accuracy") is not None
+            else hm.get("balanced_acc")
+        )
+        ho_ess = (
+            hci.get("effective_n")
+            if hci.get("effective_n") is not None
+            else hci.get("effective_sample_size")
+        )
         lines.extend([
             "",
             "### Untouched Frozen Holdout Evaluation",
@@ -501,9 +571,9 @@ def render_thesis_markdown(summary: dict[str, Any]) -> str:
             f"- **Samples:** `{_fmt_int(holdout.get('n_holdout_samples'))}`",
             f"- **Directional Accuracy:** `{_fmt_num(hm.get('dir_acc'), digits=4)}` "
             f"(95% Block CI: `[{_fmt_num(hci.get('ci_low'), digits=4)}, {_fmt_num(hci.get('ci_high'), digits=4)}]`, "
-            f"ESS: `{_fmt_num(hci.get('effective_sample_size'), digits=1)}`)",
+            f"ESS: `{_fmt_num(ho_ess, digits=1)}`)",
             f"- **Balanced Accuracy / Log Loss / Brier:** "
-            f"`{_fmt_num(hm.get('balanced_acc'), digits=4)}` / "
+            f"`{_fmt_num(ho_bal, digits=4)}` / "
             f"`{_fmt_num(hm.get('log_loss'), digits=4)}` / "
             f"`{_fmt_num(hm.get('brier_score'), digits=4)}`",
         ])
