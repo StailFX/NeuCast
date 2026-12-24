@@ -29,7 +29,6 @@ import os
 import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
 
 logger = logging.getLogger(__name__)
 
@@ -65,12 +64,49 @@ def _build_minute_features(
     return X, meta
 
 
-def _fetch_metrics_json(weights_dir: Path, symbol: str) -> dict | None:
-    p = weights_dir / f"{symbol.lower()}_1m_metrics.json"
+def _fetch_metrics_json(
+    weights_dir: Path,
+    symbol: str,
+    *,
+    bar_minutes: int = 1,
+) -> dict | None:
+    """Load metrics for ``(symbol, bar_minutes)``, preferring verified NC-007
+    immutable bundles (``<stem>.active.json``) over legacy flat files."""
+    from app.highfreq.model_manifest import (
+        BundleValidationError,
+        active_pointer_path_for,
+        resolve_active_bundle,
+    )
+
+    weights_path = weights_dir / f"{symbol.lower()}_{bar_minutes}m.cbm"
+    ptr_path = active_pointer_path_for(weights_path)
+    if ptr_path.exists() or ptr_path.is_symlink():
+        try:
+            bundle = resolve_active_bundle(weights_path)
+            if bundle is not None:
+                return dict(bundle.metrics)
+        except BundleValidationError as exc:
+            logger.warning(
+                "active NC-007 bundle invalid for %s (%s): %s — refusing stale flat metrics",
+                symbol,
+                ptr_path,
+                exc,
+            )
+            return None
+
+    p = weights_dir / f"{symbol.lower()}_{bar_minutes}m_metrics.json"
     if not p.exists():
         return None
     try:
-        return json.loads(p.read_text())
+        parsed = json.loads(p.read_text(encoding="utf-8"))
+        if not isinstance(parsed, dict):
+            logger.warning(
+                "metrics.json for %s is not a JSON object (got %s)",
+                symbol,
+                type(parsed).__name__,
+            )
+            return None
+        return parsed
     except Exception as exc:  # noqa: BLE001
         logger.warning("metrics.json read failed for %s: %s", symbol, exc)
         return None
@@ -128,11 +164,22 @@ def main(argv: list[str] | None = None) -> int:
     )
     from app.highfreq.trainer import load_seconds
 
+    from app.highfreq.model_manifest import active_pointer_path_for
+
     sym = args.symbol.upper()
     root = Path(args.root)
     weights_dir = root / "weights" / "highfreq"
 
-    metrics = _fetch_metrics_json(weights_dir, sym) or {}
+    ptr_path = active_pointer_path_for(weights_dir / f"{sym.lower()}_1m.cbm")
+    fetched_metrics = _fetch_metrics_json(weights_dir, sym)
+    if fetched_metrics is None and (ptr_path.exists() or ptr_path.is_symlink()):
+        logger.error(
+            "active NC-007 bundle pointer exists at %s but could not be verified — "
+            "failing closed instead of running drift check with default metadata",
+            ptr_path,
+        )
+        return 2
+    metrics = fetched_metrics or {}
     feature_set = metrics.get("feature_set", "microstructure")
     bar_minutes = int(metrics.get("bar_minutes", 1))
     cutoff_iso = metrics.get("holdout_cutoff_iso")

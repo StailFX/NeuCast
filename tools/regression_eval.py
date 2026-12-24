@@ -226,6 +226,58 @@ def _threshold_slice(
 
 # ───────────────────────── walk-forward CV ─────────────────────────
 
+def prepare_regression_dataset(
+    df_secs: pd.DataFrame,
+    *,
+    bar_minutes: int = 1,
+    horizon: int = 1,
+    neutral_band_bps: float = 2.0,
+    minute_df: pd.DataFrame | None = None,
+) -> tuple[pd.DataFrame, pd.Series, pd.DataFrame]:
+    """Build causal regression features BEFORE target filtering (NC-013).
+
+    Computes ``build_features`` on the full continuous aggregated bar grid,
+    matches targets at exact bar timestamps with ``bar_minutes=bar_minutes``
+    and ``label_end``, and only THEN filters out unobservable / neutral bars.
+    Returns ``(X, y_return_bps, meta)``.
+    """
+    from app.highfreq.feature_pipeline import (
+        FEATURE_COLUMNS,
+        aggregate_to_minute,
+        build_features,
+        select_supervised_rows,
+    )
+
+    if isinstance(bar_minutes, bool) or not isinstance(bar_minutes, int) or bar_minutes < 1:
+        raise ValueError(f"bar_minutes must be a positive integer, got {bar_minutes!r}")
+    if isinstance(horizon, bool) or not isinstance(horizon, int) or horizon < 1:
+        raise ValueError(f"horizon must be a positive integer, got {horizon!r}")
+    bm = bar_minutes
+    bars = minute_df if minute_df is not None else aggregate_to_minute(df_secs, bar_minutes=bm)
+    if bars.empty:
+        return (
+            pd.DataFrame(columns=FEATURE_COLUMNS),
+            pd.Series(dtype=float),
+            pd.DataFrame(),
+        )
+    feats_full = build_features(bars)[FEATURE_COLUMNS]
+    X, _y_dir, meta = select_supervised_rows(
+        bars,
+        feats_full,
+        horizon=horizon,
+        neutral_band_bps=neutral_band_bps,
+        bar_minutes=bm,
+    )
+    if X.empty:
+        return (
+            pd.DataFrame(columns=FEATURE_COLUMNS),
+            pd.Series(dtype=float),
+            meta,
+        )
+    y_reg = meta["return_bps"].astype(float).reset_index(drop=True)
+    return X.reset_index(drop=True), y_reg, meta.reset_index(drop=True)
+
+
 def evaluate_one_regression(
     df_secs: pd.DataFrame,
     *,
@@ -246,45 +298,48 @@ def evaluate_one_regression(
     """Walk-forward CV with CatBoostRegressor on continuous return_bps.
 
     Mirrors ``tools.multi_horizon_eval.evaluate_one_horizon`` for the
-    classifier path so results are directly comparable: same data, same
-    bar size, same neutral-band drop, same fold geometry.
+    classifier path so results are directly comparable: same causal feature
+    construction BEFORE target filtering, exact ``bar_minutes`` timestamp
+    targets, and ``label_end``-purged walk-forward fold geometry.
     """
-    from app.highfreq.feature_pipeline import (
-        FEATURE_COLUMNS,
-        aggregate_to_minute,
-        build_features,
-        build_target,
-    )
+    from app.highfreq.feature_pipeline import aggregate_to_minute
+    from app.highfreq.trainer import resolve_label_end
 
-    n_seconds_loaded = int(len(df_secs))
+    if isinstance(bar_minutes, bool) or not isinstance(bar_minutes, int) or bar_minutes < 1:
+        raise ValueError(f"bar_minutes must be a positive integer, got {bar_minutes!r}")
+    if isinstance(initial_train_bars, bool) or not isinstance(initial_train_bars, int) or initial_train_bars < 1:
+        raise ValueError(f"initial_train_bars must be >= 1, got {initial_train_bars!r}")
+    if isinstance(test_fold_bars, bool) or not isinstance(test_fold_bars, int) or test_fold_bars < 1:
+        raise ValueError(f"test_fold_bars must be >= 1, got {test_fold_bars!r}")
+    if isinstance(step_bars, bool) or not isinstance(step_bars, int) or step_bars < 1:
+        raise ValueError(f"step_bars must be >= 1, got {step_bars!r}")
+    if isinstance(embargo_bars, bool) or not isinstance(embargo_bars, int) or embargo_bars < 0:
+        raise ValueError(f"embargo_bars must be >= 0, got {embargo_bars!r}")
 
-    minute_df = aggregate_to_minute(df_secs, bar_minutes=bar_minutes)
+    bm = bar_minutes
+    sym_upper = str(symbol).strip().upper()
+    if "symbol" in df_secs.columns:
+        sym_series = df_secs["symbol"].astype(str).str.strip().str.upper()
+        df_sym = df_secs.loc[sym_series == sym_upper].copy()
+    else:
+        df_sym = df_secs
+
+    n_seconds_loaded = int(len(df_sym))
+    minute_df = aggregate_to_minute(df_sym, bar_minutes=bm)
     n_bars_agg = int(len(minute_df))
 
-    targeted = build_target(minute_df, horizon=1, neutral_band_bps=neutral_band_bps)
-    if targeted.empty:
-        return RegressionEvalRow(
-            symbol=symbol, bar_minutes=bar_minutes,
-            n_seconds_loaded=n_seconds_loaded,
-            n_bars_after_aggregation=n_bars_agg,
-            n_bars_kept=0, n_folds=0, n_predictions=0,
-            mae_bps=None, rmse_bps=None, r2=None,
-            ic_pearson=None, ic_spearman=None,
-            sign_accuracy=None,
-            thresholds=[],
-        )
-
-    # Drop unobservable bars + neutral-band bars (matches classifier).
-    keep_mask = (targeted["y"] != -1) & (~targeted["in_neutral_band"])
-    targeted = targeted.loc[keep_mask].reset_index(drop=True)
-    X = build_features(targeted)[FEATURE_COLUMNS]
-    # Continuous target — return_bps in basis points.
-    y = targeted["return_bps"].astype(float)
+    X, y, meta = prepare_regression_dataset(
+        df_sym,
+        bar_minutes=bm,
+        horizon=1,
+        neutral_band_bps=neutral_band_bps,
+        minute_df=minute_df,
+    )
     n_bars_kept = int(len(X))
 
     if n_bars_kept < initial_train_bars + test_fold_bars:
         return RegressionEvalRow(
-            symbol=symbol, bar_minutes=bar_minutes,
+            symbol=symbol, bar_minutes=bm,
             n_seconds_loaded=n_seconds_loaded,
             n_bars_after_aggregation=n_bars_agg,
             n_bars_kept=n_bars_kept, n_folds=0, n_predictions=0,
@@ -299,14 +354,21 @@ def evaluate_one_regression(
     except ImportError:
         raise RuntimeError("catboost required: pip install catboost")
 
+    minutes_utc = pd.to_datetime(meta["minute"], utc=True)
+    label_ends = resolve_label_end(meta, horizon=1, bar_minutes=bm)
+
     pooled_y_true: list[float] = []
     pooled_y_pred: list[float] = []
     n_folds = 0
     train_end = initial_train_bars
     while train_end + test_fold_bars <= n_bars_kept:
-        train_eff_end = max(0, train_end - max(0, embargo_bars))
-        X_tr = X.iloc[:train_eff_end].to_numpy()
-        y_tr = y.iloc[:train_eff_end].to_numpy()
+        test_start_ts = minutes_utc.iloc[train_end]
+        embargo_end = max(0, train_end - max(0, embargo_bars))
+        # Strict label_end purging: only admit training rows whose target
+        # observation window has fully closed on or before test_start_ts.
+        purged_mask = (label_ends.iloc[:embargo_end] <= test_start_ts).to_numpy()
+        X_tr = X.iloc[:embargo_end].loc[purged_mask].to_numpy()
+        y_tr = y.iloc[:embargo_end].loc[purged_mask].to_numpy()
         X_te = X.iloc[train_end:train_end + test_fold_bars].to_numpy()
         y_te = y.iloc[train_end:train_end + test_fold_bars].to_numpy()
         if len(X_tr) < 100:

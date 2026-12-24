@@ -802,7 +802,66 @@ def get_forecast(
             },
         )
 
-    prob_up = predictor.predict(feature_row)
+    def _conformal_block(
+        prob: float,
+        *,
+        alpha: float,
+        q_val: float | None,
+        scale: str | None,
+    ) -> dict[str, Any] | None:
+        if q_val is None or isinstance(q_val, bool):
+            return None
+        try:
+            q_f = float(q_val)
+            p_f = float(prob)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        if not (math.isfinite(q_f) and 0.0 <= q_f <= 1.0 and math.isfinite(p_f) and 0.0 <= p_f <= 1.0):
+            return None
+        return {
+            "alpha": float(alpha),
+            "low": max(0.0, p_f - q_f),
+            "high": min(1.0, p_f + q_f),
+            "halfwidth": q_f,
+            "probability_scale": scale,
+        }
+
+    # Atomic snapshot for real LivePredictor prevents torn reads between
+    # predict(), status(), probability_scale, and conformal quantiles during
+    # a concurrent hot-reload (NC-013). Stub/mock predictors fall back cleanly.
+    if type(predictor) is LivePredictor:
+        prob_up, status, conf_scale, q_90, q_95 = predictor.predict_with_snapshot(
+            feature_row,
+        )
+    else:
+        prob_up = predictor.predict(feature_row)
+        status = predictor.status()
+        conf_scale = None
+        q_90 = None
+        q_95 = None
+        if prob_up is not None:
+            try:
+                raw_scale = (
+                    predictor.conformal_probability_scale()
+                    if hasattr(predictor, "conformal_probability_scale")
+                    else None
+                )
+                conf_scale = (
+                    raw_scale
+                    if isinstance(raw_scale, str) and raw_scale in ("calibrated", "raw")
+                    else None
+                )
+                q_90_raw = predictor.conformal_quantile(alpha=0.10)
+                q_95_raw = predictor.conformal_quantile(alpha=0.05)
+                if isinstance(q_90_raw, (int, float)) and not isinstance(q_90_raw, bool):
+                    q_90 = float(q_90_raw)
+                if isinstance(q_95_raw, (int, float)) and not isinstance(q_95_raw, bool):
+                    q_95 = float(q_95_raw)
+            except Exception:  # noqa: BLE001
+                conf_scale = None
+                q_90 = None
+                q_95 = None
+
     if prob_up is None:
         return JSONResponse(
             status_code=503,
@@ -826,33 +885,10 @@ def get_forecast(
     else:
         signal = "neutral"
 
-    # Conformal prediction interval (T.17.b) — wraps prob_up with a
-    # 90 %-coverage band ``[max(0, p - q), min(1, p + q)]`` where q is
-    # the split-conformal nonconformity quantile from training. The
-    # UI shows this as "0.62 ± [0.55, 0.69]" so reviewers see the
-    # uncertainty alongside the point estimate.
-    conformal_90: dict[str, Any] | None = None
-    conformal_95: dict[str, Any] | None = None
-    try:
-        ci_90 = predictor.conformal_interval(float(prob_up), alpha=0.10)
-        if ci_90 is not None:
-            conformal_90 = {
-                "alpha": 0.10,
-                "low": float(ci_90[0]),
-                "high": float(ci_90[1]),
-                "halfwidth": float(predictor.conformal_quantile(alpha=0.10) or 0.0),
-            }
-        ci_95 = predictor.conformal_interval(float(prob_up), alpha=0.05)
-        if ci_95 is not None:
-            conformal_95 = {
-                "alpha": 0.05,
-                "low": float(ci_95[0]),
-                "high": float(ci_95[1]),
-                "halfwidth": float(predictor.conformal_quantile(alpha=0.05) or 0.0),
-            }
-    except Exception:  # noqa: BLE001
-        # Conformal is best-effort — never fail the forecast over it.
-        conformal_90 = conformal_95 = None
+    # Conformal prediction interval (T.17.b / NC-013) — derived from a single
+    # validated quantile q per α so [low, high] and halfwidth can never tear.
+    conformal_90 = _conformal_block(float(prob_up), alpha=0.10, q_val=q_90, scale=conf_scale)
+    conformal_95 = _conformal_block(float(prob_up), alpha=0.05, q_val=q_95, scale=conf_scale)
 
     bar_open_ts = feature_row.attrs.get("bar_open_ts")
     bar_close_ts = feature_row.attrs.get("bar_close_ts")
@@ -867,6 +903,8 @@ def get_forecast(
             "prob_up": float(prob_up),
             "signal": signal,
             "calibrated": bool(status.is_calibrated),
+            "statistically_eligible": bool(status.is_calibrated),
+            "probability_calibrated": bool(getattr(status, "probability_calibrated", False)),
             "conformal_90": conformal_90,
             "conformal_95": conformal_95,
             "model": status.to_dict(),
@@ -959,7 +997,14 @@ def _predict_for_horizon(
     if feature_row is None:
         return None, status_dict
 
-    prob = predictor.predict(feature_row)
+    if type(predictor) is LivePredictor:
+        prob, refreshed_status, _scale, _q10, _q05 = predictor.predict_with_snapshot(
+            feature_row,
+        )
+        status_dict = refreshed_status.to_dict()
+    else:
+        prob = predictor.predict(feature_row)
+        status_dict = predictor.status().to_dict()
     if prob is None:
         return None, status_dict
     return float(prob), status_dict

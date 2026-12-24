@@ -41,12 +41,10 @@ from __future__ import annotations
 import argparse
 import json
 import logging
-import math
 import os
 import sys
 import time
 from dataclasses import asdict, dataclass, field
-from typing import Any
 
 import numpy as np
 import pandas as pd
@@ -113,76 +111,21 @@ def build_futures_basis_features(
 ) -> pd.DataFrame:
     """Aggregate futures seconds → bars → join onto spot bars by minute.
 
-    Returns a DataFrame indexed positionally on ``spot_minute_df``'s
-    rows, with the 5 futures-basis features. Rows where futures data
-    is missing get zero-filled (model still trains).
+    Delegates directly to the canonical hardened
+    :func:`app.highfreq.feature_pipeline_microstructure_v3.build_futures_basis_block`
+    (NC-005A / NC-011 / NC-013) so A/B experiments inherit exact symbol-grouped
+    ``basis_change_bps``, single futures gap safety, intra-bar ``mark_price``
+    sanitization, and unsorted spot bar handling.
     """
-    from app.highfreq.feature_pipeline import aggregate_to_minute
-
-    if futures_seconds_df.empty:
-        return pd.DataFrame(
-            0.0,
-            index=range(len(spot_minute_df)),
-            columns=FUTURES_BASIS_FEATURE_COLUMNS,
-        )
-
-    # Aggregate futures seconds → bars (same minute floor as spot).
-    fut_min = aggregate_to_minute(futures_seconds_df, bar_minutes=bar_minutes)
-    if fut_min.empty:
-        return pd.DataFrame(
-            0.0,
-            index=range(len(spot_minute_df)),
-            columns=FUTURES_BASIS_FEATURE_COLUMNS,
-        )
-
-    # Compute per-minute funding & mark_price (mean across the bar's seconds).
-    fut_extra = futures_seconds_df.copy()
-    fut_extra["minute"] = fut_extra["ts"].dt.floor(f"{bar_minutes}min")
-    extra_agg = fut_extra.groupby(["symbol", "minute"]).agg(
-        funding_rate_mean=("funding_rate", "mean"),
-        mark_price_mean=("mark_price", "mean"),
-    ).reset_index()
-    fut_min = fut_min.merge(extra_agg, on=["symbol", "minute"], how="left")
-
-    # Spot bars: use microprice_close as the spot reference price.
-    spot = spot_minute_df[["minute", "symbol", "microprice_close"]].rename(
-        columns={"microprice_close": "spot_microprice_close"},
+    from app.highfreq.feature_pipeline_microstructure_v3 import (
+        build_futures_basis_block,
     )
-    fut = fut_min[["minute", "symbol", "microprice_close", "ofi_sum",
-                   "funding_rate_mean", "mark_price_mean"]].rename(
-        columns={"microprice_close": "fut_microprice_close",
-                 "ofi_sum": "fut_ofi_sum"},
-    )
-    joined = spot.merge(fut, on=["minute", "symbol"], how="left")
 
-    # Spot OFI sum is the raw column we need to compute ofi_diff. Pull it.
-    spot_ofi = spot_minute_df[["minute", "symbol", "ofi_sum"]].rename(
-        columns={"ofi_sum": "spot_ofi_sum"},
-    )
-    joined = joined.merge(spot_ofi, on=["minute", "symbol"], how="left")
-
-    # Compute the 5 features.
-    spot_close = joined["spot_microprice_close"].astype(float).replace(0, np.nan)
-    fut_close = joined["fut_microprice_close"].astype(float)
-    mark = joined["mark_price_mean"].astype(float)
-
-    basis_bps = ((fut_close - spot_close) / spot_close * 1e4).fillna(0.0)
-    basis_change = basis_bps.diff().fillna(0.0)
-    ofi_diff = (joined["fut_ofi_sum"].astype(float).fillna(0.0)
-                - joined["spot_ofi_sum"].astype(float).fillna(0.0))
-    funding_bps = (joined["funding_rate_mean"].astype(float) * 1e4).fillna(0.0)
-    mark_premium_bps = ((mark - spot_close) / spot_close * 1e4).fillna(0.0)
-
-    out = pd.DataFrame({
-        "basis_bps_close": basis_bps.astype(float).values,
-        "basis_change_bps": basis_change.astype(float).values,
-        "ofi_diff_sum": ofi_diff.astype(float).values,
-        "funding_bps_mean": funding_bps.astype(float).values,
-        "mark_premium_bps_close": mark_premium_bps.astype(float).values,
-    })
-    out = out.replace([np.inf, -np.inf], 0.0).fillna(0.0)
-    out.index = range(len(spot_minute_df))
-    return out
+    return build_futures_basis_block(
+        spot_minute_df,
+        futures_seconds_df,
+        bar_minutes=bar_minutes,
+    )[FUTURES_BASIS_FEATURE_COLUMNS]
 
 
 def run_ab(database_url: str, *, symbol: str, since_hours: float,
@@ -236,7 +179,9 @@ def run_ab(database_url: str, *, symbol: str, since_hours: float,
     # need a matching mask to align futures features with X_base.
     # `meta` carries `minute` for every X_base row, so re-join futures
     # features by minute on `meta`.
-    fut_feats = build_futures_basis_features(spot_min_df, fut_secs)
+    fut_feats = build_futures_basis_features(
+        spot_min_df, fut_secs, bar_minutes=cfg.bar_minutes,
+    )
     # fut_feats is keyed by spot_min_df row index; align via merge on minute.
     fut_feats["_minute"] = pd.to_datetime(spot_min_df["minute"], utc=True).reset_index(drop=True)
     fut_aligned = (

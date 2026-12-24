@@ -151,6 +151,12 @@ class PredictorStatus:
     metrics_age_seconds: float | None # since metrics-file mtime
     n_features_expected: int          # len(FEATURE_COLUMNS) for sanity
     model_id: str | None = None       # stable content-addressed release id (F12)
+    #: Explicit probability-calibration flag (True iff Platt/isotonic calibrator
+    #: is actively loaded) — distinct from legacy ``is_calibrated`` which reflects
+    #: the statistical CI eligibility gate (NC-013).
+    probability_calibrated: bool = False
+    #: Explicit alias for the statistical CI eligibility gate (``dir_acc_ci_low > threshold``).
+    statistically_eligible: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -418,18 +424,29 @@ class LivePredictor:
                 return raw_id.strip()
         return self._legacy_model_id
 
-    def conformal_quantile(self, alpha: float = 0.10) -> float | None:
-        """Read the split-conformal nonconformity quantile from
-        ``metrics.json`` for the requested coverage level.
+    def _conformal_scale_for(
+        self, metrics: dict[str, Any] | None, calibrator: Any | None,
+    ) -> str | None:
+        if metrics is None:
+            return None
+        declared = metrics.get("conformal_probability_scale")
+        is_cal = calibrator is not None
+        if declared is None:
+            return None if is_cal else "raw"
+        if declared == "calibrated":
+            return "calibrated" if is_cal else None
+        if declared == "raw":
+            return "raw" if not is_cal else None
+        return None
 
-        ``alpha`` ∈ {0.05, 0.10}. Returns ``None`` when the model was
-        trained before T.17.b landed (metrics.json missing the field)
-        or when no folds were available at training time. Predictor
-        callers wrap with ``conformal_interval(prob_up, alpha)`` to
-        get a usable [low, high] interval.
-        """
-        self._maybe_reload_metrics()
-        if self._metrics is None:
+    @staticmethod
+    def _extract_conformal_quantile(
+        metrics: dict[str, Any] | None,
+        scale: str | None,
+        *,
+        alpha: float,
+    ) -> float | None:
+        if scale is None or metrics is None or isinstance(alpha, bool):
             return None
         if alpha == 0.10:
             key = "conformal_q_alpha_0_10"
@@ -437,26 +454,161 @@ class LivePredictor:
             key = "conformal_q_alpha_0_05"
         else:
             return None
-        v = self._metrics.get(key)
-        if v is None:
+        v = metrics.get(key)
+        if v is None or isinstance(v, (bool, np.bool_)):
             return None
         try:
-            return float(v)
-        except (TypeError, ValueError):
+            q = float(v)
+        except (TypeError, ValueError, OverflowError):
             return None
+        if not np.isfinite(q) or q < 0.0 or q > 1.0:
+            return None
+        return q
+
+    def predict_with_snapshot(
+        self,
+        features_row: pd.Series | dict[str, float] | np.ndarray,
+        *,
+        now: float | None = None,
+    ) -> tuple[float | None, PredictorStatus, str | None, float | None, float | None]:
+        """Run inference and capture ``(prob_up, status, conformal_scale, q_10, q_05)``
+        from one lock-consistent model/calibrator/metrics snapshot (NC-013).
+
+        Eliminates torn reads if a hot-reload swaps bundles concurrently between
+        ``predict()``, ``status()``, and ``conformal_quantile()``.
+        """
+        self._maybe_reload_model()
+        self._maybe_reload_metrics()
+        with self._reload_lock:
+            model = self._model
+            calibrator = self._calibrator
+            metrics = dict(self._metrics) if self._metrics is not None else None
+            active_id = self._active_model_id
+            legacy_id = self._legacy_model_id
+            active_cols = (
+                list(self._active_feature_columns)
+                if self._active_feature_columns is not None
+                else None
+            )
+            w_mtime = self._weights_mtime
+            m_mtime = self._metrics_mtime
+
+        ts = time.time() if now is None else now
+        weights_age = max(0.0, ts - w_mtime) if w_mtime is not None else None
+        metrics_age = max(0.0, ts - m_mtime) if m_mtime is not None else None
+        dir_acc_mean = _maybe_float(metrics.get("dir_acc_mean")) if metrics else None
+        dir_acc_ci_low = _maybe_float(metrics.get("dir_acc_ci_low")) if metrics else None
+        dir_acc_p_value = _maybe_float(metrics.get("dir_acc_p_value")) if metrics else None
+        stat_eligible = bool(
+            dir_acc_ci_low is not None
+            and math.isfinite(dir_acc_ci_low)
+            and dir_acc_ci_low > CALIBRATED_DIR_ACC_THRESHOLD
+        )
+
+        if active_cols is not None:
+            cols = active_cols
+        else:
+            cols = self._expected_feature_columns()
+
+        if model is None:
+            model_id = None
+        elif active_id is not None:
+            model_id = active_id
+        elif metrics is not None and isinstance(metrics.get("model_id"), str) and metrics["model_id"].strip():
+            model_id = metrics["model_id"].strip()
+        else:
+            model_id = legacy_id
+
+        status = PredictorStatus(
+            has_model=model is not None,
+            model_path=str(self.weights_path),
+            model_age_seconds=weights_age,
+            is_calibrated=stat_eligible,
+            dir_acc_mean=dir_acc_mean,
+            dir_acc_ci_low=dir_acc_ci_low,
+            dir_acc_p_value=dir_acc_p_value,
+            metrics_age_seconds=metrics_age,
+            n_features_expected=len(cols),
+            model_id=model_id,
+            probability_calibrated=calibrator is not None,
+            statistically_eligible=stat_eligible,
+        )
+        conf_scale = self._conformal_scale_for(metrics, calibrator)
+        q_10 = self._extract_conformal_quantile(metrics, conf_scale, alpha=0.10)
+        q_05 = self._extract_conformal_quantile(metrics, conf_scale, alpha=0.05)
+
+        if model is None:
+            return None, status, conf_scale, q_10, q_05
+
+        x = self._prepare_features_with_cols(features_row, cols)
+        proba = model.predict_proba(x.reshape(1, -1))
+        if proba.ndim == 2 and proba.shape[1] >= 2:
+            raw_p = float(proba[0, 1])
+        else:
+            raw_p = float(np.asarray(proba).ravel()[-1])
+
+        if calibrator is not None:
+            from app.highfreq.calibration import apply_calibrator
+            cal_arr = apply_calibrator(calibrator, raw_p)
+            prob_up = float(cal_arr[0])
+        else:
+            prob_up = raw_p
+
+        return prob_up, status, conf_scale, q_10, q_05
+
+    def conformal_probability_scale(self) -> str | None:
+        """Return the active conformal probability scale (``"calibrated"`` or
+        ``"raw"``) if metrics and currently loaded calibrator agree, else ``None``.
+
+        Triggers model/calibrator reload before reading metrics so both bundle
+        mode and legacy flat-file mode compare metrics against the synced
+        on-disk calibrator (avoiding cold-start and hot-reload scale leaks).
+        """
+        self._maybe_reload_model()
+        self._maybe_reload_metrics()
+        with self._reload_lock:
+            metrics = self._metrics
+            calibrator = self._calibrator
+        return self._conformal_scale_for(metrics, calibrator)
+
+    def conformal_quantile(self, alpha: float = 0.10) -> float | None:
+        """Read the split-conformal nonconformity quantile from
+        ``metrics.json`` for the requested coverage level.
+
+        ``alpha`` ∈ {0.05, 0.10}. Returns ``None`` when the model was
+        trained before T.17.b landed (metrics.json missing the field),
+        when no folds were available at training time, when the stored
+        conformal probability scale disagrees with whether a calibrator
+        is loaded, or when the quantile is invalid.
+        """
+        self._maybe_reload_model()
+        self._maybe_reload_metrics()
+        with self._reload_lock:
+            metrics = self._metrics
+            calibrator = self._calibrator
+        scale = self._conformal_scale_for(metrics, calibrator)
+        return self._extract_conformal_quantile(metrics, scale, alpha=alpha)
 
     def conformal_interval(
         self, prob_up: float, *, alpha: float = 0.10,
     ) -> tuple[float, float] | None:
         """Wrap ``prob_up`` with a 1-α-coverage prediction interval
         ``[max(0, prob - q), min(1, prob + q)]`` using the model's
-        stored conformal quantile. Returns ``None`` if no quantile
-        was recorded (legacy model).
+        stored conformal quantile. Returns ``None`` if no scale-consistent
+        quantile was recorded or ``prob_up`` is non-finite or outside ``[0, 1]``.
         """
+        if isinstance(prob_up, (bool, np.bool_)):
+            return None
+        try:
+            p = float(prob_up)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        if not np.isfinite(p) or p < 0.0 or p > 1.0:
+            return None
         q = self.conformal_quantile(alpha=alpha)
         if q is None:
             return None
-        return (max(0.0, prob_up - q), min(1.0, prob_up + q))
+        return (max(0.0, p - q), min(1.0, p + q))
 
     def status(self, now: float | None = None) -> PredictorStatus:
         """JSON-friendly snapshot for the forecast endpoint / UI."""
@@ -484,11 +636,12 @@ class LivePredictor:
             # None → UI shows "—").
             dir_acc_p_value = _maybe_float(self._metrics.get("dir_acc_p_value"))
 
+        stat_eligible = self.is_calibrated()
         return PredictorStatus(
             has_model=self._model is not None,
             model_path=str(self.weights_path),
             model_age_seconds=weights_age,
-            is_calibrated=self.is_calibrated(),
+            is_calibrated=stat_eligible,
             dir_acc_mean=dir_acc_mean,
             dir_acc_ci_low=dir_acc_ci_low,
             dir_acc_p_value=dir_acc_p_value,
@@ -498,6 +651,8 @@ class LivePredictor:
             # not the legacy microstructure 18.
             n_features_expected=len(self._expected_feature_columns()),
             model_id=self.model_id(),
+            probability_calibrated=self._calibrator is not None,
+            statistically_eligible=stat_eligible,
         )
 
     # ──────────────────────────────────────────────────────────────────
@@ -559,6 +714,14 @@ class LivePredictor:
         list (5m+ models). Re-resolved on every call so a hot-reloaded
         model can swap pipelines without process restart.
         """
+        cols = self._expected_feature_columns()
+        return self._prepare_features_with_cols(features_row, cols)
+
+    def _prepare_features_with_cols(
+        self,
+        features_row: pd.Series | dict[str, float] | np.ndarray,
+        cols: list[str],
+    ) -> np.ndarray:
         def _coerce_value(val: Any) -> float:
             if val is None or val is pd.NA or val is pd.NaT:
                 return float("nan")
@@ -571,7 +734,6 @@ class LivePredictor:
                     f"non-numeric feature value {val!r} ({self.feature_set()})"
                 ) from exc
 
-        cols = self._expected_feature_columns()
         if isinstance(features_row, pd.Series):
             if features_row.index.has_duplicates:
                 raise ValueError(
