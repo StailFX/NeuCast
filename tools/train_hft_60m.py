@@ -17,7 +17,8 @@ Pipeline per symbol
    ``tools.binance_klines_download --interval 1h --years 3``. Output:
    ``data/historical/{symbol}_1h_klines.parquet``.
 2. **Pretrain** CatBoost via ``app.highfreq.pretrain`` with
-   ``--bar-minutes 60 --horizon 60``. Output:
+   ``--bar-minutes 60 --horizon 1`` (1 bar of 60 minutes = 60-minute / 1-hour
+   forecast horizon). Output:
    ``weights/highfreq/{symbol_lower}_60m.cbm``
    ``weights/highfreq/{symbol_lower}_60m_metrics.json``
 3. **Validate** the .cbm loads cleanly with ``CatBoostClassifier.load_model``.
@@ -51,7 +52,7 @@ import logging
 import subprocess
 import sys
 import time
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 logger = logging.getLogger("train_hft_60m")
@@ -96,6 +97,36 @@ def _download_klines(
     return parquet
 
 
+def build_pretrain_60m_cmd(
+    symbol: str,
+    parquet: Path,
+    weights_dir: Path,
+    *,
+    python_exe: str = sys.executable,
+) -> list[str]:
+    """Construct the canonical ``app.highfreq.pretrain`` invocation for 1h bars.
+
+    On 60-minute bars, ``--horizon`` is measured in **bars**, so a 60-minute
+    (1-hour) target requires ``--bar-minutes 60 --horizon 1`` (NOT ``--horizon 60``,
+    which predicted 60 hours ahead).
+    """
+    if not isinstance(symbol, str) or not symbol.strip():
+        raise ValueError(f"symbol must be a non-empty string, got {symbol!r}")
+    clean_sym = symbol.strip()
+    sym_l = clean_sym.lower()
+    cbm_out = weights_dir / f"{sym_l}_60m.cbm"
+    json_out = weights_dir / f"{sym_l}_60m_metrics.json"
+    return [
+        python_exe, "-m", "app.highfreq.pretrain",
+        "--data", str(parquet),
+        "--symbol", clean_sym.upper(),
+        "--out", str(cbm_out),
+        "--report", str(json_out),
+        "--bar-minutes", "60",
+        "--horizon", "1",
+    ]
+
+
 def _pretrain_60m(
     symbol: str, parquet: Path, weights_dir: Path,
 ) -> dict:
@@ -105,20 +136,13 @@ def _pretrain_60m(
       ``{symbol_lower}_60m.cbm`` + ``{symbol_lower}_60m_metrics.json``
     so they slot straight into Tokyo's weights/highfreq/ directory.
     """
-    sym_l = symbol.lower()
+    clean_sym = symbol.strip()
+    sym_l = clean_sym.lower()
     cbm_out = weights_dir / f"{sym_l}_60m.cbm"
     json_out = weights_dir / f"{sym_l}_60m_metrics.json"
 
     t0 = time.monotonic()
-    rc = _run_subprocess([
-        sys.executable, "-m", "app.highfreq.pretrain",
-        "--data", str(parquet),
-        "--symbol", symbol,
-        "--out", str(cbm_out),
-        "--report", str(json_out),
-        "--bar-minutes", "60",
-        "--horizon", "60",
-    ])
+    rc = _run_subprocess(build_pretrain_60m_cmd(clean_sym, parquet, weights_dir))
     elapsed = time.monotonic() - t0
 
     result = {
@@ -231,7 +255,7 @@ def main(argv: list[str] | None = None) -> int:
 
     # ── Final summary ──
     summary = {
-        "generated_at": datetime.utcnow().isoformat() + "Z",
+        "generated_at": datetime.now(tz=timezone.utc).isoformat(),
         "symbols": symbols,
         "years_history": args.years,
         "weights_dir": str(weights_dir),

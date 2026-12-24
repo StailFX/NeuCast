@@ -129,6 +129,9 @@ def build_futures_basis_block(
         return _zero_filled_futures_block(n)
 
     # Per-minute funding & mark_price (mean across unique 1s buckets).
+    # Sanitize per-second mark_price (> 0 & finite) and funding_rate (finite)
+    # BEFORE grouping so a single bad tick inside a 60s bar cannot poison the
+    # minute mean (NC-011 B6).
     fut_extra = futures_seconds_df.copy()
     fut_extra["ts"] = _to_utc_datetime(fut_extra["ts"])
     fut_extra = fut_extra.dropna(subset=["ts"]).sort_values("ts", kind="mergesort")
@@ -137,46 +140,69 @@ def build_futures_basis_block(
         subset=["symbol", "_ts_sec"], keep="last",
     ).drop(columns=["_ts_sec"])
     fut_extra["minute"] = fut_extra["ts"].dt.floor(f"{int(bar_minutes)}min")
+    mp_sec = pd.to_numeric(fut_extra["mark_price"], errors="coerce").astype(float)
+    fut_extra["mark_price"] = mp_sec.where(np.isfinite(mp_sec) & (mp_sec > 0.0), np.nan)
+    fr_sec = pd.to_numeric(fut_extra["funding_rate"], errors="coerce").astype(float)
+    fut_extra["funding_rate"] = fr_sec.where(np.isfinite(fr_sec), np.nan)
     extra_agg = fut_extra.groupby(["symbol", "minute"]).agg(
         funding_rate_mean=("funding_rate", "mean"),
         mark_price_mean=("mark_price", "mean"),
     ).reset_index()
     fut_min = fut_min.merge(extra_agg, on=["symbol", "minute"], how="left")
 
-    # Spot side: microprice_close + ofi_sum.
+    # Spot side: coerce minute to UTC datetime & preserve original row order so
+    # basis_change_bps is always computed chronologically per symbol even when
+    # callers pass unsorted spot_minute_df (NC-011 B7).
     spot = spot_minute_df[["minute", "symbol", "microprice_close",
-                           "ofi_sum"]].rename(columns={
+                           "ofi_sum"]].copy().rename(columns={
         "microprice_close": "spot_microprice_close",
         "ofi_sum": "spot_ofi_sum",
     })
+    spot["_orig_pos"] = np.arange(n, dtype=np.int64)
+    spot["minute"] = _to_utc_datetime(spot["minute"])
     fut = fut_min[["minute", "symbol", "microprice_close", "ofi_sum",
-                   "funding_rate_mean", "mark_price_mean"]].rename(
+                   "funding_rate_mean", "mark_price_mean"]].copy().rename(
         columns={
             "microprice_close": "fut_microprice_close",
             "ofi_sum": "fut_ofi_sum",
         },
     )
+    fut["minute"] = _to_utc_datetime(fut["minute"])
     joined = spot.merge(fut, on=["minute", "symbol"], how="left")
+    joined = joined.sort_values(["symbol", "minute", "_orig_pos"], kind="mergesort")
 
-    # Compute the 5 features.
-    spot_close = joined["spot_microprice_close"].astype(float).replace(0, np.nan)
+    # Compute the 5 features without synthesizing artificial spikes on missing
+    # or invalid futures bars (NC-011):
+    # - Non-positive spot/futures/mark prices become NaN before ratio math.
+    # - basis_change is computed via diff() BEFORE fillna(0.0) so a single
+    #   missing futures bar yields 0.0 on BOTH the missing bar and the rebound
+    #   bar instead of a fake (-basis, +basis) shock pair.
+    # - ofi_diff subtracts raw (unfilled) futures & spot OFI sums before
+    #   fillna(0.0) so a missing futures bar yields 0.0 instead of -spot_ofi_sum.
+    spot_close = joined["spot_microprice_close"].astype(float)
+    spot_close = spot_close.where(np.isfinite(spot_close) & (spot_close > 0.0), np.nan)
     fut_close = joined["fut_microprice_close"].astype(float)
+    fut_close = fut_close.where(np.isfinite(fut_close) & (fut_close > 0.0), np.nan)
     mark = joined["mark_price_mean"].astype(float)
+    mark = mark.where(np.isfinite(mark) & (mark > 0.0), np.nan)
 
-    basis_bps = ((fut_close - spot_close) / spot_close * 1e4).fillna(0.0)
-    basis_change = basis_bps.groupby(joined["symbol"], sort=False).diff().fillna(0.0)
-    ofi_diff = (joined["fut_ofi_sum"].astype(float).fillna(0.0)
-                - joined["spot_ofi_sum"].astype(float).fillna(0.0))
+    basis_raw = (fut_close - spot_close) / spot_close * 1e4
+    basis_bps = basis_raw.fillna(0.0)
+    basis_change = basis_raw.groupby(joined["symbol"], sort=False).diff().fillna(0.0)
+    ofi_diff = (
+        joined["fut_ofi_sum"].astype(float) - joined["spot_ofi_sum"].astype(float)
+    ).fillna(0.0)
     funding_bps = (joined["funding_rate_mean"].astype(float) * 1e4).fillna(0.0)
     mark_premium_bps = ((mark - spot_close) / spot_close * 1e4).fillna(0.0)
 
     out = pd.DataFrame({
+        "_orig_pos": joined["_orig_pos"].values,
         "basis_bps_close": basis_bps.astype(float).values,
         "basis_change_bps": basis_change.astype(float).values,
         "ofi_diff_sum": ofi_diff.astype(float).values,
         "funding_bps_mean": funding_bps.astype(float).values,
         "mark_premium_bps_close": mark_premium_bps.astype(float).values,
-    })
+    }).sort_values("_orig_pos", kind="mergesort").drop(columns=["_orig_pos"])
     out = out.replace([np.inf, -np.inf], 0.0).fillna(0.0)
     out.index = range(n)
 

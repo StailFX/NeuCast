@@ -75,6 +75,14 @@ import pandas as pd
 
 logger = logging.getLogger(__name__)
 
+# Explicit source-semantics version (NC-011): distinguishes Binance OHLCV
+# trade-price proxy bars from live L2 orderbook aggregates (highfreq_ofi_1s).
+SOURCE_SEMANTICS_VERSION: str = "binance_klines_ohlc_proxy.v1"
+SOURCE_SEMANTICS_NOTES: str = (
+    "microprice_* are last-trade OHLC proxies; n_updates_sum is Binance n_trades "
+    "(not L2 orderbook frame count); ofi_*, depth_imb_*, spread_bps_* are synthetic zeros."
+)
+
 BINANCE_KLINES_URL = "https://api.binance.com/api/v3/klines"
 
 # Klines column ordering per Binance API docs.
@@ -165,15 +173,18 @@ def klines_to_minute_df(
     for chunk in chunks:
         rows.extend(chunk)
     if not rows:
-        return pd.DataFrame()
+        empty = pd.DataFrame()
+        empty.attrs["source_semantics"] = SOURCE_SEMANTICS_VERSION
+        return empty
 
     df = pd.DataFrame(rows, columns=KLINES_COLUMNS)
-    # Convert numeric columns from strings.
+    # Convert numeric columns explicitly to float64 so multi-chunk Parquet
+    # streaming never fails when one chunk contains integer-formatted strings.
     for col in ("open", "high", "low", "close", "volume",
                 "quote_volume", "taker_buy_base_volume",
                 "taker_buy_quote_volume"):
-        df[col] = pd.to_numeric(df[col])
-    df["n_trades"] = df["n_trades"].astype(int)
+        df[col] = pd.to_numeric(df[col]).astype("float64")
+    df["n_trades"] = df["n_trades"].astype("int64")
 
     # Map to canonical minute-bar schema.
     out = pd.DataFrame()
@@ -206,7 +217,9 @@ def klines_to_minute_df(
     out["spread_bps_last"] = 0.0
     out["spread_bps_max"] = 0.0
     out["seconds_observed"] = 60  # Klines is always a complete bar.
-    return out.sort_values("minute").reset_index(drop=True)
+    result = out.sort_values("minute").reset_index(drop=True)
+    result.attrs["source_semantics"] = SOURCE_SEMANTICS_VERSION
+    return result
 
 
 def stream_klines_to_parquet(
@@ -239,6 +252,10 @@ def stream_klines_to_parquet(
             if df.empty:
                 continue
             table = pa.Table.from_pandas(df, preserve_index=False)
+            meta = dict(table.schema.metadata or {})
+            meta[b"source_semantics"] = SOURCE_SEMANTICS_VERSION.encode("utf-8")
+            meta[b"source_semantics_notes"] = SOURCE_SEMANTICS_NOTES.encode("utf-8")
+            table = table.replace_schema_metadata(meta)
             if writer is None:
                 # First chunk → open writer with the inferred schema.
                 writer = pq.ParquetWriter(str(out_path), table.schema)

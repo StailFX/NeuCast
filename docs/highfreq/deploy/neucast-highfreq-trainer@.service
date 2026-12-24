@@ -16,36 +16,21 @@ Environment=OMP_NUM_THREADS=2
 # --symbol internally; weights/report files are written lowercase to
 # match predictor.weights_path_for_symbol convention.
 #
-# ``--since-hours 93``: use the maximum history we have on disk
-# (ETH/BNB capped at 3.9 days = 93h). Release T.13 (2026-04-30)
-# bumped this from 72h after a grid A/B (tools/grid_search) showed
-# +0.5-1.5pp on conf60 accuracy across all three symbols — more bars
-# tightens fold count + CI without overfitting since we still aren't
-# data-rich enough to overfit on this feature dimensionality. Once
-# we accumulate >7 days of data, bump to 168 (7d) and re-evaluate.
+# Per-symbol ExecStart may be overridden via systemd drop-in under
+# /etc/systemd/system/neucast-highfreq-trainer@{ethusdt,bnbusdt}.service.d/
+# to select ``--feature-set cross_asset`` (BTC stays microstructure).
 #
-# Per-symbol ExecStart is overridden in /etc/systemd/system/
-# neucast-highfreq-trainer@{ethusdt,bnbusdt}.service.d/feature-set.conf
-# to add ``--feature-set cross_asset`` (BTC stays microstructure;
-# A/B showed cross_asset is -0.4pp for BTC since pointing-at-itself
-# yields no extra signal).
+# Production protocol default (Audit F07 / NC-011): 14 days (336h) of history
+# with a 7-day untouched frozen holdout. On a brand-new bootstrap host with
+# < 14 days of history, override explicitly via a systemd drop-in under
+# /etc/systemd/system/neucast-highfreq-trainer@.service.d/bootstrap.conf
+# rather than disabling holdout in the shared repository template.
 ExecStart=/opt/neucast/venv/bin/python -m app.highfreq.trainer \
     --symbol %I \
-    --since-hours 93 \
+    --since-hours 336 \
     --out /opt/neucast/weights/highfreq/%i_1m.cbm \
     --report /opt/neucast/weights/highfreq/%i_1m_metrics.json \
-    --frozen-holdout-days 0
-
-# Bootstrap mode: ``--frozen-holdout-days 0`` disables the holdout
-# split until we have >> 7 days of data. With < 7 days the cutoff
-# (now - 7d) lands BEFORE all our data, so the trainer's
-# ``meta["minute"] < cutoff`` mask is all-False and the train set
-# becomes empty — no folds, no .cbm written. Bootstrap mode lets the
-# trainer fit on the full dataset.
-#
-# Once we have ~14 days of accumulated data, raise this to 7 (or any
-# value < days_of_data - 1) so the holdout becomes meaningful.
-# Tracked in docs/highfreq/live-trading-architecture.md.
+    --frozen-holdout-days 7
 
 # Trainer exit codes (see neucast-highfreq-trainer.service for full
 # discussion): 0 = at least one fold; 1 = "no folds yet" — both treated

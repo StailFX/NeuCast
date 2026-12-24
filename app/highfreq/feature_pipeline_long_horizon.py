@@ -117,15 +117,22 @@ def _atr(highs: pd.Series, lows: pd.Series, closes: pd.Series,
 
 
 def _rsi(closes: pd.Series, period: int = 14) -> pd.Series:
-    """Wilder's RSI(14). Standard textbook formula."""
-    delta = closes.diff()
-    gain = delta.clip(lower=0)
-    loss = (-delta).clip(lower=0)
+    """Wilder's RSI(14). Standard textbook formula with exact zero-loss boundary:
+    ``avg_gain > 0, avg_loss == 0`` → ``100.0``; ``avg_gain == 0, avg_loss > 0`` → ``0.0``;
+    flat / uninitialized (``avg_gain == 0, avg_loss == 0`` or ``NaN``) → ``50.0``.
+    """
+    clean = closes.astype(float).replace([np.inf, -np.inf], np.nan)
+    delta = clean.diff()
+    gain = delta.clip(lower=0.0)
+    loss = (-delta).clip(lower=0.0)
     avg_gain = gain.ewm(alpha=1.0 / period, adjust=False, min_periods=1).mean()
     avg_loss = loss.ewm(alpha=1.0 / period, adjust=False, min_periods=1).mean()
-    rs = avg_gain / avg_loss.replace(0, np.nan)
-    rsi = 100 - 100 / (1 + rs)
-    return rsi.fillna(50.0)  # neutral when no data
+
+    denom = avg_gain + avg_loss
+    rsi = pd.Series(50.0, index=closes.index, dtype=float)
+    has_move = denom.notna() & (denom > 0.0)
+    rsi.loc[has_move] = 100.0 * (avg_gain.loc[has_move] / denom.loc[has_move])
+    return rsi.replace([np.inf, -np.inf], np.nan).fillna(50.0)
 
 
 def build_long_horizon_features(df_bars: pd.DataFrame) -> pd.DataFrame:
@@ -148,18 +155,18 @@ def build_long_horizon_features(df_bars: pd.DataFrame) -> pd.DataFrame:
 
     o = df["microprice_open"].astype(float)
     h = df["microprice_high"].astype(float)
-    l = df["microprice_low"].astype(float)
+    lo = df["microprice_low"].astype(float)
     c = df["microprice_close"].astype(float)
-    rng = (h - l).clip(lower=eps)
+    rng = (h - lo).clip(lower=eps)
     body = (c - o).abs()
 
     bar_ret_bps = ((c - o) / o.replace(0, np.nan) * 1e4).fillna(0.0)
     bar_range_bps = (rng / o.replace(0, np.nan) * 1e4).fillna(0.0)
     bar_body_ratio = (body / rng).clip(0.0, 1.0)
     bar_upper_wick_ratio = ((h - pd.concat([o, c], axis=1).max(axis=1)) / rng).clip(0.0, 1.0)
-    bar_lower_wick_ratio = ((pd.concat([o, c], axis=1).min(axis=1) - l) / rng).clip(0.0, 1.0)
+    bar_lower_wick_ratio = ((pd.concat([o, c], axis=1).min(axis=1) - lo) / rng).clip(0.0, 1.0)
     bar_close_to_high = ((h - c) / rng).clip(0.0, 1.0)
-    bar_close_to_low = ((c - l) / rng).clip(0.0, 1.0)
+    bar_close_to_low = ((c - lo) / rng).clip(0.0, 1.0)
 
     # Per-symbol multi-bar indicators.
     out_rows = []
@@ -167,7 +174,6 @@ def build_long_horizon_features(df_bars: pd.DataFrame) -> pd.DataFrame:
         gc = g["microprice_close"].astype(float)
         gh = g["microprice_high"].astype(float)
         gl = g["microprice_low"].astype(float)
-        go = g["microprice_open"].astype(float)
 
         ema5 = _ema(gc, 5)
         ema20 = _ema(gc, 20)
