@@ -1,33 +1,23 @@
-"""Train 1-hour HFT CatBoost models for BTC / ETH / BNB on VPS.
+"""Train 1-hour HFT CatBoost models for BTC / ETH / BNB — parallel v2.
 
-The live HFT trainer (``app.highfreq.trainer``) reads from the Tokyo
-Postgres ``highfreq_ofi_1s`` table — L2 order-book seconds — and that
-table is only on Tokyo. On a fresh VPS we don't have it.
+v1 ran the 3 symbols serially (~3h total on 16 vCPU). v2 launches all
+three ``app.highfreq.pretrain`` subprocesses concurrently, sharing the
+CPU pool — wall time drops to ~max(per-symbol time) ≈ 1h on a 16-core
+VM, because CatBoost is the dominant cost and parallel CatBoost
+instances time-slice the cores.
 
-This script uses ``app.highfreq.pretrain`` instead, which works on a
-parquet of Binance Klines (no DB, no L2). That gives us a 60-minute
-CatBoost trained on multi-year OHLCV history — exactly what's missing
-from Tokyo's weights dir (only ``btcusdt_60m_metrics.json`` exists,
-no ``.cbm`` weight file).
+OMP_NUM_THREADS / threadpool env vars are split across the workers so
+they don't oversubscribe (default: cpu_count // n_symbols).
 
 Pipeline per symbol
 ===================
 
-1. **Download** 60-minute Klines for the past 3 years via
-   ``tools.binance_klines_download --interval 1h --years 3``. Output:
-   ``data/historical/{symbol}_1h_klines.parquet``.
-2. **Pretrain** CatBoost via ``app.highfreq.pretrain`` with
+1. Download 60-min Klines (3 years default) → parquet
+2. Pretrain CatBoost via ``app.highfreq.pretrain`` with
    ``--bar-minutes 60 --horizon 1`` (1 bar of 60 minutes = 60-minute / 1-hour
-   forecast horizon). Output:
-   ``weights/highfreq/{symbol_lower}_60m.cbm``
-   ``weights/highfreq/{symbol_lower}_60m_metrics.json``
-3. **Validate** the .cbm loads cleanly with ``CatBoostClassifier.load_model``.
-
-After all three symbols complete, ``rsync`` the .cbm + .json files
-back to Tokyo's ``/opt/neucast/weights/highfreq/`` and restart
-``neucast-highfreq-web.service``. Then the dashboard's
-``?horizon=60`` parameter will route to the new model — and the
-HorizonPill's "1h скоро" badge can be flipped off.
+   forecast horizon; fixes P0 audit defect where ``--horizon 60`` predicted
+   60 hours ahead)
+3. Validate the .cbm reloads cleanly
 
 Run
 ===
@@ -40,59 +30,40 @@ Run
         --weights-dir weights/highfreq \\
         --data-dir data/historical
 
-Expected runtime on c4-16-64 VPS: ~30-90 min per symbol (data download
-~5 min, pretrain CV ~25-80 min depending on n_folds). Total ~3 hours
-for three symbols.
+    # Force serial (debugging):
+    python -m tools.train_hft_60m --serial ...
 """
 from __future__ import annotations
 
 import argparse
 import json
 import logging
+import os
 import subprocess
 import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import IO
 
-logger = logging.getLogger("train_hft_60m")
-
-
-def _run_subprocess(cmd: list[str], cwd: Path | None = None) -> int:
-    """Run a subprocess with stdout/stderr streamed to our logger."""
-    logger.info("$ %s", " ".join(cmd))
-    proc = subprocess.run(
-        cmd, cwd=str(cwd) if cwd else None,
-        capture_output=False, text=True,
-    )
-    return int(proc.returncode)
+logger = logging.getLogger("train_hft_60m_v2")
 
 
-def _download_klines(
-    symbol: str, years: float, out_dir: Path,
-) -> Path | None:
-    """Run ``tools.binance_klines_download`` for one symbol at 60m bars.
-
-    Returns the parquet path on success, None on failure.
-    """
+def _download_klines(symbol: str, years: float, out_dir: Path) -> Path | None:
+    """Run binance_klines_download for one symbol at 60m bars."""
     parquet = out_dir / f"{symbol.lower()}_1h_klines.parquet"
     if parquet.exists() and parquet.stat().st_size > 1024:
-        logger.info("%s: parquet already present (%d KB) — skipping download",
+        logger.info("%s: parquet already present (%d KB) — skip download",
                     symbol, parquet.stat().st_size // 1024)
         return parquet
-
-    rc = _run_subprocess([
+    logger.info("%s: downloading %.1fy of 1h Klines", symbol, years)
+    rc = subprocess.run([
         sys.executable, "-m", "tools.binance_klines_download",
-        "--symbol", symbol,
-        "--interval", "1h",
-        "--years", str(years),
-        "--out-dir", str(out_dir),
-    ])
-    if rc != 0:
-        logger.error("%s: Klines download failed (rc=%d)", symbol, rc)
-        return None
-    if not parquet.exists():
-        logger.error("%s: expected output not found at %s", symbol, parquet)
+        "--symbol", symbol, "--interval", "1h",
+        "--years", str(years), "--out-dir", str(out_dir),
+    ]).returncode
+    if rc != 0 or not parquet.exists():
+        logger.error("%s: download failed (rc=%d)", symbol, rc)
         return None
     return parquet
 
@@ -127,24 +98,50 @@ def build_pretrain_60m_cmd(
     ]
 
 
-def _pretrain_60m(
+def _launch_pretrain(
     symbol: str, parquet: Path, weights_dir: Path,
-) -> dict:
-    """Run ``app.highfreq.pretrain`` for the 60m horizon.
+    threads_per_worker: int, log_path: Path,
+) -> tuple[subprocess.Popen, IO[bytes]]:
+    """Spawn app.highfreq.pretrain for one symbol (non-blocking).
 
-    Output paths follow the project naming convention:
-      ``{symbol_lower}_60m.cbm`` + ``{symbol_lower}_60m_metrics.json``
-    so they slot straight into Tokyo's weights/highfreq/ directory.
+    The subprocess inherits an env with OMP_NUM_THREADS/MKL_NUM_THREADS
+    capped so concurrent workers don't oversubscribe the CPU pool.
     """
-    clean_sym = symbol.strip()
-    sym_l = clean_sym.lower()
+    env = os.environ.copy()
+    env["OMP_NUM_THREADS"] = str(threads_per_worker)
+    env["MKL_NUM_THREADS"] = str(threads_per_worker)
+    env["OPENBLAS_NUM_THREADS"] = str(threads_per_worker)
+
+    cmd = build_pretrain_60m_cmd(symbol, parquet, weights_dir)
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    fh = open(log_path, "wb")
+    logger.info("%s: launching pretrain (threads=%d, log=%s)",
+                symbol, threads_per_worker, log_path)
+    try:
+        proc = subprocess.Popen(cmd, env=env, stdout=fh, stderr=subprocess.STDOUT)
+    except Exception:
+        fh.close()
+        raise
+    return proc, fh
+
+
+def _validate_cbm(cbm_path: Path) -> bool:
+    try:
+        from catboost import CatBoostClassifier
+        m = CatBoostClassifier()
+        m.load_model(str(cbm_path))
+        return True
+    except Exception as exc:
+        logger.error("validate %s: %s", cbm_path, exc)
+        return False
+
+
+def _collect_result(
+    symbol: str, weights_dir: Path, rc: int, elapsed: float,
+) -> dict:
+    sym_l = symbol.lower()
     cbm_out = weights_dir / f"{sym_l}_60m.cbm"
     json_out = weights_dir / f"{sym_l}_60m_metrics.json"
-
-    t0 = time.monotonic()
-    rc = _run_subprocess(build_pretrain_60m_cmd(clean_sym, parquet, weights_dir))
-    elapsed = time.monotonic() - t0
-
     result = {
         "symbol": symbol,
         "ok": rc == 0 and cbm_out.exists(),
@@ -157,40 +154,27 @@ def _pretrain_60m(
     }
     if json_out.exists():
         try:
-            metrics = json.loads(json_out.read_text())
+            metrics = json.loads(json_out.read_text(encoding="utf-8"))
             result["dir_acc_mean"] = metrics.get("dir_acc_mean")
             result["dir_acc_ci_low"] = metrics.get("dir_acc_ci_low")
             result["dir_acc_ci_high"] = metrics.get("dir_acc_ci_high")
             result["n_folds"] = metrics.get("n_folds")
         except Exception as exc:
-            logger.warning("%s: failed to read metrics JSON: %s", symbol, exc)
+            logger.warning("%s: metrics JSON read failed: %s", symbol, exc)
     return result
-
-
-def _validate_cbm(cbm_path: Path) -> bool:
-    """Smoke-test: can CatBoost load this .cbm without error?"""
-    try:
-        from catboost import CatBoostClassifier
-        model = CatBoostClassifier()
-        model.load_model(str(cbm_path))
-        return True
-    except Exception as exc:
-        logger.error("validate %s: load failed — %s", cbm_path, exc)
-        return False
 
 
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--symbols", default="BTCUSDT,ETHUSDT,BNBUSDT",
-                   help="comma-separated symbol list")
-    p.add_argument("--years", type=float, default=3.0,
-                   help="years of history to download (default 3)")
-    p.add_argument("--weights-dir", default="weights/highfreq",
-                   help="where to write .cbm + metrics.json")
-    p.add_argument("--data-dir", default="data/historical",
-                   help="where to keep Klines parquet files")
-    p.add_argument("--skip-download", action="store_true",
-                   help="reuse existing parquet files in --data-dir")
+    p.add_argument("--symbols", default="BTCUSDT,ETHUSDT,BNBUSDT")
+    p.add_argument("--years", type=float, default=3.0)
+    p.add_argument("--weights-dir", default="weights/highfreq")
+    p.add_argument("--data-dir", default="data/historical")
+    p.add_argument("--skip-download", action="store_true")
+    p.add_argument("--serial", action="store_true",
+                   help="disable parallelism (for debugging)")
+    p.add_argument("--threads-per-worker", type=int, default=0,
+                   help="OMP threads per pretrain (0 = auto cpu_count // n_symbols)")
     p.add_argument("--log-level", default="INFO")
     args = p.parse_args(argv)
 
@@ -206,65 +190,115 @@ def main(argv: list[str] | None = None) -> int:
     weights_dir.mkdir(parents=True, exist_ok=True)
     data_dir.mkdir(parents=True, exist_ok=True)
 
+    ncpu = os.cpu_count() or 4
+    threads = (args.threads_per_worker
+               if args.threads_per_worker > 0
+               else max(1, ncpu // max(1, len(symbols))))
+
     logger.info("=" * 60)
     logger.info(
-        "HFT 60m training: symbols=%s, years=%.1f, weights→%s, data→%s",
-        symbols, args.years, weights_dir, data_dir,
+        "HFT 60m training v2: symbols=%s years=%.1f parallel=%s threads/worker=%d cpu=%d",
+        symbols, args.years, not args.serial, threads, ncpu,
     )
 
-    results: list[dict] = []
+    # ─── 1. Download (serial, network-bound, cheap) ────────────────
+    parquets: dict[str, Path] = {}
     for sym in symbols:
-        logger.info("─" * 60)
-        logger.info("Processing %s", sym)
-
-        # ── 1. Download Klines ──
         if args.skip_download:
-            parquet = data_dir / f"{sym.lower()}_1h_klines.parquet"
-            if not parquet.exists():
-                logger.error("%s: --skip-download but no parquet at %s",
-                             sym, parquet)
+            pq = data_dir / f"{sym.lower()}_1h_klines.parquet"
+            if not pq.exists():
+                logger.error("%s: --skip-download but %s missing", sym, pq)
+                continue
+            parquets[sym] = pq
+            continue
+        pq = _download_klines(sym, args.years, data_dir)
+        if pq is not None:
+            parquets[sym] = pq
+
+    # ─── 2. Pretrain (parallel or serial) ───────────────────────────
+    results: list[dict] = []
+    if args.serial:
+        for sym in symbols:
+            if sym not in parquets:
                 results.append({"symbol": sym, "ok": False,
                                 "reason": "no_parquet"})
                 continue
-        else:
-            parquet = _download_klines(sym, args.years, data_dir)
-            if parquet is None:
+            log_path = weights_dir / f"{sym.lower()}_60m_train.log"
+            t0 = time.monotonic()
+            proc, fh = _launch_pretrain(sym, parquets[sym], weights_dir,
+                                        threads, log_path)
+            try:
+                rc = proc.wait()
+            finally:
+                fh.close()
+            elapsed = time.monotonic() - t0
+            results.append(_collect_result(sym, weights_dir, rc, elapsed))
+    else:
+        # Spawn all pretrains concurrently.
+        running: dict[str, tuple[subprocess.Popen, IO[bytes], float]] = {}
+        for sym in symbols:
+            if sym not in parquets:
                 results.append({"symbol": sym, "ok": False,
-                                "reason": "download_failed"})
+                                "reason": "no_parquet"})
                 continue
+            log_path = weights_dir / f"{sym.lower()}_60m_train.log"
+            t0 = time.monotonic()
+            proc, fh = _launch_pretrain(sym, parquets[sym], weights_dir,
+                                        threads, log_path)
+            running[sym] = (proc, fh, t0)
 
-        # ── 2. Pretrain CatBoost ──
-        r = _pretrain_60m(sym, parquet, weights_dir)
-        results.append(r)
-        if not r["ok"]:
-            logger.warning("%s: pretrain failed (rc=%d) — skipping validation",
-                           sym, r["rc"])
+        # Wait for each (poll every 30s; log progress).
+        try:
+            while running:
+                done_syms: list[str] = []
+                for sym, (proc, fh, t0) in running.items():
+                    rc = proc.poll()
+                    if rc is not None:
+                        fh.close()
+                        elapsed = time.monotonic() - t0
+                        logger.info("%s: pretrain finished (rc=%d, %.0fs)",
+                                    sym, rc, elapsed)
+                        results.append(
+                            _collect_result(sym, weights_dir, rc, elapsed)
+                        )
+                        done_syms.append(sym)
+                for sym in done_syms:
+                    del running[sym]
+                if running:
+                    time.sleep(30)
+        finally:
+            for _proc, fh, _t0 in running.values():
+                fh.close()
+
+    # ─── 3. Validate each .cbm ──────────────────────────────────────
+    for r in results:
+        if not r.get("ok"):
+            logger.warning("%s ✗ rc=%s reason=%s",
+                           r["symbol"], r.get("rc"), r.get("reason"))
             continue
-
-        # ── 3. Validate ──
-        if _validate_cbm(Path(r["cbm_path"])):
-            logger.info(
-                "%s ✓  CBM %d KB, dir_acc_mean=%s, n_folds=%s, elapsed %.0fs",
-                sym, r["cbm_size_kb"],
-                r.get("dir_acc_mean"), r.get("n_folds"), r["elapsed_seconds"],
-            )
-        else:
+        if not _validate_cbm(Path(r["cbm_path"])):
             r["ok"] = False
             r["reason"] = "validate_failed"
-            logger.error("%s ✗  cbm failed to reload", sym)
+            logger.error("%s ✗ cbm reload failed", r["symbol"])
+        else:
+            logger.info(
+                "%s ✓  CBM %d KB · dir_acc=%s · folds=%s · %.0fs",
+                r["symbol"], r["cbm_size_kb"],
+                r.get("dir_acc_mean"), r.get("n_folds"),
+                r["elapsed_seconds"],
+            )
 
-    # ── Final summary ──
+    # ─── 4. Summary ─────────────────────────────────────────────────
     summary = {
         "generated_at": datetime.now(tz=timezone.utc).isoformat(),
-        "symbols": symbols,
-        "years_history": args.years,
-        "weights_dir": str(weights_dir),
-        "results": results,
+        "symbols": symbols, "years_history": args.years,
+        "weights_dir": str(weights_dir), "results": results,
         "n_ok": sum(1 for r in results if r.get("ok")),
+        "parallel": not args.serial,
+        "threads_per_worker": threads,
     }
     summary_path = weights_dir / "60m_training_summary.json"
-    summary_path.write_text(json.dumps(summary, indent=2, ensure_ascii=False))
-    logger.info("=" * 60)
+    summary_path.write_text(json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8")
     logger.info("wrote %s", summary_path)
 
     print()
@@ -272,23 +306,16 @@ def main(argv: list[str] | None = None) -> int:
     for r in results:
         if r.get("ok"):
             print(
-                f"  {r['symbol']:<8} ✓  "
-                f"dir_acc={r.get('dir_acc_mean', 'NA')}  "
-                f"n_folds={r.get('n_folds', 'NA')}  "
-                f"size={r.get('cbm_size_kb', 0)} KB  "
-                f"elapsed={r.get('elapsed_seconds', 0):.0f}s"
+                f"  {r['symbol']:<8} ✓  dir_acc={r.get('dir_acc_mean','NA')} "
+                f"n_folds={r.get('n_folds','NA')}  size={r.get('cbm_size_kb',0)} KB "
+                f"elapsed={r.get('elapsed_seconds',0):.0f}s"
             )
         else:
-            print(
-                f"  {r['symbol']:<8} ✗  reason={r.get('reason', r.get('rc', '?'))}"
-            )
+            print(f"  {r['symbol']:<8} ✗  {r.get('reason', r.get('rc'))}")
     print()
-    print(f"Веса лежат в {weights_dir}/. rsync на Tokyo:")
-    print(
-        "  rsync -avz weights/highfreq/*_60m.* "
-        "root@147.45.49.40:/opt/neucast/weights/highfreq/"
-    )
-
+    print("rsync на Tokyo:")
+    print(f"  rsync -avz {weights_dir}/*_60m.* "
+          "root@147.45.49.40:/opt/neucast/weights/highfreq/")
     return 0 if all(r.get("ok") for r in results) else 1
 
 

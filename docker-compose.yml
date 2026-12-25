@@ -107,6 +107,28 @@ services:
     depends_on:
       - app
 
+  # ── Prometheus ──
+  prometheus:
+    image: prom/prometheus:latest
+    restart: always
+    volumes:
+      - ./observability/prometheus.yml:/etc/prometheus/prometheus.yml
+    ports:
+      - "9090:9090"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+
+  # ── Grafana ──
+  grafana:
+    image: grafana/grafana:latest
+    restart: always
+    ports:
+      - "3000:3000"
+    environment:
+      - GF_SECURITY_ADMIN_PASSWORD=${GF_SECURITY_ADMIN_PASSWORD:-admin}
+    depends_on:
+      - prometheus
+
 volumes:
   pgdata:
   redisdata:

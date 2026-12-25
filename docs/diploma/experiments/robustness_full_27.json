@@ -1,0 +1,1740 @@
+{
+  "generated_at": "2026-05-23T10:03:16.640304Z",
+  "window_start": "2022-04-14",
+  "window_end": "2026-05-23",
+  "since_days": 1500,
+  "days_ahead": 30,
+  "n_bootstrap": 10000,
+  "n_tickers_attempted": 30,
+  "n_tickers_ok": 27,
+  "rows": [
+    {
+      "ticker": "GC=F",
+      "asset": "Золото (GC=F)",
+      "asset_class": "Сырьё",
+      "ok": true,
+      "n_test": 197,
+      "n_rows": 983,
+      "mape_point": 1.25,
+      "r2_point": 0.9719,
+      "dir_acc_point": 58.37563451776649,
+      "model_name": "Ensemble (CatBoost+XGBoost+LightGBM)",
+      "mape_ci": {
+        "point": 1.2494,
+        "ci_low": 1.0664,
+        "ci_high": 1.4574,
+        "n_bootstrap": 10000,
+        "n_obs": 197
+      },
+      "dir_acc_ci": {
+        "point": 44.898,
+        "ci_low": 37.7551,
+        "ci_high": 52.0408,
+        "n_bootstrap": 10000,
+        "n_obs": 196
+      },
+      "model_metrics_point": {
+        "TCN": {
+          "mae": 57.75,
+          "rmse": 87.39,
+          "mape": 1.29,
+          "r2": 0.9713
+        },
+        "CatBoost": {
+          "mae": 56.2,
+          "rmse": 86.55,
+          "mape": 1.25,
+          "r2": 0.9718
+        },
+        "XGBoost": {
+          "mae": 56.08,
+          "rmse": 86.46,
+          "mape": 1.25,
+          "r2": 0.9719
+        },
+        "LightGBM": {
+          "mae": 56.08,
+          "rmse": 86.46,
+          "mape": 1.25,
+          "r2": 0.9719
+        },
+        "Ensemble": {
+          "mae": 56.14,
+          "rmse": 86.49,
+          "mape": 1.25,
+          "r2": 0.9719
+        }
+      },
+      "elapsed_seconds": 24.9
+    },
+    {
+      "ticker": "SLV",
+      "asset": "Серебро (SLV)",
+      "asset_class": "Сырьё",
+      "ok": true,
+      "n_test": 197,
+      "n_rows": 981,
+      "mape_point": 2.94,
+      "r2_point": 0.9597,
+      "dir_acc_point": 59.89847715736041,
+      "model_name": "Ensemble (XGBoost+LightGBM+TCN+CatBoost)",
+      "mape_ci": {
+        "point": 2.9358,
+        "ci_low": 2.4831,
+        "ci_high": 3.4828,
+        "n_bootstrap": 10000,
+        "n_obs": 197
+      },
+      "dir_acc_ci": {
+        "point": 48.4694,
+        "ci_low": 41.3265,
+        "ci_high": 55.6122,
+        "n_bootstrap": 10000,
+        "n_obs": 196
+      },
+      "model_metrics_point": {
+        "TCN": {
+          "mae": 1.89,
+          "rmse": 3.31,
+          "mape": 2.89,
+          "r2": 0.9598
+        },
+        "CatBoost": {
+          "mae": 2.02,
+          "rmse": 3.35,
+          "mape": 3.09,
+          "r2": 0.9588
+        },
+        "XGBoost": {
+          "mae": 1.91,
+          "rmse": 3.31,
+          "mape": 2.92,
+          "r2": 0.9598
+        },
+        "LightGBM": {
+          "mae": 1.91,
+          "rmse": 3.31,
+          "mape": 2.91,
+          "r2": 0.9598
+        },
+        "Ensemble": {
+          "mae": 1.93,
+          "rmse": 3.31,
+          "mape": 2.94,
+          "r2": 0.9597
+        }
+      },
+      "elapsed_seconds": 34.9
+    },
+    {
+      "ticker": "PPLT",
+      "asset": "Платина (PPLT)",
+      "asset_class": "Сырьё",
+      "ok": true,
+      "n_test": 197,
+      "n_rows": 981,
+      "mape_point": 2.73,
+      "r2_point": 0.9501,
+      "dir_acc_point": 43.14720812182741,
+      "model_name": "TCN",
+      "mape_ci": {
+        "point": 2.7282,
+        "ci_low": 2.3966,
+        "ci_high": 3.0892,
+        "n_bootstrap": 10000,
+        "n_obs": 197
+      },
+      "dir_acc_ci": {
+        "point": 49.4898,
+        "ci_low": 42.3469,
+        "ci_high": 56.6327,
+        "n_bootstrap": 10000,
+        "n_obs": 196
+      },
+      "model_metrics_point": {
+        "TCN": {
+          "mae": 0.48,
+          "rmse": 0.69,
+          "mape": 2.73,
+          "r2": 0.9501
+        },
+        "CatBoost": {
+          "mae": 0.44,
+          "rmse": 0.66,
+          "mape": 2.43,
+          "r2": 0.9543
+        },
+        "XGBoost": {
+          "mae": 0.44,
+          "rmse": 0.66,
+          "mape": 2.43,
+          "r2": 0.9543
+        },
+        "LightGBM": {
+          "mae": 0.44,
+          "rmse": 0.66,
+          "mape": 2.43,
+          "r2": 0.9543
+        },
+        "Ensemble": {
+          "mae": 0.48,
+          "rmse": 0.69,
+          "mape": 2.73,
+          "r2": 0.9501
+        }
+      },
+      "elapsed_seconds": 26.2
+    },
+    {
+      "ticker": "PALL",
+      "asset": "Палладий (PALL)",
+      "asset_class": "Сырьё",
+      "ok": true,
+      "n_test": 197,
+      "n_rows": 981,
+      "mape_point": 2.6,
+      "r2_point": 0.929,
+      "dir_acc_point": 48.73096446700508,
+      "model_name": "Ensemble (TCN+LightGBM)",
+      "mape_ci": {
+        "point": 2.5973,
+        "ci_low": 2.2736,
+        "ci_high": 2.956,
+        "n_bootstrap": 10000,
+        "n_obs": 197
+      },
+      "dir_acc_ci": {
+        "point": 44.898,
+        "ci_low": 38.2526,
+        "ci_high": 52.0408,
+        "n_bootstrap": 10000,
+        "n_obs": 196
+      },
+      "model_metrics_point": {
+        "TCN": {
+          "mae": 0.83,
+          "rmse": 1.14,
+          "mape": 2.92,
+          "r2": 0.9183
+        },
+        "CatBoost": {
+          "mae": 0.68,
+          "rmse": 1.02,
+          "mape": 2.42,
+          "r2": 0.9343
+        },
+        "XGBoost": {
+          "mae": 0.69,
+          "rmse": 1.02,
+          "mape": 2.43,
+          "r2": 0.9341
+        },
+        "LightGBM": {
+          "mae": 0.69,
+          "rmse": 1.03,
+          "mape": 2.44,
+          "r2": 0.9338
+        },
+        "Ensemble": {
+          "mae": 0.74,
+          "rmse": 1.06,
+          "mape": 2.6,
+          "r2": 0.929
+        }
+      },
+      "elapsed_seconds": 26.0
+    },
+    {
+      "ticker": "USO",
+      "asset": "Нефть (USO)",
+      "asset_class": "Энергия",
+      "ok": true,
+      "n_test": 197,
+      "n_rows": 981,
+      "mape_point": 2.04,
+      "r2_point": 0.9848,
+      "dir_acc_point": 52.28426395939086,
+      "model_name": "Ensemble (XGBoost+CatBoost+LightGBM)",
+      "mape_ci": {
+        "point": 2.0447,
+        "ci_low": 1.7801,
+        "ci_high": 2.3383,
+        "n_bootstrap": 10000,
+        "n_obs": 197
+      },
+      "dir_acc_ci": {
+        "point": 48.9796,
+        "ci_low": 41.8367,
+        "ci_high": 56.1224,
+        "n_bootstrap": 10000,
+        "n_obs": 196
+      },
+      "model_metrics_point": {
+        "TCN": {
+          "mae": 2.07,
+          "rmse": 3.29,
+          "mape": 2.06,
+          "r2": 0.9845
+        },
+        "CatBoost": {
+          "mae": 2.05,
+          "rmse": 3.25,
+          "mape": 2.04,
+          "r2": 0.9848
+        },
+        "XGBoost": {
+          "mae": 2.05,
+          "rmse": 3.24,
+          "mape": 2.04,
+          "r2": 0.9849
+        },
+        "LightGBM": {
+          "mae": 2.06,
+          "rmse": 3.25,
+          "mape": 2.04,
+          "r2": 0.9848
+        },
+        "Ensemble": {
+          "mae": 2.06,
+          "rmse": 3.25,
+          "mape": 2.04,
+          "r2": 0.9848
+        }
+      },
+      "elapsed_seconds": 35.2
+    },
+    {
+      "ticker": "UNG",
+      "asset": "Природный газ (UNG)",
+      "asset_class": "Энергия",
+      "ok": true,
+      "n_test": 197,
+      "n_rows": 981,
+      "mape_point": 2.82,
+      "r2_point": 0.8228,
+      "dir_acc_point": 51.776649746192895,
+      "model_name": "Ensemble (XGBoost+TCN+LightGBM+CatBoost)",
+      "mape_ci": {
+        "point": 2.818,
+        "ci_low": 2.4182,
+        "ci_high": 3.301,
+        "n_bootstrap": 10000,
+        "n_obs": 197
+      },
+      "dir_acc_ci": {
+        "point": 53.0612,
+        "ci_low": 45.9184,
+        "ci_high": 60.2041,
+        "n_bootstrap": 10000,
+        "n_obs": 196
+      },
+      "model_metrics_point": {
+        "TCN": {
+          "mae": 0.36,
+          "rmse": 0.54,
+          "mape": 2.85,
+          "r2": 0.8207
+        },
+        "CatBoost": {
+          "mae": 0.35,
+          "rmse": 0.54,
+          "mape": 2.8,
+          "r2": 0.8226
+        },
+        "XGBoost": {
+          "mae": 0.35,
+          "rmse": 0.54,
+          "mape": 2.79,
+          "r2": 0.8227
+        },
+        "LightGBM": {
+          "mae": 0.35,
+          "rmse": 0.54,
+          "mape": 2.79,
+          "r2": 0.8224
+        },
+        "Ensemble": {
+          "mae": 0.36,
+          "rmse": 0.54,
+          "mape": 2.82,
+          "r2": 0.8228
+        }
+      },
+      "elapsed_seconds": 27.8
+    },
+    {
+      "ticker": "BTC-USD",
+      "asset": "Биткоин",
+      "asset_class": "Крипто",
+      "ok": true,
+      "n_test": 291,
+      "n_rows": 1452,
+      "mape_point": 1.69,
+      "r2_point": 0.9867,
+      "dir_acc_point": 48.45360824742268,
+      "model_name": "Ensemble (LightGBM+XGBoost+CatBoost)",
+      "mape_ci": {
+        "point": 1.6883,
+        "ci_low": 1.5011,
+        "ci_high": 1.8957,
+        "n_bootstrap": 10000,
+        "n_obs": 291
+      },
+      "dir_acc_ci": {
+        "point": 52.4138,
+        "ci_low": 46.5517,
+        "ci_high": 57.931,
+        "n_bootstrap": 10000,
+        "n_obs": 290
+      },
+      "model_metrics_point": {
+        "TCN": {
+          "mae": 1553.16,
+          "rmse": 2078.23,
+          "mape": 1.74,
+          "r2": 0.9864
+        },
+        "CatBoost": {
+          "mae": 1492.5,
+          "rmse": 2057.03,
+          "mape": 1.69,
+          "r2": 0.9866
+        },
+        "XGBoost": {
+          "mae": 1486.5,
+          "rmse": 2045.28,
+          "mape": 1.68,
+          "r2": 0.9868
+        },
+        "LightGBM": {
+          "mae": 1490.84,
+          "rmse": 2055.71,
+          "mape": 1.69,
+          "r2": 0.9867
+        },
+        "Ensemble": {
+          "mae": 1490.94,
+          "rmse": 2055.46,
+          "mape": 1.69,
+          "r2": 0.9867
+        }
+      },
+      "elapsed_seconds": 29.9
+    },
+    {
+      "ticker": "ETH-USD",
+      "asset": "Эфир",
+      "asset_class": "Крипто",
+      "ok": true,
+      "n_test": 291,
+      "n_rows": 1452,
+      "mape_point": 2.52,
+      "r2_point": 0.9833,
+      "dir_acc_point": 51.890034364261176,
+      "model_name": "TCN",
+      "mape_ci": {
+        "point": 2.517,
+        "ci_low": 2.2327,
+        "ci_high": 2.83,
+        "n_bootstrap": 10000,
+        "n_obs": 291
+      },
+      "dir_acc_ci": {
+        "point": 51.0345,
+        "ci_low": 45.1724,
+        "ci_high": 56.5517,
+        "n_bootstrap": 10000,
+        "n_obs": 290
+      },
+      "model_metrics_point": {
+        "TCN": {
+          "mae": 78.02,
+          "rmse": 116.23,
+          "mape": 2.52,
+          "r2": 0.9833
+        },
+        "CatBoost": {
+          "mae": 78.51,
+          "rmse": 116.84,
+          "mape": 2.53,
+          "r2": 0.9831
+        },
+        "XGBoost": {
+          "mae": 77.97,
+          "rmse": 116.31,
+          "mape": 2.52,
+          "r2": 0.9832
+        },
+        "LightGBM": {
+          "mae": 78.17,
+          "rmse": 116.42,
+          "mape": 2.52,
+          "r2": 0.9832
+        },
+        "Ensemble": {
+          "mae": 78.02,
+          "rmse": 116.23,
+          "mape": 2.52,
+          "r2": 0.9833
+        }
+      },
+      "elapsed_seconds": 36.1
+    },
+    {
+      "ticker": "BNB-USD",
+      "asset": "Binance Coin",
+      "asset_class": "Крипто",
+      "ok": true,
+      "n_test": 291,
+      "n_rows": 1452,
+      "mape_point": 1.99,
+      "r2_point": 0.9757,
+      "dir_acc_point": 52.23367697594502,
+      "model_name": "Ensemble (CatBoost+XGBoost+LightGBM)",
+      "mape_ci": {
+        "point": 1.9868,
+        "ci_low": 1.7521,
+        "ci_high": 2.24,
+        "n_bootstrap": 10000,
+        "n_obs": 291
+      },
+      "dir_acc_ci": {
+        "point": 52.4138,
+        "ci_low": 46.8966,
+        "ci_high": 58.2759,
+        "n_bootstrap": 10000,
+        "n_obs": 290
+      },
+      "model_metrics_point": {
+        "TCN": {
+          "mae": 17.64,
+          "rmse": 27.34,
+          "mape": 2.04,
+          "r2": 0.9754
+        },
+        "CatBoost": {
+          "mae": 17.13,
+          "rmse": 27.13,
+          "mape": 1.99,
+          "r2": 0.9758
+        },
+        "XGBoost": {
+          "mae": 17.14,
+          "rmse": 27.23,
+          "mape": 1.99,
+          "r2": 0.9756
+        },
+        "LightGBM": {
+          "mae": 17.18,
+          "rmse": 27.22,
+          "mape": 1.99,
+          "r2": 0.9756
+        },
+        "Ensemble": {
+          "mae": 17.14,
+          "rmse": 27.2,
+          "mape": 1.99,
+          "r2": 0.9757
+        }
+      },
+      "elapsed_seconds": 41.7
+    },
+    {
+      "ticker": "SOL-USD",
+      "asset": "Solana",
+      "asset_class": "Крипто",
+      "ok": true,
+      "n_test": 291,
+      "n_rows": 1452,
+      "mape_point": 2.94,
+      "r2_point": 0.986,
+      "dir_acc_point": 50.51546391752577,
+      "model_name": "Ensemble (XGBoost+LightGBM+TCN+CatBoost)",
+      "mape_ci": {
+        "point": 2.9373,
+        "ci_low": 2.6462,
+        "ci_high": 3.2499,
+        "n_bootstrap": 10000,
+        "n_obs": 291
+      },
+      "dir_acc_ci": {
+        "point": 52.069,
+        "ci_low": 46.2069,
+        "ci_high": 57.931,
+        "n_bootstrap": 10000,
+        "n_obs": 290
+      },
+      "model_metrics_point": {
+        "TCN": {
+          "mae": 4.13,
+          "rmse": 5.96,
+          "mape": 2.91,
+          "r2": 0.986
+        },
+        "CatBoost": {
+          "mae": 4.19,
+          "rmse": 6.02,
+          "mape": 2.94,
+          "r2": 0.9857
+        },
+        "XGBoost": {
+          "mae": 4.24,
+          "rmse": 6.08,
+          "mape": 2.98,
+          "r2": 0.9855
+        },
+        "LightGBM": {
+          "mae": 4.17,
+          "rmse": 6.01,
+          "mape": 2.93,
+          "r2": 0.9858
+        },
+        "Ensemble": {
+          "mae": 4.16,
+          "rmse": 5.97,
+          "mape": 2.94,
+          "r2": 0.986
+        }
+      },
+      "elapsed_seconds": 49.0
+    },
+    {
+      "ticker": "ADA-USD",
+      "asset": "Cardano",
+      "asset_class": "Крипто",
+      "ok": true,
+      "n_test": 291,
+      "n_rows": 1452,
+      "mape_point": 3.12,
+      "r2_point": 0.9905,
+      "dir_acc_point": 52.92096219931272,
+      "model_name": "Ensemble (TCN+LightGBM)",
+      "mape_ci": {
+        "point": 3.121,
+        "ci_low": 2.8056,
+        "ci_high": 3.4633,
+        "n_bootstrap": 10000,
+        "n_obs": 291
+      },
+      "dir_acc_ci": {
+        "point": 48.9655,
+        "ci_low": 43.1034,
+        "ci_high": 54.8276,
+        "n_bootstrap": 10000,
+        "n_obs": 290
+      },
+      "model_metrics_point": {
+        "TCN": {
+          "mae": 0.02,
+          "rmse": 0.02,
+          "mape": 3.18,
+          "r2": 0.9904
+        },
+        "CatBoost": {
+          "mae": 0.01,
+          "rmse": 0.02,
+          "mape": 3.1,
+          "r2": 0.9904
+        },
+        "XGBoost": {
+          "mae": 0.01,
+          "rmse": 0.02,
+          "mape": 3.09,
+          "r2": 0.9906
+        },
+        "LightGBM": {
+          "mae": 0.01,
+          "rmse": 0.02,
+          "mape": 3.07,
+          "r2": 0.9906
+        },
+        "Ensemble": {
+          "mae": 0.02,
+          "rmse": 0.02,
+          "mape": 3.12,
+          "r2": 0.9905
+        }
+      },
+      "elapsed_seconds": 45.7
+    },
+    {
+      "ticker": "AAPL",
+      "asset": "Apple",
+      "asset_class": "Акции (Tech)",
+      "ok": true,
+      "n_test": 197,
+      "n_rows": 981,
+      "mape_point": 1.0,
+      "r2_point": 0.9554,
+      "dir_acc_point": 53.299492385786806,
+      "model_name": "Ensemble (CatBoost+LightGBM+XGBoost)",
+      "mape_ci": {
+        "point": 1.0017,
+        "ci_low": 0.8719,
+        "ci_high": 1.1401,
+        "n_bootstrap": 10000,
+        "n_obs": 197
+      },
+      "dir_acc_ci": {
+        "point": 52.551,
+        "ci_low": 45.4082,
+        "ci_high": 59.6939,
+        "n_bootstrap": 10000,
+        "n_obs": 196
+      },
+      "model_metrics_point": {
+        "TCN": {
+          "mae": 2.62,
+          "rmse": 3.63,
+          "mape": 1.01,
+          "r2": 0.9546
+        },
+        "CatBoost": {
+          "mae": 2.61,
+          "rmse": 3.6,
+          "mape": 1.0,
+          "r2": 0.9554
+        },
+        "XGBoost": {
+          "mae": 2.61,
+          "rmse": 3.59,
+          "mape": 1.0,
+          "r2": 0.9554
+        },
+        "LightGBM": {
+          "mae": 2.61,
+          "rmse": 3.59,
+          "mape": 1.0,
+          "r2": 0.9555
+        },
+        "Ensemble": {
+          "mae": 2.61,
+          "rmse": 3.6,
+          "mape": 1.0,
+          "r2": 0.9554
+        }
+      },
+      "elapsed_seconds": 37.9
+    },
+    {
+      "ticker": "MSFT",
+      "asset": "Microsoft",
+      "asset_class": "Акции (Tech)",
+      "ok": true,
+      "n_test": 197,
+      "n_rows": 981,
+      "mape_point": 1.13,
+      "r2_point": 0.9795,
+      "dir_acc_point": 48.73096446700508,
+      "model_name": "Ensemble (XGBoost+CatBoost+LightGBM)",
+      "mape_ci": {
+        "point": 1.1346,
+        "ci_low": 0.9766,
+        "ci_high": 1.3102,
+        "n_bootstrap": 10000,
+        "n_obs": 197
+      },
+      "dir_acc_ci": {
+        "point": 53.5714,
+        "ci_low": 46.4286,
+        "ci_high": 60.7143,
+        "n_bootstrap": 10000,
+        "n_obs": 196
+      },
+      "model_metrics_point": {
+        "TCN": {
+          "mae": 6.1,
+          "rmse": 7.9,
+          "mape": 1.35,
+          "r2": 0.9753
+        },
+        "CatBoost": {
+          "mae": 5.07,
+          "rmse": 7.2,
+          "mape": 1.14,
+          "r2": 0.9795
+        },
+        "XGBoost": {
+          "mae": 5.06,
+          "rmse": 7.21,
+          "mape": 1.13,
+          "r2": 0.9794
+        },
+        "LightGBM": {
+          "mae": 5.06,
+          "rmse": 7.21,
+          "mape": 1.13,
+          "r2": 0.9794
+        },
+        "Ensemble": {
+          "mae": 5.06,
+          "rmse": 7.2,
+          "mape": 1.13,
+          "r2": 0.9795
+        }
+      },
+      "elapsed_seconds": 43.9
+    },
+    {
+      "ticker": "NVDA",
+      "asset": "NVIDIA",
+      "asset_class": "Акции (Tech)",
+      "ok": true,
+      "n_test": 197,
+      "n_rows": 981,
+      "mape_point": 1.73,
+      "r2_point": 0.8872,
+      "dir_acc_point": 52.28426395939086,
+      "model_name": "Ensemble (CatBoost+LightGBM+TCN+XGBoost)",
+      "mape_ci": {
+        "point": 1.7304,
+        "ci_low": 1.5384,
+        "ci_high": 1.9288,
+        "n_bootstrap": 10000,
+        "n_obs": 197
+      },
+      "dir_acc_ci": {
+        "point": 50.0,
+        "ci_low": 42.8571,
+        "ci_high": 57.1429,
+        "n_bootstrap": 10000,
+        "n_obs": 196
+      },
+      "model_metrics_point": {
+        "TCN": {
+          "mae": 3.35,
+          "rmse": 4.36,
+          "mape": 1.79,
+          "r2": 0.8781
+        },
+        "CatBoost": {
+          "mae": 3.25,
+          "rmse": 4.2,
+          "mape": 1.73,
+          "r2": 0.8872
+        },
+        "XGBoost": {
+          "mae": 3.25,
+          "rmse": 4.21,
+          "mape": 1.73,
+          "r2": 0.8864
+        },
+        "LightGBM": {
+          "mae": 3.25,
+          "rmse": 4.2,
+          "mape": 1.73,
+          "r2": 0.8868
+        },
+        "Ensemble": {
+          "mae": 3.25,
+          "rmse": 4.2,
+          "mape": 1.73,
+          "r2": 0.8872
+        }
+      },
+      "elapsed_seconds": 47.5
+    },
+    {
+      "ticker": "GOOGL",
+      "asset": "Alphabet",
+      "asset_class": "Акции (Tech)",
+      "ok": true,
+      "n_test": 197,
+      "n_rows": 981,
+      "mape_point": 1.34,
+      "r2_point": 0.9854,
+      "dir_acc_point": 52.79187817258884,
+      "model_name": "Ensemble (LightGBM+CatBoost)",
+      "mape_ci": {
+        "point": 1.3399,
+        "ci_low": 1.1657,
+        "ci_high": 1.5391,
+        "n_bootstrap": 10000,
+        "n_obs": 197
+      },
+      "dir_acc_ci": {
+        "point": 47.449,
+        "ci_low": 40.8163,
+        "ci_high": 54.5918,
+        "n_bootstrap": 10000,
+        "n_obs": 196
+      },
+      "model_metrics_point": {
+        "TCN": {
+          "mae": 4.42,
+          "rmse": 6.26,
+          "mape": 1.49,
+          "r2": 0.983
+        },
+        "CatBoost": {
+          "mae": 4.06,
+          "rmse": 5.85,
+          "mape": 1.36,
+          "r2": 0.9852
+        },
+        "XGBoost": {
+          "mae": 4.0,
+          "rmse": 5.73,
+          "mape": 1.34,
+          "r2": 0.9858
+        },
+        "LightGBM": {
+          "mae": 4.0,
+          "rmse": 5.73,
+          "mape": 1.34,
+          "r2": 0.9858
+        },
+        "Ensemble": {
+          "mae": 4.01,
+          "rmse": 5.81,
+          "mape": 1.34,
+          "r2": 0.9854
+        }
+      },
+      "elapsed_seconds": 45.6
+    },
+    {
+      "ticker": "META",
+      "asset": "Meta Platforms",
+      "asset_class": "Акции (Tech)",
+      "ok": true,
+      "n_test": 197,
+      "n_rows": 981,
+      "mape_point": 1.49,
+      "r2_point": 0.935,
+      "dir_acc_point": 50.76142131979695,
+      "model_name": "Ensemble (LightGBM+TCN+CatBoost)",
+      "mape_ci": {
+        "point": 1.4938,
+        "ci_low": 1.2747,
+        "ci_high": 1.7391,
+        "n_bootstrap": 10000,
+        "n_obs": 197
+      },
+      "dir_acc_ci": {
+        "point": 50.0,
+        "ci_low": 42.8571,
+        "ci_high": 57.1429,
+        "n_bootstrap": 10000,
+        "n_obs": 196
+      },
+      "model_metrics_point": {
+        "TCN": {
+          "mae": 9.82,
+          "rmse": 14.62,
+          "mape": 1.49,
+          "r2": 0.9347
+        },
+        "CatBoost": {
+          "mae": 9.76,
+          "rmse": 14.55,
+          "mape": 1.49,
+          "r2": 0.9353
+        },
+        "XGBoost": {
+          "mae": 9.77,
+          "rmse": 14.54,
+          "mape": 1.49,
+          "r2": 0.9354
+        },
+        "LightGBM": {
+          "mae": 9.8,
+          "rmse": 14.57,
+          "mape": 1.49,
+          "r2": 0.9352
+        },
+        "Ensemble": {
+          "mae": 9.82,
+          "rmse": 14.58,
+          "mape": 1.49,
+          "r2": 0.935
+        }
+      },
+      "elapsed_seconds": 35.9
+    },
+    {
+      "ticker": "AMZN",
+      "asset": "Amazon",
+      "asset_class": "Акции (Consumer)",
+      "ok": true,
+      "n_test": 197,
+      "n_rows": 981,
+      "mape_point": 1.42,
+      "r2_point": 0.9401,
+      "dir_acc_point": 56.852791878172596,
+      "model_name": "XGBoost",
+      "mape_ci": {
+        "point": 1.4153,
+        "ci_low": 1.2484,
+        "ci_high": 1.5949,
+        "n_bootstrap": 10000,
+        "n_obs": 197
+      },
+      "dir_acc_ci": {
+        "point": 52.551,
+        "ci_low": 45.4082,
+        "ci_high": 59.6939,
+        "n_bootstrap": 10000,
+        "n_obs": 196
+      },
+      "model_metrics_point": {
+        "TCN": {
+          "mae": 3.61,
+          "rmse": 4.71,
+          "mape": 1.57,
+          "r2": 0.9291
+        },
+        "CatBoost": {
+          "mae": 3.29,
+          "rmse": 4.36,
+          "mape": 1.43,
+          "r2": 0.9391
+        },
+        "XGBoost": {
+          "mae": 3.25,
+          "rmse": 4.33,
+          "mape": 1.42,
+          "r2": 0.9401
+        },
+        "LightGBM": {
+          "mae": 3.25,
+          "rmse": 4.34,
+          "mape": 1.42,
+          "r2": 0.9398
+        },
+        "Ensemble": {
+          "mae": 3.25,
+          "rmse": 4.33,
+          "mape": 1.42,
+          "r2": 0.9401
+        }
+      },
+      "elapsed_seconds": 41.2
+    },
+    {
+      "ticker": "TSLA",
+      "asset": "Tesla",
+      "asset_class": "Акции (Consumer)",
+      "ok": true,
+      "n_test": 197,
+      "n_rows": 981,
+      "mape_point": 2.18,
+      "r2_point": 0.9159,
+      "dir_acc_point": 47.20812182741117,
+      "model_name": "Ensemble (TCN+XGBoost)",
+      "mape_ci": {
+        "point": 2.1821,
+        "ci_low": 1.9583,
+        "ci_high": 2.4025,
+        "n_bootstrap": 10000,
+        "n_obs": 197
+      },
+      "dir_acc_ci": {
+        "point": 50.5102,
+        "ci_low": 43.3673,
+        "ci_high": 57.6531,
+        "n_bootstrap": 10000,
+        "n_obs": 196
+      },
+      "model_metrics_point": {
+        "TCN": {
+          "mae": 9.27,
+          "rmse": 11.55,
+          "mape": 2.23,
+          "r2": 0.9114
+        },
+        "CatBoost": {
+          "mae": 8.88,
+          "rmse": 11.08,
+          "mape": 2.14,
+          "r2": 0.9185
+        },
+        "XGBoost": {
+          "mae": 8.87,
+          "rmse": 11.1,
+          "mape": 2.15,
+          "r2": 0.9182
+        },
+        "LightGBM": {
+          "mae": 8.9,
+          "rmse": 11.14,
+          "mape": 2.15,
+          "r2": 0.9176
+        },
+        "Ensemble": {
+          "mae": 9.05,
+          "rmse": 11.26,
+          "mape": 2.18,
+          "r2": 0.9159
+        }
+      },
+      "elapsed_seconds": 34.2
+    },
+    {
+      "ticker": "JPM",
+      "asset": "JPMorgan Chase",
+      "asset_class": "Акции (Finance)",
+      "ok": true,
+      "n_test": 197,
+      "n_rows": 981,
+      "mape_point": 1.06,
+      "r2_point": 0.8321,
+      "dir_acc_point": 53.80710659898477,
+      "model_name": "Ensemble (LightGBM+XGBoost+CatBoost)",
+      "mape_ci": {
+        "point": 1.0644,
+        "ci_low": 0.9362,
+        "ci_high": 1.198,
+        "n_bootstrap": 10000,
+        "n_obs": 197
+      },
+      "dir_acc_ci": {
+        "point": 51.0204,
+        "ci_low": 43.8776,
+        "ci_high": 58.1633,
+        "n_bootstrap": 10000,
+        "n_obs": 196
+      },
+      "model_metrics_point": {
+        "TCN": {
+          "mae": 3.25,
+          "rmse": 4.28,
+          "mape": 1.07,
+          "r2": 0.8328
+        },
+        "CatBoost": {
+          "mae": 3.23,
+          "rmse": 4.29,
+          "mape": 1.06,
+          "r2": 0.8321
+        },
+        "XGBoost": {
+          "mae": 3.23,
+          "rmse": 4.29,
+          "mape": 1.06,
+          "r2": 0.832
+        },
+        "LightGBM": {
+          "mae": 3.23,
+          "rmse": 4.29,
+          "mape": 1.06,
+          "r2": 0.832
+        },
+        "Ensemble": {
+          "mae": 3.23,
+          "rmse": 4.29,
+          "mape": 1.06,
+          "r2": 0.8321
+        }
+      },
+      "elapsed_seconds": 58.4
+    },
+    {
+      "ticker": "XOM",
+      "asset": "ExxonMobil",
+      "asset_class": "Акции (Energy)",
+      "ok": true,
+      "n_test": 197,
+      "n_rows": 981,
+      "mape_point": 1.25,
+      "r2_point": 0.987,
+      "dir_acc_point": 59.390862944162436,
+      "model_name": "Ensemble (LightGBM+CatBoost)",
+      "mape_ci": {
+        "point": 1.2462,
+        "ci_low": 1.1075,
+        "ci_high": 1.3891,
+        "n_bootstrap": 10000,
+        "n_obs": 197
+      },
+      "dir_acc_ci": {
+        "point": 54.5918,
+        "ci_low": 47.449,
+        "ci_high": 61.2245,
+        "n_bootstrap": 10000,
+        "n_obs": 196
+      },
+      "model_metrics_point": {
+        "TCN": {
+          "mae": 1.67,
+          "rmse": 2.24,
+          "mape": 1.25,
+          "r2": 0.987
+        },
+        "CatBoost": {
+          "mae": 1.69,
+          "rmse": 2.26,
+          "mape": 1.26,
+          "r2": 0.9868
+        },
+        "XGBoost": {
+          "mae": 1.63,
+          "rmse": 2.2,
+          "mape": 1.22,
+          "r2": 0.9874
+        },
+        "LightGBM": {
+          "mae": 1.63,
+          "rmse": 2.2,
+          "mape": 1.22,
+          "r2": 0.9874
+        },
+        "Ensemble": {
+          "mae": 1.67,
+          "rmse": 2.24,
+          "mape": 1.25,
+          "r2": 0.987
+        }
+      },
+      "elapsed_seconds": 49.4
+    },
+    {
+      "ticker": "JNJ",
+      "asset": "Johnson & Johnson",
+      "asset_class": "Акции (Healthcare)",
+      "ok": true,
+      "n_test": 197,
+      "n_rows": 981,
+      "mape_point": 1.39,
+      "r2_point": 0.98,
+      "dir_acc_point": 48.223350253807105,
+      "model_name": "TCN",
+      "mape_ci": {
+        "point": 1.3929,
+        "ci_low": 1.2721,
+        "ci_high": 1.5126,
+        "n_bootstrap": 10000,
+        "n_obs": 197
+      },
+      "dir_acc_ci": {
+        "point": 54.0816,
+        "ci_low": 46.9388,
+        "ci_high": 61.2245,
+        "n_bootstrap": 10000,
+        "n_obs": 196
+      },
+      "model_metrics_point": {
+        "TCN": {
+          "mae": 2.95,
+          "rmse": 3.5,
+          "mape": 1.39,
+          "r2": 0.98
+        },
+        "CatBoost": {
+          "mae": 1.65,
+          "rmse": 2.18,
+          "mape": 0.78,
+          "r2": 0.9923
+        },
+        "XGBoost": {
+          "mae": 1.63,
+          "rmse": 2.15,
+          "mape": 0.77,
+          "r2": 0.9925
+        },
+        "LightGBM": {
+          "mae": 1.63,
+          "rmse": 2.15,
+          "mape": 0.77,
+          "r2": 0.9925
+        },
+        "Ensemble": {
+          "mae": 2.95,
+          "rmse": 3.5,
+          "mape": 1.39,
+          "r2": 0.98
+        }
+      },
+      "elapsed_seconds": 31.5
+    },
+    {
+      "ticker": "SPY",
+      "asset": "S&P 500 (SPY)",
+      "asset_class": "Индекс",
+      "ok": true,
+      "n_test": 197,
+      "n_rows": 981,
+      "mape_point": 0.59,
+      "r2_point": 0.958,
+      "dir_acc_point": 55.83756345177665,
+      "model_name": "Ensemble (XGBoost+CatBoost+LightGBM)",
+      "mape_ci": {
+        "point": 0.5902,
+        "ci_low": 0.5211,
+        "ci_high": 0.6642,
+        "n_bootstrap": 10000,
+        "n_obs": 197
+      },
+      "dir_acc_ci": {
+        "point": 54.0816,
+        "ci_low": 47.449,
+        "ci_high": 60.7143,
+        "n_bootstrap": 10000,
+        "n_obs": 196
+      },
+      "model_metrics_point": {
+        "TCN": {
+          "mae": 4.08,
+          "rmse": 5.31,
+          "mape": 0.6,
+          "r2": 0.957
+        },
+        "CatBoost": {
+          "mae": 3.98,
+          "rmse": 5.24,
+          "mape": 0.59,
+          "r2": 0.9581
+        },
+        "XGBoost": {
+          "mae": 3.98,
+          "rmse": 5.25,
+          "mape": 0.59,
+          "r2": 0.958
+        },
+        "LightGBM": {
+          "mae": 3.98,
+          "rmse": 5.25,
+          "mape": 0.59,
+          "r2": 0.958
+        },
+        "Ensemble": {
+          "mae": 3.98,
+          "rmse": 5.25,
+          "mape": 0.59,
+          "r2": 0.958
+        }
+      },
+      "elapsed_seconds": 50.7
+    },
+    {
+      "ticker": "QQQ",
+      "asset": "Nasdaq-100 (QQQ)",
+      "asset_class": "Индекс",
+      "ok": true,
+      "n_test": 197,
+      "n_rows": 981,
+      "mape_point": 0.82,
+      "r2_point": 0.9626,
+      "dir_acc_point": 57.360406091370564,
+      "model_name": "Ensemble (CatBoost+LightGBM+XGBoost)",
+      "mape_ci": {
+        "point": 0.8197,
+        "ci_low": 0.7263,
+        "ci_high": 0.9151,
+        "n_bootstrap": 10000,
+        "n_obs": 197
+      },
+      "dir_acc_ci": {
+        "point": 52.0408,
+        "ci_low": 44.898,
+        "ci_high": 59.1837,
+        "n_bootstrap": 10000,
+        "n_obs": 196
+      },
+      "model_metrics_point": {
+        "TCN": {
+          "mae": 5.78,
+          "rmse": 7.21,
+          "mape": 0.94,
+          "r2": 0.9542
+        },
+        "CatBoost": {
+          "mae": 5.03,
+          "rmse": 6.51,
+          "mape": 0.82,
+          "r2": 0.9627
+        },
+        "XGBoost": {
+          "mae": 5.03,
+          "rmse": 6.52,
+          "mape": 0.82,
+          "r2": 0.9626
+        },
+        "LightGBM": {
+          "mae": 5.03,
+          "rmse": 6.52,
+          "mape": 0.82,
+          "r2": 0.9626
+        },
+        "Ensemble": {
+          "mae": 5.03,
+          "rmse": 6.51,
+          "mape": 0.82,
+          "r2": 0.9626
+        }
+      },
+      "elapsed_seconds": 52.1
+    },
+    {
+      "ticker": "IWM",
+      "asset": "Russell 2000 (IWM)",
+      "asset_class": "Индекс",
+      "ok": true,
+      "n_test": 197,
+      "n_rows": 981,
+      "mape_point": 0.98,
+      "r2_point": 0.9559,
+      "dir_acc_point": 57.868020304568525,
+      "model_name": "Ensemble (LightGBM+TCN+XGBoost)",
+      "mape_ci": {
+        "point": 0.9775,
+        "ci_low": 0.8739,
+        "ci_high": 1.0878,
+        "n_bootstrap": 10000,
+        "n_obs": 197
+      },
+      "dir_acc_ci": {
+        "point": 50.5102,
+        "ci_low": 43.3673,
+        "ci_high": 57.1429,
+        "n_bootstrap": 10000,
+        "n_obs": 196
+      },
+      "model_metrics_point": {
+        "TCN": {
+          "mae": 2.45,
+          "rmse": 3.14,
+          "mape": 0.98,
+          "r2": 0.9555
+        },
+        "CatBoost": {
+          "mae": 2.5,
+          "rmse": 3.14,
+          "mape": 0.99,
+          "r2": 0.9557
+        },
+        "XGBoost": {
+          "mae": 2.47,
+          "rmse": 3.13,
+          "mape": 0.98,
+          "r2": 0.956
+        },
+        "LightGBM": {
+          "mae": 2.48,
+          "rmse": 3.12,
+          "mape": 0.98,
+          "r2": 0.9561
+        },
+        "Ensemble": {
+          "mae": 2.46,
+          "rmse": 3.13,
+          "mape": 0.98,
+          "r2": 0.9559
+        }
+      },
+      "elapsed_seconds": 43.2
+    },
+    {
+      "ticker": "EURUSD=X",
+      "asset": "EUR/USD",
+      "asset_class": "Валюта",
+      "ok": false,
+      "reason": "error: Недостаточно данных. Нужно минимум ~120 торговых дней."
+    },
+    {
+      "ticker": "USDJPY=X",
+      "asset": "USD/JPY",
+      "asset_class": "Валюта",
+      "ok": false,
+      "reason": "error: Недостаточно данных. Нужно минимум ~120 торговых дней."
+    },
+    {
+      "ticker": "GBPUSD=X",
+      "asset": "GBP/USD",
+      "asset_class": "Валюта",
+      "ok": false,
+      "reason": "error: Недостаточно данных. Нужно минимум ~120 торговых дней."
+    },
+    {
+      "ticker": "TLT",
+      "asset": "20+ Year T-Bond ETF",
+      "asset_class": "Облигации",
+      "ok": true,
+      "n_test": 197,
+      "n_rows": 981,
+      "mape_point": 0.47,
+      "r2_point": 0.8761,
+      "dir_acc_point": 55.83756345177665,
+      "model_name": "CatBoost",
+      "mape_ci": {
+        "point": 0.4714,
+        "ci_low": 0.4229,
+        "ci_high": 0.522,
+        "n_bootstrap": 10000,
+        "n_obs": 197
+      },
+      "dir_acc_ci": {
+        "point": 42.3469,
+        "ci_low": 35.2041,
+        "ci_high": 49.4898,
+        "n_bootstrap": 10000,
+        "n_obs": 196
+      },
+      "model_metrics_point": {
+        "TCN": {
+          "mae": 0.46,
+          "rmse": 0.58,
+          "mape": 0.53,
+          "r2": 0.8411
+        },
+        "CatBoost": {
+          "mae": 0.41,
+          "rmse": 0.51,
+          "mape": 0.47,
+          "r2": 0.8761
+        },
+        "XGBoost": {
+          "mae": 0.41,
+          "rmse": 0.51,
+          "mape": 0.47,
+          "r2": 0.8751
+        },
+        "LightGBM": {
+          "mae": 0.41,
+          "rmse": 0.51,
+          "mape": 0.48,
+          "r2": 0.8751
+        },
+        "Ensemble": {
+          "mae": 0.41,
+          "rmse": 0.51,
+          "mape": 0.47,
+          "r2": 0.8761
+        }
+      },
+      "elapsed_seconds": 32.9
+    },
+    {
+      "ticker": "HYG",
+      "asset": "High-Yield Bond ETF",
+      "asset_class": "Облигации",
+      "ok": true,
+      "n_test": 197,
+      "n_rows": 981,
+      "mape_point": 0.19,
+      "r2_point": 0.9486,
+      "dir_acc_point": 54.314720812182735,
+      "model_name": "Ensemble (CatBoost+XGBoost+LightGBM)",
+      "mape_ci": {
+        "point": 0.1867,
+        "ci_low": 0.1639,
+        "ci_high": 0.2107,
+        "n_bootstrap": 10000,
+        "n_obs": 197
+      },
+      "dir_acc_ci": {
+        "point": 46.9388,
+        "ci_low": 39.7959,
+        "ci_high": 54.0816,
+        "n_bootstrap": 10000,
+        "n_obs": 196
+      },
+      "model_metrics_point": {
+        "TCN": {
+          "mae": 0.7,
+          "rmse": 0.73,
+          "mape": 0.89,
+          "r2": 0.3075
+        },
+        "CatBoost": {
+          "mae": 0.15,
+          "rmse": 0.2,
+          "mape": 0.19,
+          "r2": 0.9481
+        },
+        "XGBoost": {
+          "mae": 0.15,
+          "rmse": 0.2,
+          "mape": 0.19,
+          "r2": 0.9479
+        },
+        "LightGBM": {
+          "mae": 0.15,
+          "rmse": 0.2,
+          "mape": 0.19,
+          "r2": 0.9479
+        },
+        "Ensemble": {
+          "mae": 0.15,
+          "rmse": 0.2,
+          "mape": 0.19,
+          "r2": 0.9486
+        }
+      },
+      "elapsed_seconds": 40.9
+    },
+    {
+      "ticker": "LQD",
+      "asset": "Investment-Grade Bond",
+      "asset_class": "Облигации",
+      "ok": true,
+      "n_test": 197,
+      "n_rows": 981,
+      "mape_point": 0.27,
+      "r2_point": 0.8673,
+      "dir_acc_point": 50.76142131979695,
+      "model_name": "Ensemble (CatBoost+XGBoost+LightGBM)",
+      "mape_ci": {
+        "point": 0.2667,
+        "ci_low": 0.239,
+        "ci_high": 0.2953,
+        "n_bootstrap": 10000,
+        "n_obs": 197
+      },
+      "dir_acc_ci": {
+        "point": 43.3673,
+        "ci_low": 36.7347,
+        "ci_high": 50.5102,
+        "n_bootstrap": 10000,
+        "n_obs": 196
+      },
+      "model_metrics_point": {
+        "TCN": {
+          "mae": 0.32,
+          "rmse": 0.41,
+          "mape": 0.3,
+          "r2": 0.8339
+        },
+        "CatBoost": {
+          "mae": 0.29,
+          "rmse": 0.36,
+          "mape": 0.27,
+          "r2": 0.8673
+        },
+        "XGBoost": {
+          "mae": 0.29,
+          "rmse": 0.36,
+          "mape": 0.27,
+          "r2": 0.8675
+        },
+        "LightGBM": {
+          "mae": 0.29,
+          "rmse": 0.36,
+          "mape": 0.27,
+          "r2": 0.8675
+        },
+        "Ensemble": {
+          "mae": 0.29,
+          "rmse": 0.36,
+          "mape": 0.27,
+          "r2": 0.8673
+        }
+      },
+      "elapsed_seconds": 45.3
+    }
+  ],
+  "by_class": {
+    "Акции (Consumer)": {
+      "n": 2,
+      "mean_mape": 1.8,
+      "mean_dir_acc": 52.0305,
+      "mape_ci": {
+        "ci_low": 1.42,
+        "ci_high": 2.18
+      },
+      "dir_acc_ci": {
+        "ci_low": 47.2081,
+        "ci_high": 56.8528
+      }
+    },
+    "Акции (Energy)": {
+      "n": 1,
+      "mean_mape": 1.25,
+      "mean_dir_acc": 59.390862944162436,
+      "mape_ci": null,
+      "dir_acc_ci": null
+    },
+    "Акции (Finance)": {
+      "n": 1,
+      "mean_mape": 1.06,
+      "mean_dir_acc": 53.80710659898477,
+      "mape_ci": null,
+      "dir_acc_ci": null
+    },
+    "Акции (Healthcare)": {
+      "n": 1,
+      "mean_mape": 1.39,
+      "mean_dir_acc": 48.223350253807105,
+      "mape_ci": null,
+      "dir_acc_ci": null
+    },
+    "Акции (Tech)": {
+      "n": 5,
+      "mean_mape": 1.338,
+      "mean_dir_acc": 51.5736,
+      "mape_ci": {
+        "ci_low": 1.12,
+        "ci_high": 1.562
+      },
+      "dir_acc_ci": {
+        "ci_low": 50.0508,
+        "ci_high": 52.8934
+      }
+    },
+    "Индекс": {
+      "n": 3,
+      "mean_mape": 0.7967,
+      "mean_dir_acc": 57.022,
+      "mape_ci": {
+        "ci_low": 0.59,
+        "ci_high": 0.98
+      },
+      "dir_acc_ci": {
+        "ci_low": 55.8376,
+        "ci_high": 57.868
+      }
+    },
+    "Крипто": {
+      "n": 5,
+      "mean_mape": 2.452,
+      "mean_dir_acc": 51.2027,
+      "mape_ci": {
+        "ci_low": 1.976,
+        "ci_high": 2.928
+      },
+      "dir_acc_ci": {
+        "ci_low": 49.6907,
+        "ci_high": 52.4399
+      }
+    },
+    "Облигации": {
+      "n": 3,
+      "mean_mape": 0.31,
+      "mean_dir_acc": 53.6379,
+      "mape_ci": {
+        "ci_low": 0.19,
+        "ci_high": 0.47
+      },
+      "dir_acc_ci": {
+        "ci_low": 50.7614,
+        "ci_high": 55.8376
+      }
+    },
+    "Сырьё": {
+      "n": 4,
+      "mean_mape": 2.38,
+      "mean_dir_acc": 52.5381,
+      "mape_ci": {
+        "ci_low": 1.62,
+        "ci_high": 2.855
+      },
+      "dir_acc_ci": {
+        "ci_low": 45.9391,
+        "ci_high": 59.1371
+      }
+    },
+    "Энергия": {
+      "n": 2,
+      "mean_mape": 2.43,
+      "mean_dir_acc": 52.0305,
+      "mape_ci": {
+        "ci_low": 2.04,
+        "ci_high": 2.82
+      },
+      "dir_acc_ci": {
+        "ci_low": 51.7766,
+        "ci_high": 52.2843
+      }
+    }
+  }
+}

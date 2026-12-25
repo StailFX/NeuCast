@@ -1,44 +1,62 @@
+# ─── Core deps (required by app/ and tools/) ─────────────────────────
+#
+# Tested on Python 3.11 and 3.12. Foundation-model deps (Chronos /
+# TimesFM / uni2ts / NGBoost) are split into requirements-foundation.txt
+# because they have Python<3.12 constraints and are opt-in (run_prediction
+# does graceful fallback when missing). Install order on a fresh VM:
+#
+#   python3.12 -m venv venv && source venv/bin/activate
+#   pip install -U pip wheel
+#   pip install -r requirements.txt
+#   # then optional foundation models if Python <= 3.11:
+#   pip install -r requirements-foundation.txt
+#
+# Or just run: bash scripts/setup.sh
+
+# Web / server
 fastapi>=0.100.0
 uvicorn>=0.23.0
 uvloop>=0.19.0
 httptools>=0.6.0
 jinja2>=3.1.0
 sqlalchemy>=2.0.0
+python-multipart>=0.0.6
+celery>=5.3.0
+redis>=5.0.0
+websockets>=12.0
+psycopg2-binary>=2.9.0
+asyncpg>=0.29.0          # async Postgres for app/highfreq L2 ingest
+
+# Numerics / data
 pandas>=2.0.0
 numpy>=1.24.0
+pyarrow>=12.0.0          # required by pandas for .parquet I/O — used by HFT pretrain
 yfinance>=0.2.18
-tensorflow>=2.13.0
-scikit-learn>=1.3.0
-python-multipart>=0.0.6
-catboost>=1.2
-xgboost>=2.0.0
-lightgbm>=4.0.0
+fredapi>=0.5.0           # FRED macro features (graceful skip if FRED_API_KEY unset)
 PyWavelets>=1.4.0
 h5py>=3.9.0
 fpdf2>=2.7.0
-psycopg2-binary>=2.9.0
-celery>=5.3.0
-redis>=5.0.0
+
+# ML — TF stack
+tensorflow>=2.13.0
+tf-keras>=2.15           # legacy Keras 2 — required to load weights/best_model.h5
+                         #   which was saved by Keras 2.15 (SlicingOpLambda layer).
+                         #   app.prediction sets TF_USE_LEGACY_KERAS=1 at import time.
+scikit-learn>=1.3.0
+catboost>=1.2
+xgboost>=2.0.0
+lightgbm>=4.0.0
+hmmlearn>=0.3            # HMM-based regime detection in app.prediction._detect_regime
+                         #   (quantile fallback if missing, but HMM gives better regimes)
+shap>=0.43.0
+
+# Torch — used by transformers, optional foundation models
 transformers>=4.30.0
 torch>=2.0.0
-shap>=0.43.0
-websockets>=12.0
-# Async Postgres for the high-frequency ingest pipeline (app/highfreq).
-# Lightweight (~5MB), used only by the highfreq L2 consumer container.
-asyncpg>=0.29.0
-# Optional: Foundation models для time-series (Tier 4, 5.2, 5.3 opt-in checkbox).
-# При отсутствии любой из библиотек foundation.py делает graceful fallback.
-# Если установлены несколько — run_prediction ансамблирует их прогнозы (ниже variance).
-# ВНИМАНИЕ: веса Moirai (uni2ts) под CC-BY-NC-4.0 (non-commercial) — по дефолту
-# отключён в FOUNDATION_MODELS, включается явно: FOUNDATION_MODELS="chronos,timesfm,moirai".
-# uni2ts тянет heavy deps (~1GB): gluonts, lightning, jax, torch (CPU). Опционален.
-chronos-forecasting>=1.4.0
-timesfm>=1.3.0
-uni2ts>=1.2.0
-# Tier 5.4: Locally-adaptive calibration через NGBoost (opt-in, LOCAL_CALIBRATION=1).
-# Модель оценивает σ(x) → локальный inflation-коэффициент для conformal bands.
-# Graceful fallback (ratio=1.0) при отсутствии либы.
-ngboost>=0.5.0
-# Code-review C-2 (2026-05-04): Argon2 KDF for password hashing (replaces
-# unsalted SHA-256). OWASP-recommended for new password storage.
-argon2-cffi>=23.1.0
+
+# Hyperparameter search (tools/optuna_search_tcn.py)
+optuna>=4.0
+optuna-dashboard>=0.15
+
+# Security
+argon2-cffi>=23.1.0       # Argon2 password hashing (replaced unsalted SHA-256)

@@ -1,0 +1,110 @@
+{
+  "study_name": "neucast_tcn_v1",
+  "n_trials_complete": 342,
+  "n_trials_running": 3,
+  "n_trials_failed": 0,
+  "best_trial_number": 196,
+  "best_objective": 0.2275758514021898,
+  "best_params": {
+    "BOOST_EARLY_STOP": 120,
+    "BOOST_ITERS": 1500,
+    "EMBARGO_DAYS": 10,
+    "HF_SAMPLE_WEIGHT_HALF_LIFE": 1140,
+    "TCN_FINE_TUNE_EPOCHS": 13,
+    "TCN_FINE_TUNE_PATIENCE": 7,
+    "TCN_SNAPSHOT_LAST_N": 1
+  },
+  "best_mean_mape": 1.1667,
+  "best_mean_dir_acc": 55.6515,
+  "best_per_ticker": [
+    {
+      "ok": true,
+      "mape": 1.67,
+      "r2": 0.9869,
+      "dir_acc": 52.23367697594502,
+      "ticker": "BTC-USD",
+      "elapsed_seconds": 53.1
+    },
+    {
+      "ok": true,
+      "mape": 1.24,
+      "r2": 0.9718,
+      "dir_acc": 58.88324873096447,
+      "ticker": "GC=F",
+      "elapsed_seconds": 37.8
+    },
+    {
+      "ok": true,
+      "mape": 0.59,
+      "r2": 0.958,
+      "dir_acc": 55.83756345177665,
+      "ticker": "SPY",
+      "elapsed_seconds": 42.2
+    }
+  ],
+  "sampled_env_vars": {
+    "TCN_FINE_TUNE_EPOCHS": "13",
+    "TCN_FINE_TUNE_PATIENCE": "7",
+    "TCN_SNAPSHOT_LAST_N": "1",
+    "BOOST_ITERS": "1500",
+    "BOOST_EARLY_STOP": "120",
+    "EMBARGO_DAYS": "10",
+    "HF_SAMPLE_WEIGHT_HALF_LIFE": "1140"
+  },
+  "top_10_trials": [
+    {
+      "trial_number": 196,
+      "objective": 0.2275758514021898
+    },
+    {
+      "trial_number": 108,
+      "objective": 0.22843854175751974
+    },
+    {
+      "trial_number": 129,
+      "objective": 0.2295506837964659
+    },
+    {
+      "trial_number": 23,
+      "objective": 0.2296006837964659
+    },
+    {
+      "trial_number": 98,
+      "objective": 0.2296006837964659
+    },
+    {
+      "trial_number": 122,
+      "objective": 0.2296006837964659
+    },
+    {
+      "trial_number": 60,
+      "objective": 0.22961735046313256
+    },
+    {
+      "trial_number": 238,
+      "objective": 0.22961735046313256
+    },
+    {
+      "trial_number": 245,
+      "objective": 0.22961735046313256
+    },
+    {
+      "trial_number": 321,
+      "objective": 0.22961735046313256
+    }
+  ],
+  "validation_tickers": [
+    "BTC-USD",
+    "GC=F",
+    "SPY"
+  ],
+  "since_days": 1500,
+  "days_ahead": 30,
+  "objective_formula": "0.5 * (mean_MAPE / 100) + 0.5 * (1 - mean_dir_acc / 100)",
+  "extracted_at": "2026-05-23T15:28:45.032418Z",
+  "notes": [
+    "Extracted directly from SQLite study DB after worker #1 was OOM-killed.",
+    "Worker #2 and #3 still running but study DB has all completed trial data.",
+    "Objective spread 0.228-0.236 = HP choice has small effect, model already robust."
+  ]
+}

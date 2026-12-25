@@ -1,4 +1,10 @@
 import os
+# weights/best_model.h5 was saved by Keras 2.15 (uses SlicingOpLambda layer).
+# TF >= 2.16 ships Keras 3 by default and can't load that layer. Route tf.keras
+# back to legacy Keras 2 via tf-keras before any TF import happens. The
+# setdefault means callers can override by exporting TF_USE_LEGACY_KERAS=0.
+os.environ.setdefault("TF_USE_LEGACY_KERAS", "1")
+
 import json
 import hashlib
 import pickle
@@ -24,6 +30,7 @@ TCN_EPOCHS = int(os.getenv("TCN_FINE_TUNE_EPOCHS", "10"))            # было 
 TCN_PATIENCE = int(os.getenv("TCN_FINE_TUNE_PATIENCE", "3"))         # было 7
 BOOST_ITERS = int(os.getenv("BOOST_ITERS", "500"))
 BOOST_EARLY_STOP = int(os.getenv("BOOST_EARLY_STOP", "80"))
+BOOST_LEARNING_RATE = float(os.getenv("BOOST_LEARNING_RATE", "0.03"))
 MC_SIMS = int(os.getenv("MC_SIMS", "1000"))
 YF_CACHE_TTL = int(os.getenv("YF_CACHE_TTL", "1800"))                # 30 мин кэша YFinance
 BOOST_CACHE_TTL = int(os.getenv("BOOST_CACHE_TTL", "3600"))          # 1 час кэша обученных бустингов
@@ -1323,7 +1330,7 @@ def run_prediction(df: pd.DataFrame, days_ahead: int, sentiment_score: float = 0
         def _train_catboost():
             from catboost import CatBoostRegressor
             m = CatBoostRegressor(
-                iterations=BOOST_ITERS, learning_rate=0.03, depth=5, l2_leaf_reg=5,
+                iterations=BOOST_ITERS, learning_rate=BOOST_LEARNING_RATE, depth=5, l2_leaf_reg=5,
                 random_strength=0.5, bagging_temperature=0.3,
                 verbose=0, early_stopping_rounds=BOOST_EARLY_STOP,
                 thread_count=per_model_threads,
@@ -1335,7 +1342,7 @@ def run_prediction(df: pd.DataFrame, days_ahead: int, sentiment_score: float = 0
         def _train_xgboost():
             import xgboost as xgb
             m = xgb.XGBRegressor(
-                n_estimators=BOOST_ITERS, learning_rate=0.03, max_depth=5,
+                n_estimators=BOOST_ITERS, learning_rate=BOOST_LEARNING_RATE, max_depth=5,
                 subsample=0.8, colsample_bytree=0.6,
                 reg_alpha=0.5, reg_lambda=2.0,
                 early_stopping_rounds=BOOST_EARLY_STOP, verbosity=0,
@@ -1348,7 +1355,7 @@ def run_prediction(df: pd.DataFrame, days_ahead: int, sentiment_score: float = 0
         def _train_lightgbm():
             import lightgbm as lgbm
             m = lgbm.LGBMRegressor(
-                n_estimators=BOOST_ITERS, learning_rate=0.03, max_depth=5,
+                n_estimators=BOOST_ITERS, learning_rate=BOOST_LEARNING_RATE, max_depth=5,
                 num_leaves=31, subsample=0.8, colsample_bytree=0.6,
                 reg_alpha=0.5, reg_lambda=2.0, verbose=-1,
                 n_jobs=per_model_threads,
@@ -2217,11 +2224,21 @@ def run_prediction(df: pd.DataFrame, days_ahead: int, sentiment_score: float = 0
         atr_pct=atr_pct_test,
     )
 
+    # Per-model OOS arrays for DM-test downstream (bootstrap_full_27.py v2).
+    # Returns are the canonical scale for Diebold-Mariano in finance lit.
+    per_model_returns_test = {
+        name: np.asarray(arr[train_seq_end:], dtype=np.float64).tolist()
+        for name, arr in all_preds.items()
+    }
+    y_true_returns_test = log_returns[SEQ_LEN + train_seq_end:].tolist()
+
     return {
         "dates": dates,
         "y_act": actual_prices,
         "y_pred": pred_prices,
         "train_size": train_seq_end,
+        "per_model_returns_test": per_model_returns_test,
+        "y_true_returns_test": y_true_returns_test,
         "mae": mae, "rmse": rmse, "mape": mape, "r2": r2,
         "dir_acc": dir_acc,
         "model_name": model_name,
