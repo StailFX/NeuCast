@@ -1,0 +1,123 @@
+"""Unit tests for the live 4h paper-trading runner (SIM-ONLY, mocked REST)."""
+from __future__ import annotations
+
+import json
+import urllib.parse
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from app.highfreq.portfolio_live_runner import (
+    format_prometheus_metrics,
+    load_paper_state,
+    run_once,
+)
+
+
+def _make_mock_binance_fetcher(
+    symbols: tuple[str, ...],
+    n_closed_bars: int = 420,
+    include_inflight_bar: bool = True,
+    seed: int = 21,
+):
+    """Return a deterministic mock HTTP JSON fetcher mimicking Binance Spot & Futures REST."""
+    rng = np.random.default_rng(seed)
+    step_ms = 4 * 3600 * 1000
+    base_ms = int(pd.Timestamp("2026-10-01 00:00:00+00:00").value // 10**6)
+    total_bars = n_closed_bars + (1 if include_inflight_bar else 0)
+    # serverTime is 5 minutes after the close of bar (n_closed_bars - 1)
+    server_time_ms = base_ms + n_closed_bars * step_ms + 300_000
+
+    store: dict[str, dict[str, list[Any]]] = {}
+    for j, sym in enumerate(symbols):
+        rets = rng.normal(0.00015 * (1 if j % 2 == 0 else -1), 0.012 + 0.002 * j, size=total_bars)
+        close = 100.0 * np.cumprod(1.0 + rets)
+        open_p = np.concatenate([[100.0], close[:-1]])
+        high = np.maximum(open_p, close) * 1.004
+        low = np.minimum(open_p, close) * 0.996
+        spot_close = close * (1.0 - 0.0002)
+
+        fk = []
+        sk = []
+        fr = []
+        for i in range(total_bars):
+            ot = base_ms + i * step_ms
+            ct = ot + step_ms - 1
+            fk.append([ot, str(open_p[i]), str(high[i]), str(low[i]), str(close[i]), "5000.0", ct])
+            sk.append([ot, str(open_p[i]), str(high[i]), str(low[i]), str(spot_close[i]), "4000.0", ct])
+            if i % 2 == 0 and ot <= server_time_ms:
+                rate = 0.0002 if j < 3 else -0.00005
+                fr.append({"fundingTime": ot, "fundingRate": str(rate)})
+        store[sym] = {"fk": fk, "sk": sk, "fr": fr}
+
+    def fetch(url: str) -> Any:
+        if "/fapi/v1/time" in url:
+            return {"serverTime": server_time_ms}
+        parsed = urllib.parse.urlparse(url)
+        qs = urllib.parse.parse_qs(parsed.query)
+        sym = qs["symbol"][0]
+        if "/fapi/v1/klines" in url:
+            return store[sym]["fk"]
+        if "/api/v3/klines" in url:
+            return store[sym]["sk"]
+        if "/fapi/v1/fundingRate" in url:
+            return store[sym]["fr"]
+        raise AssertionError(f"Unexpected URL: {url}")
+
+    return fetch, base_ms + (n_closed_bars - 1) * step_ms
+
+
+def test_live_runner_drops_inflight_bar_and_is_idempotent(tmp_path: Path) -> None:
+    syms = ("BTCUSDT", "ETHUSDT", "BNBUSDT", "SOLUSDT", "XRPUSDT", "ADAUSDT")
+    fetcher, expected_last_ms = _make_mock_binance_fetcher(syms, n_closed_bars=420, include_inflight_bar=True)
+
+    # First run initializes at the latest strictly CLOSED bar (ignoring the in-flight bar!)
+    s1, e1 = run_once(tmp_path, symbols=syms, http_get_json=fetcher)
+    assert len(e1) == 1
+    assert s1.n_bars_processed == 1
+    assert s1.is_paper_only is True
+    assert pd.Timestamp(s1.last_bar_ts) == pd.Timestamp(expected_last_ms, unit="ms", tz="UTC")
+    assert (tmp_path / "portfolio_paper_state.json").exists()
+    assert (tmp_path / "portfolio_paper_ledger.jsonl").exists()
+    assert (tmp_path / "portfolio_paper.prom").exists()
+
+    # Re-running on the exact same closed bar MUST be a pure idempotent no-op!
+    s2, e2 = run_once(tmp_path, symbols=syms, http_get_json=fetcher)
+    assert e2 == []
+    assert s2.n_bars_processed == 1
+    assert s2.equity_retail_usd == pytest.approx(s1.equity_retail_usd)
+    assert s2.equity_maker_usd == pytest.approx(s1.equity_maker_usd)
+    assert len((tmp_path / "portfolio_paper_ledger.jsonl").read_text().splitlines()) == 1
+
+
+def test_live_runner_advances_across_new_bars_and_survives_restart(tmp_path: Path) -> None:
+    syms = ("BTCUSDT", "ETHUSDT", "BNBUSDT", "SOLUSDT", "XRPUSDT", "ADAUSDT")
+    fetcher_t0, _ = _make_mock_binance_fetcher(syms, n_closed_bars=420, include_inflight_bar=False, seed=7)
+    s0, e0 = run_once(tmp_path, symbols=syms, http_get_json=fetcher_t0)
+    assert len(e0) == 1
+    assert s0.gross_perp_leverage > 0.0
+    assert s0.gross_spot_exposure > 0.0  # carry sleeve active on positive-funding coins
+
+    # Advance exchange clock by 2 closed 4h bars (simulating missed cron + catch-up!)
+    fetcher_t2, last_ms_t2 = _make_mock_binance_fetcher(syms, n_closed_bars=422, include_inflight_bar=True, seed=7)
+    s2, e2 = run_once(tmp_path, symbols=syms, http_get_json=fetcher_t2)
+    assert len(e2) == 2
+    assert s2.n_bars_processed == 3
+    assert pd.Timestamp(s2.last_bar_ts) == pd.Timestamp(last_ms_t2, unit="ms", tz="UTC")
+    assert s2.equity_maker_usd >= s2.equity_retail_usd  # lower fees -> higher equity
+
+    # Reload from disk (crash-restart check) and verify Prometheus textfile format
+    reloaded = load_paper_state(tmp_path / "portfolio_paper_state.json")
+    assert reloaded.n_bars_processed == 3
+    assert reloaded.equity_retail_usd == pytest.approx(s2.equity_retail_usd)
+    prom_text = format_prometheus_metrics(reloaded)
+    assert 'neucast_portfolio_equity_usd{tier="retail_taker_5bp"}' in prom_text
+    assert 'neucast_portfolio_bars_processed_total 3' in prom_text
+    assert len((tmp_path / "portfolio_paper_ledger.jsonl").read_text().splitlines()) == 3
+    # Verify JSONL lines are valid JSON
+    for line in (tmp_path / "portfolio_paper_ledger.jsonl").read_text().splitlines():
+        row = json.loads(line)
+        assert "bar_ts" in row and "equity_retail_usd" in row

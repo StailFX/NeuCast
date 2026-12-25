@@ -1,0 +1,15 @@
+[Unit]
+Description=NeuCast 15-Pair 4h Forward Paper-Trading Tick (SIM-ONLY)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=stailfx
+WorkingDirectory=/opt/neucast
+Environment=PYTHONPATH=/opt/neucast
+ExecStart=/opt/neucast/venv/bin/python -B -m app.highfreq.portfolio_live_runner --state-dir /var/lib/neucast-portfolio-paper --prom-out /var/lib/node_exporter/textfile_collector/neucast_portfolio_paper.prom
+StandardOutput=journal
+StandardError=journal
+TimeoutStartSec=120
+Nice=10

@@ -1,0 +1,11 @@
+[Unit]
+Description=Run NeuCast 15-Pair 4h Forward Paper-Trader 2 minutes after every 4h UTC bar close
+
+[Timer]
+OnCalendar=*-*-* 00,04,08,12,16,20:02:00 UTC
+Persistent=true
+RandomizedDelaySec=15
+Unit=neucast-portfolio-paper.service
+
+[Install]
+WantedBy=timers.target
