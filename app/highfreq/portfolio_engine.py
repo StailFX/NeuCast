@@ -40,17 +40,17 @@ BARS_PER_YEAR_4H: float = 365.0 * BARS_PER_DAY_4H
 
 @dataclass(frozen=True)
 class PortfolioEngineConfig:
-    """Immutable configuration for the Multi-Strategy Crypto Portfolio Engine."""
+    """Immutable configuration for the Multi-Strategy Crypto Portfolio Engine (V2)."""
 
-    # Sleeve allocation weights (applied before portfolio scale)
-    w_carry: float = 0.30
+    # Sleeve allocation weights (symmetric 50/50 MN+CTA risk-parity + 25% Carry)
+    w_carry: float = 0.25
     carry_notional_mult: float = 1.50
-    w_market_neutral: float = 0.35
-    w_trend_cta: float = 0.35
+    w_market_neutral: float = 0.375
+    w_trend_cta: float = 0.375
     portfolio_scale: float = 1.50
 
-    # Sleeve 1: Delta-Neutral Carry parameters
-    carry_top_k: int = 5
+    # Sleeve 1: Delta-Neutral Carry parameters (top-8 across 30 pairs, auto-capped by n_s)
+    carry_top_k: int = 8
     carry_notional_budget: float = 0.80
     carry_enter_ann_pct: float = 6.0
     carry_exit_ann_pct: float = 1.5
@@ -58,7 +58,9 @@ class PortfolioEngineConfig:
     carry_min_hold_bars: int = 24
     carry_min_basis_bps: float = -15.0
 
-    # Sleeve 2 & 3: Volatility targeting & leverage caps
+    # Sleeve 2 & 3: Volatility targeting, beta neutrality & leverage caps
+    beta_neutral_mn: bool = True
+    beta_reference_symbol: str = "BTCUSDT"
     mn_target_vol: float = 0.14
     mn_max_leverage: float = 2.0
     cta_target_vol: float = 0.14
@@ -91,6 +93,30 @@ def _cross_sectional_zscore(mat: np.ndarray, *, clip: float = 2.5) -> np.ndarray
     return np.clip(np.nan_to_num(z, nan=0.0, posinf=0.0, neginf=0.0), -clip, clip)
 
 
+def beta_neutralize_weights(raw_w: np.ndarray, beta_m: np.ndarray) -> np.ndarray:
+    """Project each row of ``raw_w`` onto the orthogonal complement of ``span([1, beta_t])``.
+
+    Enforces exact dollar neutrality ``sum(w) == 0`` AND exact market-beta
+    neutrality ``sum(w * beta) == 0``, then normalizes L1 gross leverage to 1.0.
+    """
+    n_t, n_s = raw_w.shape
+    out = np.zeros_like(raw_w, dtype=float)
+    ones = np.ones(n_s, dtype=float)
+    for t in range(n_t):
+        w = raw_w[t].astype(float).copy()
+        b = np.clip(np.nan_to_num(beta_m[t], nan=1.0, posinf=3.0, neginf=0.2), 0.2, 3.0)
+        a_mat = np.column_stack([ones, b])
+        ata = a_mat.T @ a_mat
+        if n_s >= 3 and abs(float(np.linalg.det(ata))) > 1e-10:
+            coeff = np.linalg.solve(ata, a_mat.T @ w)
+            w = w - a_mat @ coeff
+        else:
+            w = w - float(np.mean(w))
+        l1 = float(np.sum(np.abs(w)))
+        out[t] = (w / l1) if l1 > 1e-9 else 0.0
+    return out
+
+
 def load_universe_from_json_gz(
     path: str | Path,
 ) -> tuple[dict[str, pd.DataFrame], pd.DatetimeIndex, str]:
@@ -113,7 +139,15 @@ def load_universe_from_json_gz(
         fk["ts"] = pd.to_datetime(fk["open_ms"], unit="ms", utc=True)
         fk = fk.drop_duplicates("ts").sort_values("ts").set_index("ts")
 
-        sk = pd.DataFrame(payload["spot_4h"], columns=["open_ms", "spot_close", "spot_qvol"])
+        s_raw = payload["spot_4h"]
+        if s_raw and len(s_raw[0]) >= 4:
+            sk = pd.DataFrame(
+                [row[:4] for row in s_raw],
+                columns=["open_ms", "spot_close", "spot_qvol", "spot_taker_buy_base"],
+            )
+        else:
+            sk = pd.DataFrame(s_raw, columns=["open_ms", "spot_close", "spot_qvol"])
+            sk["spot_taker_buy_base"] = np.nan
         sk["ts"] = pd.to_datetime(sk["open_ms"], unit="ms", utc=True)
         sk = sk.drop_duplicates("ts").sort_values("ts").set_index("ts")
 
@@ -290,22 +324,32 @@ def run_multi_sleeve_portfolio(
     ann_fund_m = np.zeros((n_t, n_s), dtype=float)
     rv_m = np.zeros((n_t, n_s), dtype=float)
     ann_vol_m = np.zeros((n_t, n_s), dtype=float)
+    beta_m = np.ones((n_t, n_s), dtype=float)
     f_carry = np.zeros((n_t, n_s), dtype=float)
     f_mom = np.zeros((n_t, n_s), dtype=float)
     f_bab = np.zeros((n_t, n_s), dtype=float)
     cta_sig = np.zeros((n_t, n_s), dtype=float)
+
+    # Strictly causal benchmark return series for 30-day rolling OLS beta
+    ref_sym = cfg.beta_reference_symbol if cfg.beta_reference_symbol in aligned else syms[0]
+    ref_c = aligned[ref_sym]["close"].astype(float)
+    ref_r = (ref_c / ref_c.shift(1) - 1.0).fillna(0.0)
+    ref_var30 = ref_r.rolling(30 * BARS_PER_DAY_4H, min_periods=24).var().clip(lower=1e-8)
 
     for j, s in enumerate(syms):
         d = aligned[s]
         c = d["close"].astype(float)
         h = d["high"].astype(float)
         lo = d["low"].astype(float)
-        r = c / c.shift(1) - 1.0
+        r = (c / c.shift(1) - 1.0).fillna(0.0)
 
         rv14 = r.rolling(14 * BARS_PER_DAY_4H, min_periods=12).std().clip(lower=1e-4)
         rv30 = r.rolling(30 * BARS_PER_DAY_4H, min_periods=24).std().clip(lower=1e-4)
         rv_m[:, j] = rv14.fillna(0.015).to_numpy()
         ann_vol_m[:, j] = (rv14 * math.sqrt(BARS_PER_YEAR_4H)).fillna(0.65).clip(0.20, 2.50).to_numpy()
+
+        cov_ref = r.rolling(30 * BARS_PER_DAY_4H, min_periods=24).cov(ref_r)
+        beta_m[:, j] = (cov_ref / ref_var30).fillna(1.0).clip(0.2, 3.0).to_numpy()
 
         # Sleeve 1 trailing funding rate (strictly causal funding_obs)
         f5d = d["funding_obs"].rolling(30, min_periods=6).sum() * (365.0 / 5.0) * 100.0
@@ -376,9 +420,12 @@ def run_multi_sleeve_portfolio(
     # ── Sleeve 2: Cross-Sectional Market-Neutral (Carry + Momentum + Low-Vol BAB) ──
     z_aqr = (_cross_sectional_zscore(f_carry) + _cross_sectional_zscore(f_mom) + _cross_sectional_zscore(f_bab)) / 3.0
     mn_raw = z_aqr / np.clip(rv_m, 0.005, 0.08)
-    mn_raw = mn_raw - np.mean(mn_raw, axis=1, keepdims=True)
-    mn_l1 = np.sum(np.abs(mn_raw), axis=1, keepdims=True)
-    mn_aim = np.where(mn_l1 > 1e-9, mn_raw / np.maximum(mn_l1, 1e-9), 0.0)
+    if cfg.beta_neutral_mn:
+        mn_aim = beta_neutralize_weights(mn_raw, beta_m)
+    else:
+        mn_raw = mn_raw - np.mean(mn_raw, axis=1, keepdims=True)
+        mn_l1 = np.sum(np.abs(mn_raw), axis=1, keepdims=True)
+        mn_aim = np.where(mn_l1 > 1e-9, mn_raw / np.maximum(mn_l1, 1e-9), 0.0)
 
     # Strictly causal 1-bar-shifted realized portfolio volatility for vol targeting
     mn_unit_ret = np.sum(mn_aim * (ret1_m - fund_next_m), axis=1)
@@ -449,9 +496,10 @@ def run_multi_sleeve_portfolio(
         "w_carry": w_carry_exec,
         "w_mn_aim": w_mn_aim,
         "w_cta_aim": w_cta_aim,
+        "beta_matrix": beta_m,
         "gross_perp_leverage": np.sum(np.abs(net_perp_book), axis=1),
         "gross_spot_exposure": np.sum(np.abs(w_carry_exec), axis=1),
-        "net_market_exposure": np.sum(w_perp_exec, axis=1),
+        "net_market_exposure": np.sum(w_perp_exec * beta_m, axis=1),
     }
 
 

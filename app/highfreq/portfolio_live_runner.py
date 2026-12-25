@@ -43,6 +43,7 @@ from app.highfreq.portfolio_engine import (
     BARS_PER_YEAR_4H,
     PortfolioEngineConfig,
     _cross_sectional_zscore,
+    beta_neutralize_weights,
 )
 
 logger = logging.getLogger("neucast.portfolio_live")
@@ -53,6 +54,12 @@ DEFAULT_UNIVERSE_15: tuple[str, ...] = (
     "DOTUSDT", "UNIUSDT", "ATOMUSDT", "NEARUSDT", "TRXUSDT",
 )
 
+DEFAULT_UNIVERSE_30: tuple[str, ...] = DEFAULT_UNIVERSE_15 + (
+    "BCHUSDT", "ETCUSDT", "FILUSDT", "APTUSDT", "ARBUSDT",
+    "OPUSDT", "INJUSDT", "SUIUSDT", "AAVEUSDT", "LDOUSDT",
+    "ICPUSDT", "VETUSDT", "ALGOUSDT", "HBARUSDT", "XLMUSDT",
+)
+
 FAPI_BASE = "https://fapi.binance.com"
 SPOT_BASE = "https://api.binance.com"
 
@@ -61,7 +68,8 @@ SPOT_BASE = "https://api.binance.com"
 class PortfolioPaperState:
     """Durable crash-safe state of the 4h forward paper-trading engine."""
 
-    schema_version: str = "2026-12-25.v1"
+    schema_version: str = "2026-12-25.v2"
+    engine_version: str = "v2_30pair_beta_neutral"
     is_paper_only: bool = True
     initial_capital_usd: float = 10_000.0
     equity_retail_usd: float = 10_000.0
@@ -79,7 +87,7 @@ class PortfolioPaperState:
     started_at_utc: str = ""
     last_bar_ts: str | None = None
     last_updated_utc: str = ""
-    symbols: list[str] = field(default_factory=lambda: list(DEFAULT_UNIVERSE_15))
+    symbols: list[str] = field(default_factory=lambda: list(DEFAULT_UNIVERSE_30))
     w_perp: dict[str, float] = field(default_factory=dict)
     w_carry: dict[str, float] = field(default_factory=dict)
     carry_hold_age: dict[str, int] = field(default_factory=dict)
@@ -130,11 +138,11 @@ def _default_http_get_json(url: str, timeout: float = 15.0) -> Any:
 
 
 def fetch_live_universe_4h(
-    symbols: tuple[str, ...] | list[str] = DEFAULT_UNIVERSE_15,
+    symbols: tuple[str, ...] | list[str] = DEFAULT_UNIVERSE_30,
     *,
     lookback_days: int = 75,
     http_get_json: Callable[[str], Any] | None = None,
-    sleep_sec: float = 0.03,
+    sleep_sec: float = 0.025,
 ) -> tuple[dict[str, pd.DataFrame], pd.DatetimeIndex, int]:
     """Fetch strictly CLOSED 4h Spot + Perp klines + 8h funding from Binance REST.
 
@@ -241,6 +249,7 @@ def _compute_target_signals_at_bar(
 
     rv_m = np.zeros((n_t, n_s), dtype=float)
     ann_vol_m = np.zeros((n_t, n_s), dtype=float)
+    beta_m = np.ones((n_t, n_s), dtype=float)
     f_carry = np.zeros((n_t, n_s), dtype=float)
     f_mom = np.zeros((n_t, n_s), dtype=float)
     f_bab = np.zeros((n_t, n_s), dtype=float)
@@ -251,17 +260,24 @@ def _compute_target_signals_at_bar(
     ann_fund_now: dict[str, float] = {}
     basis_now: dict[str, float] = {}
 
+    ref_sym = cfg.beta_reference_symbol if cfg.beta_reference_symbol in aligned else syms[0]
+    ref_c = aligned[ref_sym].iloc[:n_t]["close"].astype(float)
+    ref_r = (ref_c / ref_c.shift(1) - 1.0).fillna(0.0)
+    ref_var30 = ref_r.rolling(30 * BARS_PER_DAY_4H, min_periods=24).var().clip(lower=1e-8)
+
     for j, s in enumerate(syms):
         d = aligned[s].iloc[:n_t]
         c = d["close"].astype(float)
         h = d["high"].astype(float)
         lo = d["low"].astype(float)
-        r = (c / c.shift(1)) - 1.0
+        r = (c / c.shift(1) - 1.0).fillna(0.0)
 
         rv14 = r.rolling(14 * BARS_PER_DAY_4H, min_periods=12).std().clip(lower=1e-4)
         rv30 = r.rolling(30 * BARS_PER_DAY_4H, min_periods=24).std().clip(lower=1e-4)
         rv_m[:, j] = rv14.fillna(0.015).to_numpy()
         ann_vol_m[:, j] = (rv14 * math.sqrt(BARS_PER_YEAR_4H)).fillna(0.65).clip(0.20, 2.50).to_numpy()
+        cov_ref = r.rolling(30 * BARS_PER_DAY_4H, min_periods=24).cov(ref_r)
+        beta_m[:, j] = (cov_ref / ref_var30).fillna(1.0).clip(0.2, 3.0).to_numpy()
 
         # Use funding_at_close (already realized at close of bar t <= bar_pos)
         f_realized = d["funding_at_close"].astype(float)
@@ -302,16 +318,19 @@ def _compute_target_signals_at_bar(
         ret_hist_m[:, j] = r.fillna(0.0).to_numpy()
         fund_hist_m[:, j] = f_realized.fillna(0.0).to_numpy()
 
-    # Cross-sectional MN raw unit-gross weights
+    # Cross-sectional MN raw unit-gross weights (True Beta-Neutral in V2!)
     z_aqr = (
         _cross_sectional_zscore(f_carry)
         + _cross_sectional_zscore(f_mom)
         + _cross_sectional_zscore(f_bab)
     ) / 3.0
     mn_raw = z_aqr / np.clip(rv_m, 0.005, 0.08)
-    mn_raw = mn_raw - np.mean(mn_raw, axis=1, keepdims=True)
-    mn_l1 = np.sum(np.abs(mn_raw), axis=1, keepdims=True)
-    mn_aim = np.where(mn_l1 > 1e-9, mn_raw / np.maximum(mn_l1, 1e-9), 0.0)
+    if cfg.beta_neutral_mn:
+        mn_aim = beta_neutralize_weights(mn_raw, beta_m)
+    else:
+        mn_raw = mn_raw - np.mean(mn_raw, axis=1, keepdims=True)
+        mn_l1 = np.sum(np.abs(mn_raw), axis=1, keepdims=True)
+        mn_aim = np.where(mn_l1 > 1e-9, mn_raw / np.maximum(mn_l1, 1e-9), 0.0)
 
     # Realized trailing 30d vol of unit-gross MN portfolio: weight[t-1] * (ret[t] - fund[t])
     if n_t > 2:
@@ -543,14 +562,78 @@ def format_prometheus_metrics(state: PortfolioPaperState) -> str:
     return "\n".join(lines)
 
 
+def format_telegram_report(state: PortfolioPaperState, last_entry: dict[str, Any]) -> str:
+    """Build a concise HTML Telegram summary for a newly closed 4h bar."""
+    ret_pnl = ((state.equity_retail_usd / state.initial_capital_usd) - 1.0) * 100.0
+    mak_pnl = ((state.equity_maker_usd / state.initial_capital_usd) - 1.0) * 100.0
+    top_longs = sorted(
+        [(s, v) for s, v in state.w_perp.items() if v > 0.005],
+        key=lambda kv: -kv[1],
+    )[:3]
+    top_shorts = sorted(
+        [(s, v) for s, v in state.w_perp.items() if v < -0.005],
+        key=lambda kv: kv[1],
+    )[:3]
+    carry_coins = last_entry.get("active_carry_coins", [])
+    long_str = ", ".join(f"{s[:-4]} +{v*100:.1f}%" for s, v in top_longs) or "flat"
+    short_str = ", ".join(f"{s[:-4]} {v*100:.1f}%" for s, v in top_shorts) or "flat"
+    carry_str = ", ".join(s[:-4] for s in carry_coins) or "cash"
+
+    return (
+        f"<b>NeuCast Portfolio V2 (30p Beta-Neutral, SIM)</b>\n"
+        f"Bar: <code>{last_entry['bar_ts'][:16]}Z</code> (#{state.n_bars_processed})\n"
+        f"Bar PnL: <b>{last_entry['net_retail_bps']:+.2f} bps</b> retail "
+        f"(<code>{last_entry['net_maker_bps']:+.2f} bps</code> maker | fund <code>{last_entry['funding_ret_bps']:+.2f} bps</code>)\n"
+        f"Equity Retail (5bp): <b>${state.equity_retail_usd:,.2f}</b> ({ret_pnl:+.2f}%, DD {state.max_dd_retail_pct:.2f}%)\n"
+        f"Equity Maker (2bp): <b>${state.equity_maker_usd:,.2f}</b> ({mak_pnl:+.2f}%, DD {state.max_dd_maker_pct:.2f}%)\n"
+        f"Risk: Perp <code>{state.gross_perp_leverage:.2f}x</code> | Carry <code>{state.gross_spot_exposure:.2f}x</code> | Beta <code>{state.net_market_beta:+.2f}x</code>\n"
+        f"Top Long: <code>{long_str}</code>\n"
+        f"Top Short: <code>{short_str}</code>\n"
+        f"Carry ({len(carry_coins)}): <code>{carry_str}</code>"
+    )
+
+
+def send_telegram_notification(
+    text: str,
+    *,
+    bot_token: str | None = None,
+    chat_id: str | None = None,
+    timeout: float = 10.0,
+) -> bool:
+    """Send HTML notification via Telegram Bot API (best-effort, never raises)."""
+    token = (bot_token if bot_token is not None else os.environ.get("TELEGRAM_BOT_TOKEN", "")).strip()
+    cid = (chat_id if chat_id is not None else os.environ.get("TELEGRAM_CHAT_ID", "")).strip()
+    if not token or not cid:
+        return False
+    try:
+        payload = urllib.parse.urlencode({
+            "chat_id": cid,
+            "text": text,
+            "parse_mode": "HTML",
+            "disable_web_page_preview": "true",
+        }).encode("utf-8")
+        req = urllib.request.Request(
+            f"https://api.telegram.org/bot{token}/sendMessage",
+            data=payload,
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return 200 <= resp.status < 300
+    except Exception as exc:
+        logger.warning("Telegram notification failed (non-fatal): %s", exc)
+        return False
+
+
 def run_once(
     state_dir: Path,
     *,
-    symbols: tuple[str, ...] = DEFAULT_UNIVERSE_15,
+    symbols: tuple[str, ...] = DEFAULT_UNIVERSE_30,
     initial_capital_usd: float = 10_000.0,
     lookback_days: int = 75,
     prom_out: Path | None = None,
+    notify_telegram: bool = False,
     http_get_json: Callable[[str], Any] | None = None,
+    telegram_sender: Callable[[str], bool] | None = None,
 ) -> tuple[PortfolioPaperState, list[dict[str, Any]]]:
     """Execute one atomic, idempotent forward paper-trading tick."""
     state_dir.mkdir(parents=True, exist_ok=True)
@@ -559,6 +642,7 @@ def run_once(
     prom_path = state_dir / "portfolio_paper.prom"
 
     state = load_paper_state(state_path, initial_capital_usd=initial_capital_usd)
+    state.engine_version = f"v2_{len(symbols)}pair_beta_neutral"
     aligned, idx, _ = fetch_live_universe_4h(
         symbols=symbols,
         lookback_days=lookback_days,
@@ -574,6 +658,11 @@ def run_once(
             os.fsync(lf.fileno())
         _atomic_write_text(state_path, json.dumps(state.to_dict(), indent=2, ensure_ascii=False) + "\n")
 
+        if notify_telegram:
+            msg = format_telegram_report(state, new_entries[-1])
+            sender = telegram_sender or send_telegram_notification
+            sender(msg)
+
     prom_text = format_prometheus_metrics(state)
     _atomic_write_text(prom_path, prom_text)
     if prom_out is not None:
@@ -586,7 +675,7 @@ def main() -> None:
         level=logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
-    parser = argparse.ArgumentParser(description="NeuCast 15-Pair 4h Forward Paper-Trader (SIM-ONLY)")
+    parser = argparse.ArgumentParser(description="NeuCast 30-Pair V2 4h Forward Paper-Trader (SIM-ONLY)")
     parser.add_argument(
         "--state-dir",
         type=Path,
@@ -596,6 +685,8 @@ def main() -> None:
     parser.add_argument("--initial-capital", type=float, default=10_000.0)
     parser.add_argument("--lookback-days", type=int, default=75)
     parser.add_argument("--prom-out", type=Path, default=None, help="Optional extra Prometheus textfile_collector output path")
+    parser.add_argument("--notify-telegram", action="store_true", help="Send 4h summary via TELEGRAM_BOT_TOKEN/CHAT_ID")
+    parser.add_argument("--send-status-now", action="store_true", help="Force-send current state snapshot to Telegram")
     args = parser.parse_args()
 
     state, entries = run_once(
@@ -603,6 +694,7 @@ def main() -> None:
         initial_capital_usd=args.initial_capital,
         lookback_days=args.lookback_days,
         prom_out=args.prom_out,
+        notify_telegram=args.notify_telegram,
     )
     if entries:
         last = entries[-1]
@@ -624,6 +716,21 @@ def main() -> None:
             state.last_bar_ts,
             state.equity_retail_usd,
         )
+        if args.send_status_now:
+            ledger_path = args.state_dir / "portfolio_paper_ledger.jsonl"
+            last_entry: dict[str, Any] = {
+                "bar_ts": state.last_bar_ts or "",
+                "net_retail_bps": 0.0,
+                "net_maker_bps": 0.0,
+                "funding_ret_bps": 0.0,
+                "active_carry_coins": sorted(s for s, v in state.w_carry.items() if v > 0.0),
+            }
+            if ledger_path.exists():
+                lines = [ln for ln in ledger_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+                if lines:
+                    last_entry = json.loads(lines[-1])
+            ok = send_telegram_notification(format_telegram_report(state, last_entry))
+            logger.info("Sent manual Telegram status snapshot: ok=%s", ok)
 
 
 if __name__ == "__main__":

@@ -121,3 +121,36 @@ def test_live_runner_advances_across_new_bars_and_survives_restart(tmp_path: Pat
     for line in (tmp_path / "portfolio_paper_ledger.jsonl").read_text().splitlines():
         row = json.loads(line)
         assert "bar_ts" in row and "equity_retail_usd" in row
+
+
+def test_telegram_notify_fires_only_on_new_bar_and_web_api_serves_state(tmp_path: Path) -> None:
+    from fastapi.testclient import TestClient
+    from app.highfreq.portfolio_web import create_portfolio_web_app
+
+    syms = ("BTCUSDT", "ETHUSDT", "BNBUSDT", "SOLUSDT", "XRPUSDT", "ADAUSDT")
+    fetcher, _ = _make_mock_binance_fetcher(syms, n_closed_bars=420, include_inflight_bar=True, seed=9)
+    sent: list[str] = []
+
+    def fake_send(msg: str) -> bool:
+        sent.append(msg)
+        return True
+
+    run_once(tmp_path, symbols=syms, notify_telegram=True, http_get_json=fetcher, telegram_sender=fake_send)
+    assert len(sent) == 1
+    assert "NeuCast Portfolio V2" in sent[0]
+    assert "Equity Retail" in sent[0]
+
+    # Second run on same closed bar must NOT spam Telegram!
+    run_once(tmp_path, symbols=syms, notify_telegram=True, http_get_json=fetcher, telegram_sender=fake_send)
+    assert len(sent) == 1
+
+    # Verify read-only FastAPI live dashboard & JSON endpoints
+    client = TestClient(create_portfolio_web_app(state_dir=tmp_path))
+    assert client.get("/health").json()["n_bars_processed"] == 1
+    st = client.get("/api/state").json()
+    assert st["is_paper_only"] is True
+    assert len(st["symbols"]) == 6
+    led = client.get("/api/ledger?limit=10").json()
+    assert len(led) == 1
+    html = client.get("/").text
+    assert "NeuCast Commercial Portfolio V2" in html

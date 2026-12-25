@@ -71,11 +71,13 @@ def test_portfolio_prefix_invariance_is_exact_zero() -> None:
     assert audit["max_diff_w_carry"] == 0.0
 
 
-def test_market_neutral_sleeve_is_strictly_dollar_neutral() -> None:
+def test_market_neutral_sleeve_is_strictly_dollar_and_beta_neutral() -> None:
     aligned, idx = _synthetic_universe(n_bars=400, n_syms=6)
     res = run_multi_sleeve_portfolio(aligned, idx)
     row_sums = np.abs(np.sum(res["w_mn_aim"], axis=1))
+    beta_sums = np.abs(np.sum(res["w_mn_aim"] * res["beta_matrix"], axis=1))
     assert float(np.max(row_sums)) < 1e-11
+    assert float(np.max(beta_sums)) < 1e-11
 
 
 def test_carry_exits_to_cash_when_funding_turns_negative() -> None:

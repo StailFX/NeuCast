@@ -1,0 +1,17 @@
+[Unit]
+Description=NeuCast Portfolio V2 Live Read-Only Web Dashboard (127.0.0.1:8090)
+After=network.target
+
+[Service]
+Type=simple
+User=stailfx
+WorkingDirectory=/opt/neucast
+Environment=PYTHONPATH=/opt/neucast
+Environment=NEUCAST_PORTFOLIO_STATE_DIR=/var/lib/neucast-portfolio-paper
+ExecStart=/opt/neucast/venv/bin/uvicorn app.highfreq.portfolio_web:app --host 127.0.0.1 --port 8090 --log-level info
+Restart=on-failure
+RestartSec=5
+Nice=10
+
+[Install]
+WantedBy=multi-user.target
