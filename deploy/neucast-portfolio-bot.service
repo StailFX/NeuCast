@@ -1,0 +1,19 @@
+[Unit]
+Description=NeuCast Interactive Telegram Control Bot (SIM-ONLY, ACL-locked)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=stailfx
+WorkingDirectory=/opt/neucast
+Environment=PYTHONPATH=/opt/neucast
+EnvironmentFile=/etc/neucast/grafana-telegram.env
+ExecStart=/opt/neucast/venv/bin/python -B -m app.highfreq.portfolio_telegram_bot --state-dir /var/lib/neucast-portfolio-paper
+Restart=always
+RestartSec=10
+TimeoutStopSec=5
+Nice=10
+
+[Install]
+WantedBy=multi-user.target

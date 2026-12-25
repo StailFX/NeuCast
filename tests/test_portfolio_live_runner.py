@@ -137,7 +137,7 @@ def test_telegram_notify_fires_only_on_new_bar_and_web_api_serves_state(tmp_path
 
     run_once(tmp_path, symbols=syms, notify_telegram=True, http_get_json=fetcher, telegram_sender=fake_send)
     assert len(sent) == 1
-    assert "NeuCast Portfolio V2" in sent[0]
+    assert "NeuCast Portfolio V3" in sent[0]
     assert "Equity Retail" in sent[0]
 
     # Second run on same closed bar must NOT spam Telegram!
@@ -153,4 +153,4 @@ def test_telegram_notify_fires_only_on_new_bar_and_web_api_serves_state(tmp_path
     led = client.get("/api/ledger?limit=10").json()
     assert len(led) == 1
     html = client.get("/").text
-    assert "NeuCast Commercial Portfolio V2" in html
+    assert "NeuCast Commercial Portfolio V3" in html

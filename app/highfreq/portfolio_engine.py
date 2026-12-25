@@ -40,7 +40,7 @@ BARS_PER_YEAR_4H: float = 365.0 * BARS_PER_DAY_4H
 
 @dataclass(frozen=True)
 class PortfolioEngineConfig:
-    """Immutable configuration for the Multi-Strategy Crypto Portfolio Engine (V2)."""
+    """Immutable configuration for the Multi-Strategy Crypto Portfolio Engine (V3)."""
 
     # Sleeve allocation weights (symmetric 50/50 MN+CTA risk-parity + 25% Carry)
     w_carry: float = 0.25
@@ -48,6 +48,14 @@ class PortfolioEngineConfig:
     w_market_neutral: float = 0.375
     w_trend_cta: float = 0.375
     portfolio_scale: float = 1.50
+
+    # V3 structural enhancements (Dev-verified across 15- and 30-pair universes):
+    # - Idiosyncratic BTC-hedged residual momentum (Blitz, Huij & Martens 2011)
+    # - Dynamic idle-Carry budget redeployment to MN+CTA when Carry sits in cash
+    # - Equal daily-rate normalization of 3d & 7d funding carry windows
+    use_residual_momentum: bool = True
+    redeploy_idle_carry: bool = True
+    normalize_funding_carry_daily: bool = True
 
     # Sleeve 1: Delta-Neutral Carry parameters (top-8 across 30 pairs, auto-capped by n_s)
     carry_top_k: int = 8
@@ -349,22 +357,37 @@ def run_multi_sleeve_portfolio(
         ann_vol_m[:, j] = (rv14 * math.sqrt(BARS_PER_YEAR_4H)).fillna(0.65).clip(0.20, 2.50).to_numpy()
 
         cov_ref = r.rolling(30 * BARS_PER_DAY_4H, min_periods=24).cov(ref_r)
-        beta_m[:, j] = (cov_ref / ref_var30).fillna(1.0).clip(0.2, 3.0).to_numpy()
+        beta_s = (cov_ref / ref_var30).fillna(1.0).clip(0.2, 3.0)
+        beta_m[:, j] = beta_s.to_numpy()
 
         # Sleeve 1 trailing funding rate (strictly causal funding_obs)
         f5d = d["funding_obs"].rolling(30, min_periods=6).sum() * (365.0 / 5.0) * 100.0
         f2d = d["funding_obs"].rolling(12, min_periods=3).sum() * (365.0 / 2.0) * 100.0
         ann_fund_m[:, j] = (0.40 * f2d + 0.60 * f5d).fillna(0.0).to_numpy()
 
-        # Sleeve 2 orthogonal cross-sectional factors (Carry, Momentum, Low-Vol BAB)
-        f3d = d["funding_obs"].rolling(18, min_periods=3).sum()
-        f7d = d["funding_obs"].rolling(42, min_periods=6).sum()
+        # Sleeve 2 orthogonal cross-sectional factors (Carry, Residual Momentum, Low-Vol BAB)
+        if cfg.normalize_funding_carry_daily:
+            f3d = d["funding_obs"].rolling(18, min_periods=3).sum() / 3.0
+            f7d = d["funding_obs"].rolling(42, min_periods=6).sum() / 7.0
+        else:
+            f3d = d["funding_obs"].rolling(18, min_periods=3).sum()
+            f7d = d["funding_obs"].rolling(42, min_periods=6).sum()
         f_carry[:, j] = -(0.50 * f3d + 0.50 * f7d).fillna(0.0).to_numpy()
 
         m7 = (c / c.shift(7 * BARS_PER_DAY_4H) - 1.0) / (rv14 * math.sqrt(7 * BARS_PER_DAY_4H))
         m21 = (c / c.shift(21 * BARS_PER_DAY_4H) - 1.0) / (rv14 * math.sqrt(21 * BARS_PER_DAY_4H))
         m60 = (c / c.shift(60 * BARS_PER_DAY_4H) - 1.0) / (rv30 * math.sqrt(60 * BARS_PER_DAY_4H))
-        f_mom[:, j] = (0.35 * m7 + 0.40 * m21 + 0.25 * m60).fillna(0.0).to_numpy()
+        if cfg.use_residual_momentum:
+            # Strictly causal BTC-hedged idiosyncratic return (lagged beta avoids lookahead)
+            r_resid = (r - beta_s.shift(1).fillna(1.0) * ref_r).fillna(0.0)
+            rv_res14 = r_resid.rolling(14 * BARS_PER_DAY_4H, min_periods=12).std().clip(lower=1e-4)
+            rv_res30 = r_resid.rolling(30 * BARS_PER_DAY_4H, min_periods=24).std().clip(lower=1e-4)
+            rm7 = r_resid.rolling(7 * BARS_PER_DAY_4H, min_periods=12).sum() / (rv_res14 * math.sqrt(7 * BARS_PER_DAY_4H))
+            rm21 = r_resid.rolling(21 * BARS_PER_DAY_4H, min_periods=24).sum() / (rv_res14 * math.sqrt(21 * BARS_PER_DAY_4H))
+            rm60 = r_resid.rolling(60 * BARS_PER_DAY_4H, min_periods=48).sum() / (rv_res30 * math.sqrt(60 * BARS_PER_DAY_4H))
+            f_mom[:, j] = (0.35 * rm7 + 0.40 * rm21 + 0.25 * rm60).fillna(0.0).to_numpy()
+        else:
+            f_mom[:, j] = (0.35 * m7 + 0.40 * m21 + 0.25 * m60).fillna(0.0).to_numpy()
         f_bab[:, j] = -np.log(rv30.clip(lower=1e-4)).fillna(0.0).to_numpy()
 
         # Sleeve 3 multi-speed Trend CTA (TSMOM + Donchian + EMA)
@@ -447,8 +470,16 @@ def run_multi_sleeve_portfolio(
     ).fillna(0.45).clip(0.15, 1.50).to_numpy()
     w_cta_aim = cta_aim * np.minimum(cfg.cta_max_leverage, cfg.cta_target_vol / cta_unit_vol)[:, None]
 
-    # ── Internal Netting of Perpetual Sleeves + Garleanu-Pedersen Turnover Smoothing ──
-    w_perp_target = cfg.portfolio_scale * (cfg.w_market_neutral * w_mn_aim + cfg.w_trend_cta * w_cta_aim)
+    # ── Internal Netting of Perpetual Sleeves + Idle-Carry Redeployment + GP Smoothing ──
+    if cfg.redeploy_idle_carry and cfg.carry_notional_budget > 0.0:
+        u_carry = np.clip(np.sum(w_carry, axis=1) / cfg.carry_notional_budget, 0.0, 1.0)
+        idle_share = cfg.w_carry * (1.0 - u_carry)
+        w_mn_eff = (cfg.w_market_neutral + 0.5 * idle_share)[:, None]
+        w_cta_eff = (cfg.w_trend_cta + 0.5 * idle_share)[:, None]
+    else:
+        w_mn_eff = cfg.w_market_neutral
+        w_cta_eff = cfg.w_trend_cta
+    w_perp_target = cfg.portfolio_scale * (w_mn_eff * w_mn_aim + w_cta_eff * w_cta_aim)
     w_carry_scaled = cfg.portfolio_scale * (cfg.w_carry * cfg.carry_notional_mult * w_carry)
 
     w_perp = np.zeros((n_t, n_s), dtype=float)

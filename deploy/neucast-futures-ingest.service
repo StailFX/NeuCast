@@ -1,0 +1,40 @@
+[Unit]
+Description=NeuCast High-Frequency USDM Futures L2 Ingest (BTC/ETH/BNB 1s OFI)
+After=network-online.target docker.service
+Wants=network-online.target
+Requires=docker.service
+
+[Service]
+Type=simple
+User=stailfx
+Group=stailfx
+WorkingDirectory=/opt/neucast
+EnvironmentFile=/etc/neucast/env
+Environment=PYTHONPATH=/opt/neucast
+Environment=HIGHFREQ_FUTURES_SYMBOLS=BTCUSDT,ETHUSDT,BNBUSDT
+Environment=HIGHFREQ_FUTURES_DEPTH_LEVELS=20
+Environment=HIGHFREQ_FUTURES_UPDATE_SPEED_MS=100
+Environment=HIGHFREQ_FUTURES_FLUSH_BATCH=5
+# Spot uses 9090, node_exporter uses 9100, Prometheus uses 9099, portfolio web uses 8090.
+Environment=HIGHFREQ_FUTURES_INGEST_METRICS_PORT=9092
+ExecStart=/opt/neucast/venv/bin/python -B -m app.highfreq.futures_runner
+Restart=always
+RestartSec=5
+MemoryMax=768M
+MemoryHigh=512M
+Nice=-3
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/opt/neucast /var/log
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+LockPersonality=true
+RestrictRealtime=true
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

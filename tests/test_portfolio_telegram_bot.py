@@ -1,0 +1,89 @@
+"""Unit tests for the ACL-locked interactive Telegram control bot."""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+from app.highfreq.portfolio_live_runner import PortfolioPaperState
+from app.highfreq.portfolio_telegram_bot import build_command_reply, handle_update
+
+
+def _seed_state(tmp_path: Path) -> None:
+    st = PortfolioPaperState(
+        initial_capital_usd=10_000.0,
+        equity_retail_usd=10_125.50,
+        peak_retail_usd=10_150.00,
+        max_dd_retail_pct=-0.24,
+        equity_maker_usd=10_160.20,
+        peak_maker_usd=10_160.20,
+        max_dd_maker_pct=0.0,
+        n_bars_processed=12,
+        last_bar_ts="2026-12-25T12:00:00+00:00",
+        w_perp={"BTCUSDT": 0.08, "ETHUSDT": -0.07, "SOLUSDT": 0.05},
+        w_carry={"BTCUSDT": 0.06, "BNBUSDT": 0.06},
+        gross_perp_leverage=0.52,
+        gross_spot_exposure=0.12,
+        net_market_beta=0.01,
+    )
+    (tmp_path / "portfolio_paper_state.json").write_text(json.dumps(st.to_dict()), encoding="utf-8")
+    row = {
+        "bar_ts": "2026-12-25T12:00:00+00:00",
+        "gross_ret_bps": 4.2,
+        "funding_ret_bps": 0.8,
+        "net_retail_bps": 3.9,
+        "net_maker_bps": 4.1,
+        "equity_retail_usd": 10_125.50,
+        "active_carry_coins": ["BNBUSDT", "BTCUSDT"],
+    }
+    (tmp_path / "portfolio_paper_ledger.jsonl").write_text(json.dumps(row) + "\n", encoding="utf-8")
+
+
+def test_acl_rejects_unauthorized_chat_and_accepts_owner(tmp_path: Path) -> None:
+    _seed_state(tmp_path)
+    replies: list[tuple[str, str]] = []
+
+    def fake_send(cid: str, txt: str) -> bool:
+        replies.append((cid, txt))
+        return True
+
+    # Stranger MUST be ignored
+    ok_bad = handle_update(
+        {"message": {"chat": {"id": 999999}, "text": "/portfolio"}},
+        allowed_chat_id="12345",
+        state_dir=tmp_path,
+        send_reply=fake_send,
+    )
+    assert ok_bad is False
+    assert replies == []
+
+    # Authorized owner gets response
+    ok_good = handle_update(
+        {"message": {"chat": {"id": 12345}, "text": "/portfolio@neucast_bot"}},
+        allowed_chat_id="12345",
+        state_dir=tmp_path,
+        send_reply=fake_send,
+    )
+    assert ok_good is True
+    assert len(replies) == 1
+    assert "$10,125.50" in replies[0][1]
+    assert "NeuCast Portfolio V3" in replies[0][1]
+
+
+def test_all_commands_render_cleanly(tmp_path: Path) -> None:
+    _seed_state(tmp_path)
+    pos = build_command_reply("/positions", state_dir=tmp_path)
+    assert "Top Longs" in pos and "BTC" in pos and "ETH" in pos and "Carry" in pos
+
+    led = build_command_reply("/ledger", state_dir=tmp_path)
+    assert "Last 6 Closed 4h Bars" in led and "+3.9bp" in led
+
+    stat = build_command_reply(
+        "/status",
+        state_dir=tmp_path,
+        service_probe=lambda units: {u: "active" for u in units},
+        metrics_probe=lambda: {"neucast_hf_ws_frames_total": 123456.0, "neucast_hf_ws_reconnects_total": 0.0},
+    )
+    assert "123,456" in stat and "neucast-highfreq.service" in stat
+
+    hlp = build_command_reply("/help", state_dir=tmp_path)
+    assert "/portfolio" in hlp and "/positions" in hlp

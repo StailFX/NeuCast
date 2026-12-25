@@ -68,8 +68,8 @@ SPOT_BASE = "https://api.binance.com"
 class PortfolioPaperState:
     """Durable crash-safe state of the 4h forward paper-trading engine."""
 
-    schema_version: str = "2026-12-25.v2"
-    engine_version: str = "v2_30pair_beta_neutral"
+    schema_version: str = "2026-12-25.v3"
+    engine_version: str = "v3_30pair_resid_beta_neutral"
     is_paper_only: bool = True
     initial_capital_usd: float = 10_000.0
     equity_retail_usd: float = 10_000.0
@@ -239,8 +239,8 @@ def _compute_target_signals_at_bar(
     idx: pd.DatetimeIndex,
     bar_pos: int,
     cfg: PortfolioEngineConfig,
-) -> tuple[dict[str, float], dict[str, float], dict[str, float]]:
-    """Compute strictly causal target ``w_perp_target``, trailing ``ann_fund``, and ``basis_bps``
+) -> tuple[dict[str, float], dict[str, float], dict[str, float], dict[str, float], dict[str, float]]:
+    """Compute strictly causal sleeve targets ``(w_mn_now, w_cta_now, ann_fund, basis_bps, beta_now)``
     using ONLY history ``[:bar_pos + 1]``."""
     syms = sorted(aligned.keys())
     n_t = bar_pos + 1
@@ -259,6 +259,7 @@ def _compute_target_signals_at_bar(
 
     ann_fund_now: dict[str, float] = {}
     basis_now: dict[str, float] = {}
+    beta_now: dict[str, float] = {}
 
     ref_sym = cfg.beta_reference_symbol if cfg.beta_reference_symbol in aligned else syms[0]
     ref_c = aligned[ref_sym].iloc[:n_t]["close"].astype(float)
@@ -277,7 +278,9 @@ def _compute_target_signals_at_bar(
         rv_m[:, j] = rv14.fillna(0.015).to_numpy()
         ann_vol_m[:, j] = (rv14 * math.sqrt(BARS_PER_YEAR_4H)).fillna(0.65).clip(0.20, 2.50).to_numpy()
         cov_ref = r.rolling(30 * BARS_PER_DAY_4H, min_periods=24).cov(ref_r)
-        beta_m[:, j] = (cov_ref / ref_var30).fillna(1.0).clip(0.2, 3.0).to_numpy()
+        beta_s = (cov_ref / ref_var30).fillna(1.0).clip(0.2, 3.0)
+        beta_m[:, j] = beta_s.to_numpy()
+        beta_now[s] = float(beta_s.iloc[-1])
 
         # Use funding_at_close (already realized at close of bar t <= bar_pos)
         f_realized = d["funding_at_close"].astype(float)
@@ -286,14 +289,27 @@ def _compute_target_signals_at_bar(
         ann_fund_now[s] = float((0.40 * f2d.iloc[-1] + 0.60 * f5d.iloc[-1]))
         basis_now[s] = float(d["basis_bps"].iloc[-1])
 
-        f3d = f_realized.rolling(18, min_periods=3).sum()
-        f7d = f_realized.rolling(42, min_periods=6).sum()
+        if cfg.normalize_funding_carry_daily:
+            f3d = f_realized.rolling(18, min_periods=3).sum() / 3.0
+            f7d = f_realized.rolling(42, min_periods=6).sum() / 7.0
+        else:
+            f3d = f_realized.rolling(18, min_periods=3).sum()
+            f7d = f_realized.rolling(42, min_periods=6).sum()
         f_carry[:, j] = -(0.50 * f3d + 0.50 * f7d).fillna(0.0).to_numpy()
 
         m7 = (c / c.shift(7 * BARS_PER_DAY_4H) - 1.0) / (rv14 * math.sqrt(7 * BARS_PER_DAY_4H))
         m21 = (c / c.shift(21 * BARS_PER_DAY_4H) - 1.0) / (rv14 * math.sqrt(21 * BARS_PER_DAY_4H))
         m60 = (c / c.shift(60 * BARS_PER_DAY_4H) - 1.0) / (rv30 * math.sqrt(60 * BARS_PER_DAY_4H))
-        f_mom[:, j] = (0.35 * m7 + 0.40 * m21 + 0.25 * m60).fillna(0.0).to_numpy()
+        if cfg.use_residual_momentum:
+            r_resid = (r - beta_s.shift(1).fillna(1.0) * ref_r).fillna(0.0)
+            rv_res14 = r_resid.rolling(14 * BARS_PER_DAY_4H, min_periods=12).std().clip(lower=1e-4)
+            rv_res30 = r_resid.rolling(30 * BARS_PER_DAY_4H, min_periods=24).std().clip(lower=1e-4)
+            rm7 = r_resid.rolling(7 * BARS_PER_DAY_4H, min_periods=12).sum() / (rv_res14 * math.sqrt(7 * BARS_PER_DAY_4H))
+            rm21 = r_resid.rolling(21 * BARS_PER_DAY_4H, min_periods=24).sum() / (rv_res14 * math.sqrt(21 * BARS_PER_DAY_4H))
+            rm60 = r_resid.rolling(60 * BARS_PER_DAY_4H, min_periods=48).sum() / (rv_res30 * math.sqrt(60 * BARS_PER_DAY_4H))
+            f_mom[:, j] = (0.35 * rm7 + 0.40 * rm21 + 0.25 * rm60).fillna(0.0).to_numpy()
+        else:
+            f_mom[:, j] = (0.35 * m7 + 0.40 * m21 + 0.25 * m60).fillna(0.0).to_numpy()
         f_bab[:, j] = -np.log(rv30.clip(lower=1e-4)).fillna(0.0).to_numpy()
 
         s_7 = np.tanh(m7 * 0.8)
@@ -318,7 +334,7 @@ def _compute_target_signals_at_bar(
         ret_hist_m[:, j] = r.fillna(0.0).to_numpy()
         fund_hist_m[:, j] = f_realized.fillna(0.0).to_numpy()
 
-    # Cross-sectional MN raw unit-gross weights (True Beta-Neutral in V2!)
+    # Cross-sectional MN raw unit-gross weights (True Beta-Neutral + Residual Momentum in V3)
     z_aqr = (
         _cross_sectional_zscore(f_carry)
         + _cross_sectional_zscore(f_mom)
@@ -357,12 +373,13 @@ def _compute_target_signals_at_bar(
     cta_vol = float(np.clip(cta_vol, 0.15, 1.50))
     w_cta_now = cta_aim[-1] * min(cfg.cta_max_leverage, cfg.cta_target_vol / cta_vol)
 
-    w_perp_target = cfg.portfolio_scale * (cfg.w_market_neutral * w_mn_now + cfg.w_trend_cta * w_cta_now)
     _ = sub_idx  # explicit reference
     return (
-        {s: float(w_perp_target[j]) for j, s in enumerate(syms)},
+        {s: float(w_mn_now[j]) for j, s in enumerate(syms)},
+        {s: float(w_cta_now[j]) for j, s in enumerate(syms)},
         ann_fund_now,
         basis_now,
+        beta_now,
     )
 
 
@@ -428,21 +445,12 @@ def step_paper_portfolio(
 
         gross_r = gross_perp_r + gross_carry_r
 
-        # 2) Compute new target weights at close of bar_ts (strictly causal <= pos_i)
-        w_perp_target, ann_fund_now, basis_now = _compute_target_signals_at_bar(
+        # 2) Compute new target signals at close of bar_ts (strictly causal <= pos_i)
+        w_mn_now, w_cta_now, ann_fund_now, basis_now, beta_now = _compute_target_signals_at_bar(
             aligned, idx, pos_i, cfg,
         )
 
-        # Update Garleanu-Pedersen netted perpetual book
-        new_p: dict[str, float] = {}
-        dp_sum = 0.0
-        for s in syms:
-            proposed = (1.0 - cfg.gp_phi) * cur_p[s] + cfg.gp_phi * w_perp_target[s]
-            nw = proposed if abs(proposed - cur_p[s]) >= dz_per_asset else cur_p[s]
-            dp_sum += abs(nw - cur_p[s])
-            new_p[s] = float(nw)
-
-        # Update Delta-Neutral Carry hysteresis book
+        # Update Delta-Neutral Carry hysteresis book first so idle carry can be redeployed cleanly
         new_c = dict(cur_c)
         for s in syms:
             if new_c[s] > 0.0:
@@ -468,6 +476,27 @@ def step_paper_portfolio(
                     active_cnt += 1
 
         dc_sum = sum(abs(new_c[s] - cur_c[s]) for s in syms)
+
+        # Dynamic idle-Carry capital redeployment to Beta-Neutral MN + CTA (V3)
+        max_carry_scaled = carry_slot * max(1, top_k)
+        if cfg.redeploy_idle_carry and max_carry_scaled > 0.0:
+            u_carry = min(1.0, max(0.0, sum(new_c.values()) / max_carry_scaled))
+            idle_share = cfg.w_carry * (1.0 - u_carry)
+            w_mn_eff = cfg.w_market_neutral + 0.5 * idle_share
+            w_cta_eff = cfg.w_trend_cta + 0.5 * idle_share
+        else:
+            w_mn_eff = cfg.w_market_neutral
+            w_cta_eff = cfg.w_trend_cta
+
+        # Update Garleanu-Pedersen netted perpetual book
+        new_p: dict[str, float] = {}
+        dp_sum = 0.0
+        for s in syms:
+            target_s = cfg.portfolio_scale * (w_mn_eff * w_mn_now[s] + w_cta_eff * w_cta_now[s])
+            proposed = (1.0 - cfg.gp_phi) * cur_p[s] + cfg.gp_phi * target_s
+            nw = proposed if abs(proposed - cur_p[s]) >= dz_per_asset else cur_p[s]
+            dp_sum += abs(nw - cur_p[s])
+            new_p[s] = float(nw)
 
         # Dual fee schedule accounting (Retail Taker 5/12.5 bps & VIP Maker 2/4 bps)
         fee_retail_r = dp_sum * (5.0 / 1e4) + dc_sum * (12.5 / 1e4)
@@ -498,9 +527,10 @@ def step_paper_portfolio(
         state.w_perp = new_p
         state.w_carry = new_c
         state.carry_hold_age = dict(age_c)
+        state.engine_version = "v3_30pair_resid_beta_neutral"
         state.gross_perp_leverage = float(sum(abs(new_p[s] - new_c[s]) for s in syms))
         state.gross_spot_exposure = float(sum(abs(new_c[s]) for s in syms))
-        state.net_market_beta = float(sum(new_p[s] for s in syms))
+        state.net_market_beta = float(sum(new_p[s] * beta_now[s] for s in syms))
 
         ledger_entries.append({
             "bar_ts": bar_ts.isoformat(),
@@ -580,7 +610,7 @@ def format_telegram_report(state: PortfolioPaperState, last_entry: dict[str, Any
     carry_str = ", ".join(s[:-4] for s in carry_coins) or "cash"
 
     return (
-        f"<b>NeuCast Portfolio V2 (30p Beta-Neutral, SIM)</b>\n"
+        f"<b>NeuCast Portfolio V3 (30p Residual Beta-Neutral, SIM)</b>\n"
         f"Bar: <code>{last_entry['bar_ts'][:16]}Z</code> (#{state.n_bars_processed})\n"
         f"Bar PnL: <b>{last_entry['net_retail_bps']:+.2f} bps</b> retail "
         f"(<code>{last_entry['net_maker_bps']:+.2f} bps</code> maker | fund <code>{last_entry['funding_ret_bps']:+.2f} bps</code>)\n"
