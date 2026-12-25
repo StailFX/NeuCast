@@ -86,4 +86,37 @@ def test_all_commands_render_cleanly(tmp_path: Path) -> None:
     assert "123,456" in stat and "neucast-highfreq.service" in stat
 
     hlp = build_command_reply("/help", state_dir=tmp_path)
-    assert "/portfolio" in hlp and "/positions" in hlp
+    assert "/portfolio" in hlp and "/positions" in hlp and "/ml" in hlp
+
+    # Seed ml_live_state.json and verify /ml, /drift, /oi
+    ml_seed = {
+        "updated_at_utc": "2026-12-25T17:20:00+00:00",
+        "n_active_bundles": 3,
+        "oi_crowding_count": 47,
+        "signals": [
+            {
+                "slot": "ETHUSDT_1m",
+                "symbol": "ETHUSDT",
+                "bar_minutes": 1,
+                "prob_up": 0.582,
+                "expected_move_bps": 0.94,
+                "conformal_90_bps": [-6.2, 8.1],
+                "hysteresis_signal": "LONG",
+                "spot_perp_basis_bps": 1.4,
+                "drift": {"status": "OK", "median_ks": 0.084, "max_ks": 0.21, "top_features": [{"feature": "ofi_sum", "ks": 0.21}]},
+            }
+        ],
+        "oi_crowding_top": [
+            {"symbol": "BTCUSDT", "open_interest_usd": 4_250_000_000.0, "top_ls_ratio": 1.42, "taker_buy_sell_ratio": 0.96}
+        ],
+    }
+    (tmp_path / "ml_live_state.json").write_text(json.dumps(ml_seed), encoding="utf-8")
+
+    ml_rep = build_command_reply("/ml", state_dir=tmp_path)
+    assert "ETHUSDT_1m" in ml_rep and "58.2%" in ml_rep and "LONG" in ml_rep
+
+    dr_rep = build_command_reply("/drift", state_dir=tmp_path)
+    assert "ETHUSDT" in dr_rep and "med_ks=0.084" in dr_rep
+
+    oi_rep = build_command_reply("/oi", state_dir=tmp_path)
+    assert "47 pairs" in oi_rep and "BTC" in oi_rep and "1.42" in oi_rep

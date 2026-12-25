@@ -12,15 +12,22 @@ import logging
 import numpy as np
 import pandas as pd
 import yfinance as yf
-import tensorflow as tf
 from concurrent.futures import ThreadPoolExecutor
 
 from sklearn.preprocessing import MinMaxScaler
-from tensorflow.keras.models import load_model, clone_model
-from tensorflow.keras.callbacks import EarlyStopping, ReduceLROnPlateau
 from sklearn.metrics import mean_absolute_error, mean_squared_error
 
-from app.layers import CUSTOM_OBJECTS
+try:
+    import tensorflow as tf
+    from tensorflow.keras.models import load_model, clone_model
+    from tensorflow.keras.callbacks import EarlyStopping, ReduceLROnPlateau
+    from app.layers import CUSTOM_OBJECTS
+    _TF_AVAILABLE = True
+except Exception:
+    tf = None  # type: ignore[assignment]
+    load_model = clone_model = EarlyStopping = ReduceLROnPlateau = None  # type: ignore[assignment]
+    CUSTOM_OBJECTS = {}
+    _TF_AVAILABLE = False
 
 logger = logging.getLogger(__name__)
 
@@ -127,11 +134,12 @@ INV_VAR_WEIGHTING_ENABLED = os.getenv("INV_VAR_WEIGHTING_ENABLED", "1") == "1"
 INV_VAR_WEIGHTING_THRESHOLD = float(os.getenv("INV_VAR_WEIGHTING_THRESHOLD", "1.5"))
 
 # TF: ограничиваем inter-op параллелизм, чтобы не конкурировать с ThreadPoolExecutor на бустингах.
-try:
-    tf.config.threading.set_inter_op_parallelism_threads(1)
-    tf.config.threading.set_intra_op_parallelism_threads(max(1, (os.cpu_count() or 2) // 2))
-except RuntimeError:
-    pass  # TF уже инициализирован — настройки нельзя изменить
+if tf is not None:
+    try:
+        tf.config.threading.set_inter_op_parallelism_threads(1)
+        tf.config.threading.set_intra_op_parallelism_threads(max(1, (os.cpu_count() or 2) // 2))
+    except RuntimeError:
+        pass  # TF уже инициализирован — настройки нельзя изменить
 
 # ── Redis cache (опционально) ───────────────────────────────────────
 # Используем тот же Redis, что и Celery. Graceful fallback → no-op если недоступен.
@@ -263,9 +271,14 @@ _IS_MULTITARGET = None
 
 def _get_model():
     global _base_model, _MODEL_TYPE, _IS_MULTITARGET
+    if not _TF_AVAILABLE or os.getenv("DISABLE_TF_TCN", "0") == "1":
+        return None, "returns", False
     if _base_model is None:
+        weights_fp = os.path.join(WEIGHTS_DIR, "best_model.h5")
+        if not os.path.exists(weights_fp):
+            return None, "returns", False
         _base_model = load_model(
-            os.path.join(WEIGHTS_DIR, "best_model.h5"),
+            weights_fp,
             compile=False, custom_objects=CUSTOM_OBJECTS,
         )
         _MODEL_TYPE = "returns"
@@ -453,7 +466,10 @@ def _temporal_weights(n: int, half_life: int = 120,
 
 
 # ── Snapshot Ensemble Callback ──
-class _WeightSnapshotCallback(tf.keras.callbacks.Callback):
+_KerasCallbackBase = tf.keras.callbacks.Callback if tf is not None else object
+
+
+class _WeightSnapshotCallback(_KerasCallbackBase):
     """
     Сохраняем копии весов модели на последних N эпохах. После .fit() имеем список
     snapshot weights (по одному на каждую эпоху, начиная с (total - last_n + 1)).
@@ -1077,7 +1093,7 @@ def run_prediction(df: pd.DataFrame, days_ahead: int, sentiment_score: float = 0
     tcn_cache_key = None
     tcn_pred_returns = None
     tcn_direction_pred = None
-    if BOOST_CACHE_ENABLED:
+    if BOOST_CACHE_ENABLED and base_model is not None:
         try:
             sig = hashlib.md5()
             sig.update(X_train.tobytes())
@@ -1097,7 +1113,7 @@ def run_prediction(df: pd.DataFrame, days_ahead: int, sentiment_score: float = 0
             logger.debug("tcn cache lookup failed: %s", e)
             tcn_cache_key = None
 
-    if tcn_pred_returns is None:
+    if tcn_pred_returns is None and base_model is not None:
         # Fine-tune TCN with plain MSE loss (directional loss was hurting)
         fine_model = clone_model(base_model)
         fine_model.set_weights(base_model.get_weights())
@@ -1427,9 +1443,9 @@ def run_prediction(df: pd.DataFrame, days_ahead: int, sentiment_score: float = 0
     test_actual_prices = close_prices[SEQ_LEN + train_seq_end:]
     test_prev = prev_prices_full[train_seq_end:]
 
-    val_preds_ret = {"TCN": tcn_pred_returns[val_split_idx:train_seq_end]}
-    test_preds_ret = {"TCN": tcn_pred_returns[train_seq_end:]}
-    all_preds = {"TCN": tcn_pred_returns}
+    val_preds_ret = {"TCN": tcn_pred_returns[val_split_idx:train_seq_end]} if tcn_pred_returns is not None else {}
+    test_preds_ret = {"TCN": tcn_pred_returns[train_seq_end:]} if tcn_pred_returns is not None else {}
+    all_preds = {"TCN": tcn_pred_returns} if tcn_pred_returns is not None else {}
 
     if cat_pred_test is not None:
         # cat_pred_all покрывает весь датасет (X_bst_all_sel) → можно срезать val
@@ -1548,9 +1564,13 @@ def run_prediction(df: pd.DataFrame, days_ahead: int, sentiment_score: float = 0
             logger.info(f"MAPE+dir weights (fallback): "
                         f"{ {n: round(base_weights[n], 3) for n in eligible} }")
         else:
-            # Слишком мало данных для надёжных весов — TCN-only
-            base_weights = {n: (1.0 if n == "TCN" else 0.0) for n in val_preds_ret}
-            logger.info("Val fold too small — TCN-only fallback")
+            # Слишком мало данных для надёжных весов — TCN-only или равные веса GBDT
+            if "TCN" in val_preds_ret:
+                base_weights = {n: (1.0 if n == "TCN" else 0.0) for n in val_preds_ret}
+            else:
+                eq_fb = 1.0 / max(1, len(val_preds_ret))
+                base_weights = {n: eq_fb for n in val_preds_ret}
+            logger.info("Val fold too small — fallback weights applied")
 
     # ── Direction-aware stacking blend (B2) ──────────────────────────
     # NNLS минимизирует ||X*w - y_returns||² → оптимизирует MAPE. На крипте
@@ -1659,6 +1679,7 @@ def run_prediction(df: pd.DataFrame, days_ahead: int, sentiment_score: float = 0
     if not active_models:
         active_models = [k for k, v in base_weights.items() if v > 0] or list(all_preds.keys())[:1]
 
+    n_pred_steps = len(y_all)
     if len(active_models) > 1:
         active_preds_matrix = np.column_stack([all_preds[n] for n in active_models])
         pred_std = np.std(active_preds_matrix, axis=1)
@@ -1667,7 +1688,7 @@ def run_prediction(df: pd.DataFrame, days_ahead: int, sentiment_score: float = 0
         _mad = float(np.median(np.abs(pred_std - _med))) + 1e-9
         pred_z = (pred_std - _med) / _mad
     else:
-        pred_std = np.zeros(len(tcn_pred_returns))
+        pred_std = np.zeros(n_pred_steps)
         pred_z = np.zeros_like(pred_std)
 
     # alpha[i] ∈ [0,1]: насколько подмешать uniform к NNLS на шаге i.
@@ -1675,12 +1696,12 @@ def run_prediction(df: pd.DataFrame, days_ahead: int, sentiment_score: float = 0
     if INV_VAR_WEIGHTING_ENABLED and len(active_models) > 1:
         alpha_per_step = 1.0 / (1.0 + np.exp(-(pred_z - INV_VAR_WEIGHTING_THRESHOLD)))
     else:
-        alpha_per_step = np.zeros(len(tcn_pred_returns))
+        alpha_per_step = np.zeros(n_pred_steps)
 
     # Apply regime-aware weights point by point
-    pred_returns = np.zeros(len(tcn_pred_returns))
+    pred_returns = np.zeros(n_pred_steps)
     inv_var_smooth_count = 0
-    for i in range(len(tcn_pred_returns)):
+    for i in range(n_pred_steps):
         regime = int(regimes[i]) if i < len(regimes) else 1
         regime = max(0, min(2, regime))
 
@@ -1720,7 +1741,7 @@ def run_prediction(df: pd.DataFrame, days_ahead: int, sentiment_score: float = 0
 
     if INV_VAR_WEIGHTING_ENABLED and inv_var_smooth_count > 0:
         logger.info(
-            f"Inv-var weighting: smoothed {inv_var_smooth_count}/{len(tcn_pred_returns)} "
+            f"Inv-var weighting: smoothed {inv_var_smooth_count}/{n_pred_steps} "
             f"steps (mean alpha={float(np.mean(alpha_per_step)):.3f})"
         )
 
@@ -1735,8 +1756,10 @@ def run_prediction(df: pd.DataFrame, days_ahead: int, sentiment_score: float = 0
 
     # Per-model prices (full predictions for visualization)
     model_comparison = {}
-    tcn_prices = prev_prices * np.exp(tcn_pred_returns)
-    model_comparison["TCN"] = tcn_prices.tolist()
+    tcn_prices = None
+    if tcn_pred_returns is not None:
+        tcn_prices = prev_prices * np.exp(tcn_pred_returns)
+        model_comparison["TCN"] = tcn_prices.tolist()
     if cat_pred_all is not None:
         cat_prices = prev_prices * np.exp(cat_pred_all)
         model_comparison["CatBoost"] = cat_prices.tolist()
@@ -1762,7 +1785,8 @@ def run_prediction(df: pd.DataFrame, days_ahead: int, sentiment_score: float = 0
         return {"mae": round(_mae, 2), "rmse": round(_rmse, 2), "mape": round(_mape, 2), "r2": round(_r2, 4)}
 
     model_metrics = {}
-    model_metrics["TCN"] = calc_metrics(y_act_test, tcn_prices[test_start:])
+    if tcn_prices is not None:
+        model_metrics["TCN"] = calc_metrics(y_act_test, tcn_prices[test_start:])
     if cat_pred_all is not None:
         model_metrics["CatBoost"] = calc_metrics(y_act_test, cat_prices[test_start:])
     if xgb_pred_all is not None:

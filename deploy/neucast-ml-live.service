@@ -1,0 +1,17 @@
+[Unit]
+Description=NeuCast Live HFT ML Inference & KS-Drift Evaluator (MacBook-trained weights, SIM-ONLY)
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=stailfx
+Group=stailfx
+WorkingDirectory=/opt/neucast
+EnvironmentFile=/etc/neucast/env
+Environment=PYTHONPATH=/opt/neucast
+ExecStart=/opt/neucast/venv/bin/python -B -m app.highfreq.live_ml_runner --weights-root /opt/neucast/weights/highfreq_live --state-dir /var/lib/neucast-portfolio-paper --prom-out /var/lib/node_exporter/textfile_collector/neucast_ml_live.prom
+MemoryMax=512M
+Nice=10
+NoNewPrivileges=true
+PrivateTmp=true
