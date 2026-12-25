@@ -27,7 +27,7 @@ const fs = require('fs');
 const path = require('path');
 const docx = require('/opt/homebrew/lib/node_modules/docx');
 const {
-  Document, Packer, Paragraph, TextRun,
+  Document, Packer, Paragraph, TextRun, ImageRun,
   Table, TableRow, TableCell,
   AlignmentType, NumberFormat, PageNumber,
   Footer, HeadingLevel, PageBreak,
@@ -46,15 +46,63 @@ const LINE_SINGLE = { line: 240, lineRule: 'auto' };
 const INDENT = 708; // 1.25 cm
 
 // ── Body paragraph helpers (same set as kursovaya) ────────────────
+function parseInlineRuns(text, { size = SZ_BODY, baseBold = false } = {}) {
+  // Parse **bold** and strip markdown backticks cleanly for academic Word output.
+  const cleaned = text.replace(/`([^`]+)`/g, '$1');
+  const parts = cleaned.split(/(\*\*[^*]+\*\*)/g).filter(Boolean);
+  return parts.map(part => {
+    const isBold = baseBold || (part.startsWith('**') && part.endsWith('**') && part.length > 4);
+    const content = (part.startsWith('**') && part.endsWith('**') && part.length > 4)
+      ? part.slice(2, -2)
+      : part;
+    return new TextRun({ text: content, font: FONT, size, bold: isBold });
+  });
+}
+
 function pBody(text, opts = {}) {
   return new Paragraph({
     spacing: { ...LINE, before: 0, after: 0 },
     indent: opts.noIndent ? undefined : { firstLine: INDENT },
     alignment: opts.align || AlignmentType.JUSTIFIED,
-    children: [
-      new TextRun({ text, font: FONT, size: SZ_BODY, bold: !!opts.bold }),
-    ],
+    children: parseInlineRuns(text, { size: SZ_BODY, baseBold: !!opts.bold }),
   });
+}
+
+function makeFigureParagraphs(caption, relPath, chapterDir) {
+  const imgPath = path.resolve(chapterDir, relPath);
+  if (!fs.existsSync(imgPath)) {
+    return [pBody(`[Рисунок недоступен: ${caption}]`, { align: AlignmentType.CENTER, noIndent: true })];
+  }
+  const data = fs.readFileSync(imgPath);
+  // Read PNG width/height from IHDR chunk (bytes 16..24) to preserve aspect ratio.
+  let imgW = 600;
+  let imgH = 270;
+  if (data.length >= 24 && data.toString('ascii', 1, 4) === 'PNG') {
+    const pxW = data.readUInt32BE(16);
+    const pxH = data.readUInt32BE(20);
+    if (pxW > 0 && pxH > 0) {
+      imgW = 600;
+      imgH = Math.round((600 * pxH) / pxW);
+    }
+  }
+  return [
+    new Paragraph({
+      alignment: AlignmentType.CENTER,
+      spacing: { before: 180, after: 80 },
+      children: [
+        new ImageRun({
+          type: 'png',
+          data,
+          transformation: { width: imgW, height: imgH },
+        }),
+      ],
+    }),
+    new Paragraph({
+      alignment: AlignmentType.CENTER,
+      spacing: { ...LINE_SINGLE, before: 0, after: 180 },
+      children: [new TextRun({ text: caption, font: FONT, size: 24, italics: true })],
+    }),
+  ];
 }
 
 function pStructural(text, { firstSection = false } = {}) {
@@ -170,7 +218,7 @@ function makeMarkdownTable(headerCells, dataRows) {
   });
 }
 
-function parseChapterMarkdown(md) {
+function parseChapterMarkdown(md, chapterDir) {
   const lines = md.split('\n');
   const paras = [];
   let buffer = [];
@@ -239,11 +287,34 @@ function parseChapterMarkdown(md) {
       continue;
     }
 
+    // Markdown image: ![Caption](relative/path.png)
+    const imgMatch = line.match(/^!\[([^\]]*)\]\(([^)]+)\)$/);
+    if (imgMatch) {
+      flushBuffer();
+      flushTable();
+      paras.push(...makeFigureParagraphs(imgMatch[1], imgMatch[2], chapterDir));
+      continue;
+    }
+
+    // Chapter-level # Heading (H1) → centered uppercase with page break
+    if (line.startsWith('# ')) {
+      flushBuffer();
+      flushTable();
+      paras.push(pStructural(line.slice(2).toUpperCase()));
+      continue;
+    }
+
     // Headings
     if (line.startsWith('## ')) {
       flushBuffer();
       flushTable();
-      paras.push(pStructural(line.slice(3).toUpperCase()));
+      paras.push(new Paragraph({
+        spacing: { ...LINE, before: 280, after: 140 },
+        alignment: AlignmentType.CENTER,
+        children: [
+          new TextRun({ text: line.slice(3), font: FONT, size: SZ_BODY, bold: true }),
+        ],
+      }));
       continue;
     }
     if (line.startsWith('### ')) {
@@ -267,9 +338,7 @@ function parseChapterMarkdown(md) {
         spacing: { ...LINE, before: 0, after: 0 },
         indent: { left: INDENT, hanging: 284 },
         alignment: AlignmentType.JUSTIFIED,
-        children: [
-          new TextRun({ text: '— ' + item, font: FONT, size: SZ_BODY }),
-        ],
+        children: parseInlineRuns('— ' + item, { size: SZ_BODY }),
       }));
       continue;
     }
@@ -284,9 +353,7 @@ function parseChapterMarkdown(md) {
         spacing: { ...LINE, before: 0, after: 0 },
         indent: { left: INDENT, hanging: 360 },
         alignment: AlignmentType.JUSTIFIED,
-        children: [
-          new TextRun({ text: `${idx}. ${item}`, font: FONT, size: SZ_BODY }),
-        ],
+        children: parseInlineRuns(`${idx}. ${item}`, { size: SZ_BODY }),
       }));
       continue;
     }
@@ -312,7 +379,7 @@ function loadChapter(chapterFile) {
     return [];
   }
   const md = fs.readFileSync(fp, 'utf-8');
-  return parseChapterMarkdown(md);
+  return parseChapterMarkdown(md, path.dirname(fp));
 }
 
 // ──────────────────────────────────────────────────────────────────

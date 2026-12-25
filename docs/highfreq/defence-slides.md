@@ -4,11 +4,48 @@ Slide-deck-ready content for the academic defence. Copy-paste blocks
 are marked `>>>` (use them verbatim); everything else is talk-track
 notes.
 
-Last refreshed: 2026-05-04.
+Last refreshed: **2026-12-25** (Audited Protocol G0–G5, NC-004..NC-013).
+
+> **Методологическое примечание (декабрь 2026):** слайды ниже
+> дополнены верифицированными результатами декабрьского аудита
+> (`exp_1ea8270f1ef4ab7a`, `exp_e2cef1d1d54c387b`, `exp_e623542ecbfa7409`,
+> 12-дневный непрерывный производственный корпус Binance Spot,
+> `max_prefix_diff = 0.0`, circular block-bootstrap 95% CI, каузальный
+> симулятор исполнения с задержкой 250 мс и 6 тарифами). Майские
+> кейсы (включая откат `v3` и `KS`-дрейф) сохранены в качестве
+> исторических инженерных наблюдений, но для защиты и выводов ВКР
+> первичным источником являются декабрьские криптографически
+> подписанные прогоны.
 
 ---
 
-## Slide 1 — One-line pitch
+## Slide 0 — Audited Headline Results (2026-12-24, Gates G0–G5)
+
+>>> «Мы построили воспроизводимую систему обработки высокочастотных
+>>> микроструктурных данных Binance Spot (не co-located HFT, sim-only),
+>>> прошли полный аудит причинности (1 199 backend-тестов, 0 утечек из
+>>> будущего) и получили два честных научных результата на 12-дневном
+>>> реальном корпусе (>3,18 млн секунд): (1) микроструктура даёт
+>>> статистически значимый OOS-lift +1.8..+3.0 п.п. (p = 0.002–0.016,
+>>> на 3-дневном frozen holdout до 55.9% ETH / 55.4% BTC / 55.1% BNB
+>>> cross-asset), причём один лишь OFI на 1m равен шуму; (2) валовый
+>>> edge 0.13–0.53 bps/сд в 30–75 раз ниже розничной комиссии Spot,
+>>> пассивные maker-ордера страдают от adverse selection даже при
+>>> рибейте -0.4 bps, а переход BTC на 15m сжимает fee-drag в 18×.»
+
+| Актив | Gate G1–G5 | OOS Logistic (95% Block CI) | Lift vs Maj. (`p`) | Holdout 3д | Gross Edge (1m) | Retail BNB Taker | BTC 15m VIP9 Taker |
+|-------|------------|-----------------------------|--------------------|------------|-----------------|------------------|--------------------|
+| BTCUSDT | G1,G2,G3,G5 PASS · G4 NEG | 52.85% `[51.79, 54.04]` | +1.82 п.п. (`0.016`) | **55.41%** | +$37.1 (+0.30 bps) | -$1 798.9 | **-$10.5** (Fric +$39.5) |
+| ETHUSDT | G1,G2,G3,G5 PASS · G4 NEG | 53.32% `[52.20, 54.52]` | +2.47 п.п. (`0.002`) | **55.86%** | +$27.8 (+0.21 bps) | -$1 949.5 | — |
+| BNBUSDT | G1,G2,G3,G5 PASS · G4 NEG | 53.15% cross-asset | +3.02 п.п. (`0.002`) | **55.06%** | +$23.3 (+0.23 bps) | -$1 564.5 | — |
+
+* Ключевые графики 300 DPI: `docs/diploma/figures/fig1_ablation_and_baselines.png` .. `fig4_causal_equity_curves.png`.
+* Готовые LaTeX-таблицы: `docs/diploma/experiments/hft_audited_tables_20261224.tex`.
+* Тесты: `python3 -B -m pytest -p no:cacheprovider -q` → **1 199 passed, 1 skipped**.
+
+---
+
+## Slide 1 — Historical Pre-Audit Notes (May 2026 — legacy context only)
 
 >>> «1-минутный directional forecast криптовалют на L2 microstructure
 >>> features. 19 ms RTT до Binance из Tokyo. 961 теста. Honest negative

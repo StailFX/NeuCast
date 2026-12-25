@@ -1,0 +1,83 @@
+% Consolidated Thesis LaTeX Tables — NeuCast HFT Empirical Evaluation (2026-12-10 .. 2026-12-24)
+% Auto-generated from cryptographically verified experiment manifests & extended matrix.
+% Requires \usepackage{booktabs}
+
+% ── Table 1: Gate G0/G1 Production Dataset Audit ──
+\begin{table}[htbp]
+\centering
+\caption{Аудит качества производственного датасета \texttt{highfreq\_ofi\_1s} (14 дней, 10--24 декабря 2026 г.)}
+\label{tab:prod_g1_audit}
+\begin{tabular}{lrrrrrr}
+\toprule
+Символ & Строк (14д) & Покрытие & Макс.\ разрыв & Zero-book & Разрывов $>60$с & Допуск (12д clean) \\
+\midrule
+\texttt{BTCUSDT} & 1,207,826 & 99.85\% & 1616\,с & 121 & 1 & \texttt{PASS} \\
+\texttt{ETHUSDT} & 1,207,795 & 99.85\% & 1616\,с & 103 & 1 & \texttt{PASS} \\
+\texttt{BNBUSDT} & 1,207,554 & 99.83\% & 1616\,с & 99 & 1 & \texttt{PASS} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+% ── Table 2: Model Family & Cross-Asset Comparison (1m, Walk-Forward + 3-Day Frozen Holdout) ──
+\begin{table}[htbp]
+\centering
+\caption{Сравнение семейств моделей и межрыночных признаков на горизонте 1 мин (OOS $N=6\,480$ и отложенная выборка 3 дня)}
+\label{tab:models_cross_asset_1m}
+\begin{tabular}{llrrrrr}
+\toprule
+Символ & Модель / Признаки & OOS Acc & 95\% Block CI & Lift vs Maj. ($p$) & ECE & Holdout Acc \\
+\midrule
+\texttt{BTCUSDT} & Train Majority & 51.03\% & [49.93, 52.18]\% & -- & 0.0054 & 50.30\% \\
+\texttt{BTCUSDT} & Logistic (microstructure) & 52.85\% & [51.79, 54.04]\% & +1.82\% (0.016) & 0.0265 & 55.41\% \\
+\texttt{BTCUSDT} & CatBoost (microstructure) & 52.05\% & [50.79, 53.13]\% & +1.02\% (0.098) & 0.1005 & 51.72\% \\
+\texttt{ETHUSDT} & Train Majority & 50.85\% & [49.81, 51.88]\% & -- & 0.0067 & 50.56\% \\
+\texttt{ETHUSDT} & Logistic (microstructure) & 53.32\% & [52.20, 54.52]\% & +2.47\% (0.002) & 0.0259 & 55.86\% \\
+\texttt{ETHUSDT} & CatBoost (microstructure) & 51.93\% & [50.75, 53.16]\% & +1.08\% (0.090) & 0.1111 & 52.98\% \\
+\texttt{ETHUSDT} & Logistic (cross-asset BTC) & 53.30\% & [52.15, 54.44]\% & +2.45\% (0.002) & 0.0382 & 54.83\% \\
+\texttt{ETHUSDT} & CatBoost (cross-asset BTC) & 52.53\% & [51.29, 53.70]\% & +1.68\% (0.020) & 0.0980 & 53.44\% \\
+\texttt{BNBUSDT} & Train Majority & 50.12\% & [49.04, 51.22]\% & -- & 0.0072 & 49.92\% \\
+\texttt{BNBUSDT} & Logistic (microstructure) & 52.47\% & [51.28, 53.58]\% & +2.35\% (0.002) & 0.0651 & 51.74\% \\
+\texttt{BNBUSDT} & CatBoost (microstructure) & 50.62\% & [49.40, 51.83]\% & +0.49\% (0.269) & 0.1225 & 50.59\% \\
+\texttt{BNBUSDT} & Logistic (cross-asset BTC) & 53.15\% & [51.95, 54.41]\% & +3.02\% (0.002) & 0.0676 & 55.06\% \\
+\texttt{BNBUSDT} & CatBoost (cross-asset BTC) & 51.53\% & [50.34, 52.76]\% & +1.40\% (0.052) & 0.1098 & 53.02\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+% ── Table 3: Multi-Horizon Scaling (1m / 5m / 15m, CatBoost) ──
+\begin{table}[htbp]
+\centering
+\caption{Зависимость точности и комиссионной нагрузки от горизонта прогнозирования (CatBoost, $1\text{m}/5\text{m}/15\text{m}$)}
+\label{tab:multi_horizon}
+\begin{tabular}{llrrrrrr}
+\toprule
+Символ & Горизонт & OOS $N$ & OOS Acc & Holdout Acc & Сделок & Frictionless & VIP9 / Retail Taker \\
+\midrule
+\texttt{BTCUSDT} & 1m & 6480 & 52.05\% & 51.72\% & 1821 & \$+23.0 & \$-705.7 / \$-2708.3 \\
+\texttt{BTCUSDT} & 5m & 1296 & 52.47\% & 51.64\% & 329 & \$-3.8 & \$-135.4 / \$-497.3 \\
+\texttt{BTCUSDT} & 15m & 480 & 53.54\% & 51.97\% & 125 & \$+39.5 & \$-10.5 / \$-148.0 \\
+\texttt{ETHUSDT} & 1m & 6480 & 51.93\% & 52.98\% & 1978 & \$+90.3 & \$-715.0 / \$-2890.8 \\
+\texttt{ETHUSDT} & 5m & 1296 & 50.31\% & 53.82\% & 340 & \$-12.5 & \$-150.9 / \$-524.9 \\
+\texttt{ETHUSDT} & 15m & 480 & 48.96\% & 51.32\% & 147 & \$-38.9 & \$-98.7 / \$-260.4 \\
+\texttt{BNBUSDT} & 1m & 6480 & 50.62\% & 50.59\% & 1764 & \$+33.2 & \$-829.7 / \$-2770.0 \\
+\texttt{BNBUSDT} & 5m & 1296 & 53.01\% & 53.52\% & 468 & \$+18.8 & \$-203.5 / \$-718.3 \\
+\texttt{BNBUSDT} & 15m & 480 & 51.46\% & 52.65\% & 146 & \$-10.9 & \$-82.8 / \$-243.4 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+% ── Table 4: Gate G4 Fee-Tier Breakeven Frontier (1m Logistic, thr=0.55) ──
+\begin{table}[htbp]
+\centering
+\caption{Граница экономической безубыточности по тарифным режимам Binance Spot (1m Logistic, порог 0.55, номинал \$1\,000)}
+\label{tab:fee_breakeven}
+\begin{tabular}{lrrrrrrr}
+\toprule
+Символ & Сделок & Gross bps & BE bps/side & Frictionless & MM Maker (-0.4) & VIP9 Taker (2.0) & Retail BNB (7.5) \\
+\midrule
+\texttt{BTCUSDT} & 1224 & +0.30 & +0.15 & \$+37.1 & \$-333.1 & \$-452.8 & \$-1798.9 \\
+\texttt{ETHUSDT} & 1312 & +0.21 & +0.11 & \$+27.8 & \$-312.4 & \$-506.3 & \$-1949.5 \\
+\texttt{BNBUSDT} & 1020 & +0.23 & +0.11 & \$+23.3 & \$-260.6 & \$-442.5 & \$-1564.5 \\
+\bottomrule
+\end{tabular}
+\end{table}

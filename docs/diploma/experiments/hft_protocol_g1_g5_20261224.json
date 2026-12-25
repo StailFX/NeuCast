@@ -1,0 +1,173 @@
+{
+  "BTCUSDT": {
+    "experiment_id": "exp_1ea8270f1ef4ab7a",
+    "experiment_dir": "/Users/stailfx/Desktop/unik/\u0414\u0438\u043f\u043b\u043e\u043c/artifacts/thesis_runs/exp_1ea8270f1ef4ab7a",
+    "report_dir": "/Users/stailfx/Desktop/unik/\u0414\u0438\u043f\u043b\u043e\u043c/artifacts/thesis_runs/exp_1ea8270f1ef4ab7a/report",
+    "outcome": "inconclusive",
+    "elapsed_sec": 13.7,
+    "n_rows_clean": 1061721,
+    "n_dropped_zero_book": 121,
+    "gates": {
+      "G1": "PASS",
+      "G2": "PASS",
+      "G3": "PASS",
+      "G4": "NEGATIVE_EVIDENCE",
+      "G5": "PASS"
+    },
+    "full_dir_acc": 0.5285493827160493,
+    "full_ci": [
+      0.5179012345679013,
+      0.5404398148148147
+    ],
+    "full_ess": null,
+    "train_majority_dir_acc": 0.5103395061728395,
+    "paired_lift_vs_majority": {
+      "point_diff": 0.018209876543209876,
+      "ci_low": 0.0026967592592592594,
+      "ci_high": 0.03480324074074074,
+      "se": 0.008481390913138749,
+      "p_value_one_sided": 0.015968063872255488,
+      "block_length": 19,
+      "effective_block_length": 19,
+      "n_samples": 6480,
+      "effective_n": 6480.0,
+      "n_resamples": 500,
+      "alpha": 0.05,
+      "method": "paired_circular_block_bootstrap"
+    },
+    "frozen_holdout": {
+      "n": 3310,
+      "dir_acc": 0.5540785498489426,
+      "ci": [
+        0.5374471299093655,
+        0.5702492447129909
+      ]
+    },
+    "economic_net_pnl_usd": {
+      "frictionless_reference": 37.074166786228474,
+      "realistic_taker": -1798.8799491258478,
+      "conservative_maker": -1507.9384858233168
+    },
+    "economic_trades": {
+      "frictionless_reference": 1224,
+      "realistic_taker": 1224,
+      "conservative_maker": 877
+    },
+    "manifest_sha256": "a00d8cca80ebdd3e1aacdae4bbc642cd69aa0903549536b85f56bc578495a427",
+    "report_bundle_sha256": "3b066c20a689101a6d3c512d97a8856441d014510f9228975b1baf46646400bd"
+  },
+  "ETHUSDT": {
+    "experiment_id": "exp_e2cef1d1d54c387b",
+    "experiment_dir": "/Users/stailfx/Desktop/unik/\u0414\u0438\u043f\u043b\u043e\u043c/artifacts/thesis_runs/exp_e2cef1d1d54c387b",
+    "report_dir": "/Users/stailfx/Desktop/unik/\u0414\u0438\u043f\u043b\u043e\u043c/artifacts/thesis_runs/exp_e2cef1d1d54c387b/report",
+    "outcome": "inconclusive",
+    "elapsed_sec": 13.2,
+    "n_rows_clean": 1061708,
+    "n_dropped_zero_book": 103,
+    "gates": {
+      "G1": "PASS",
+      "G2": "PASS",
+      "G3": "PASS",
+      "G4": "NEGATIVE_EVIDENCE",
+      "G5": "PASS"
+    },
+    "full_dir_acc": 0.533179012345679,
+    "full_ci": [
+      0.5219868827160494,
+      0.5452391975308641
+    ],
+    "full_ess": null,
+    "train_majority_dir_acc": 0.5084876543209876,
+    "paired_lift_vs_majority": {
+      "point_diff": 0.024691358024691357,
+      "ci_low": 0.01056712962962963,
+      "ci_high": 0.0404320987654321,
+      "se": 0.007678121633735542,
+      "p_value_one_sided": 0.001996007984031936,
+      "block_length": 19,
+      "effective_block_length": 19,
+      "n_samples": 6480,
+      "effective_n": 6480.0,
+      "n_resamples": 500,
+      "alpha": 0.05,
+      "method": "paired_circular_block_bootstrap"
+    },
+    "frozen_holdout": {
+      "n": 3303,
+      "dir_acc": 0.55858310626703,
+      "ci": [
+        0.5426808961550106,
+        0.5740236148955495
+      ]
+    },
+    "economic_net_pnl_usd": {
+      "frictionless_reference": 27.801815308406134,
+      "realistic_taker": -1949.5271322388417,
+      "conservative_maker": -1546.479558228641
+    },
+    "economic_trades": {
+      "frictionless_reference": 1312,
+      "realistic_taker": 1312,
+      "conservative_maker": 921
+    },
+    "manifest_sha256": "4b94a4f60ae12a636756accf1f631e7c91005dd882b735ecd7d5a489217c6d85",
+    "report_bundle_sha256": "5bd383a85286a3a70a2ed6db7bb72c0404fe07e07261573713de8cd75cd47b04"
+  },
+  "BNBUSDT": {
+    "experiment_id": "exp_e623542ecbfa7409",
+    "experiment_dir": "/Users/stailfx/Desktop/unik/\u0414\u0438\u043f\u043b\u043e\u043c/artifacts/thesis_runs/exp_e623542ecbfa7409",
+    "report_dir": "/Users/stailfx/Desktop/unik/\u0414\u0438\u043f\u043b\u043e\u043c/artifacts/thesis_runs/exp_e623542ecbfa7409/report",
+    "outcome": "inconclusive",
+    "elapsed_sec": 13.0,
+    "n_rows_clean": 1061475,
+    "n_dropped_zero_book": 99,
+    "gates": {
+      "G1": "PASS",
+      "G2": "PASS",
+      "G3": "PASS",
+      "G4": "NEGATIVE_EVIDENCE",
+      "G5": "PASS"
+    },
+    "full_dir_acc": 0.5246913580246914,
+    "full_ci": [
+      0.5128009259259259,
+      0.5358024691358024
+    ],
+    "full_ess": null,
+    "train_majority_dir_acc": 0.5012345679012346,
+    "paired_lift_vs_majority": {
+      "point_diff": 0.02345679012345679,
+      "ci_low": 0.01056712962962963,
+      "ci_high": 0.037426697530864195,
+      "se": 0.00684400838212329,
+      "p_value_one_sided": 0.001996007984031936,
+      "block_length": 19,
+      "effective_block_length": 19,
+      "n_samples": 6480,
+      "effective_n": 6480.0,
+      "n_resamples": 500,
+      "alpha": 0.05,
+      "method": "paired_circular_block_bootstrap"
+    },
+    "frozen_holdout": {
+      "n": 3130,
+      "dir_acc": 0.513738019169329,
+      "ci": [
+        0.4979153354632588,
+        0.5293929712460064
+      ]
+    },
+    "economic_net_pnl_usd": {
+      "frictionless_reference": 23.277633870431835,
+      "realistic_taker": -1564.5213236545592,
+      "conservative_maker": -1067.152902902526
+    },
+    "economic_trades": {
+      "frictionless_reference": 1020,
+      "realistic_taker": 1020,
+      "conservative_maker": 602
+    },
+    "manifest_sha256": "fdc0243209aa8be755b0e6f1719c400b42fb87c81a557d0e8fd356d267ffe8af",
+    "report_bundle_sha256": "749ace31ce4452e970cae6efdcc7b7ed6e39a741b3e9b8d50a43f37622062ffa"
+  }
+}
