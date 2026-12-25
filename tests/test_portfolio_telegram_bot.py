@@ -66,7 +66,7 @@ def test_acl_rejects_unauthorized_chat_and_accepts_owner(tmp_path: Path) -> None
     assert ok_good is True
     assert len(replies) == 1
     assert "$10,125.50" in replies[0][1]
-    assert "NeuCast Portfolio V3" in replies[0][1]
+    assert "NeuCast Portfolio V4" in replies[0][1]
 
 
 def test_all_commands_render_cleanly(tmp_path: Path) -> None:

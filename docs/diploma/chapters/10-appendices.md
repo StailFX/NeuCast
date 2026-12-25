@@ -36,14 +36,16 @@
 | BTCUSDT | exp_1ea8270f1ef4ab7a | 1 061 721 | 121 | G1/G2/G3/G5 PASS, G4 NEG | a00d8cca80ebdd3e | 3b066c20a689101a |
 | ETHUSDT | exp_e2cef1d1d54c387b | 1 061 708 | 103 | G1/G2/G3/G5 PASS, G4 NEG | 4b94a4f60ae12a63 | 5bd383a85286a3a7 |
 | BNBUSDT | exp_e623542ecbfa7409 | 1 061 475 | 99 | G1/G2/G3/G5 PASS, G4 NEG | fdc0243209aa8be7 | 749ace31ce4452e9 |
-| 15-Pair Portfolio (4h) | commercial_15pairs_4h | 6 179 (×15) | 0 | Prefix=0.0, p=0.0095/0.0195 | c922400d071cc61d | commercial_portfolio_15pairs |
+| 15-Pair Portfolio V1 (4h) | commercial_15pairs_4h | 6 179 (×15) | 0 | Prefix=0.0, p=0.0095/0.0195 | c922400d071cc61d | commercial_portfolio_15pairs |
+| 30-Pair Portfolio V3 (4h) | commercial_v3_30pairs | 6 179 (×30) | 0 | Prefix=0.0, p=0.0005 | b9a5768920ec3c57 | commercial_portfolio_v3_30pairs |
+| **47-Pair Portfolio V4 (4h)** | **commercial_v4_47pairs** | **6 184 (×47)** | **0** | **Prefix=0.0, p=0.0005, Sh +2.35/+2.13** | **8d0a82857bf9b867** | **commercial_portfolio_v4_47pairs** |
 
 **Ключевые команды воспроизведения экспериментов и сборки ВКР:**
 
-1. Backend-тесты (1 211 passed, 1 skipped): `python3 -B -m pytest -p no:cacheprovider -q tests/`
+1. Backend-тесты (1 217 passed, 1 skipped): `python3 -B -m pytest -p no:cacheprovider -q tests/`
 2. Frontend-тесты (33 файла, 136 passed): `cd frontend && npx vitest run`
 3. Оффлайн-прогон G1 — G5 + LaTeX + SHA-256: `python3 -B tools/run_thesis_protocol.py --parquet <parquet> --symbol BTCUSDT --output-dir <out>`
-4. Аудит 15-парного портфельного движка (`4h`, 3 года): `python3 -B tools/run_portfolio_engine.py --universe <universe.json.gz> --out <report.json>`
+4. Аудит мультистратегического портфельного движка V4 (`4h`, 47 пар, 3 года): `python3 -B tools/run_portfolio_engine.py --universe <universe.json.gz> --out <report.json>`
 5. Тест Дибольда-Мариано (HLN): `python3 -B -m tools.diebold_mariano --errors-a <a.npy> --errors-b <b.npy> --horizon 1`
 6. Сборка `Diplom_2026.docx` (ГОСТ / КФУ): `node tools/build_diploma.js`
 

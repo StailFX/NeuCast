@@ -40,25 +40,28 @@ BARS_PER_YEAR_4H: float = 365.0 * BARS_PER_DAY_4H
 
 @dataclass(frozen=True)
 class PortfolioEngineConfig:
-    """Immutable configuration for the Multi-Strategy Crypto Portfolio Engine (V3)."""
+    """Immutable configuration for the Multi-Strategy Crypto Portfolio Engine (V4)."""
 
-    # Sleeve allocation weights (symmetric 50/50 MN+CTA risk-parity + 25% Carry)
+    # Sleeve allocation weights (25% Carry + 75% active split 60/40 Beta-Neutral MN / CTA)
     w_carry: float = 0.25
     carry_notional_mult: float = 1.50
-    w_market_neutral: float = 0.375
-    w_trend_cta: float = 0.375
+    w_market_neutral: float = 0.45
+    w_trend_cta: float = 0.30
     portfolio_scale: float = 1.50
 
-    # V3 structural enhancements (Dev-verified across 15- and 30-pair universes):
+    # V3/V4 structural enhancements (Dev-verified across 15-, 30-, and 47-pair universes):
     # - Idiosyncratic BTC-hedged residual momentum (Blitz, Huij & Martens 2011)
     # - Dynamic idle-Carry budget redeployment to MN+CTA when Carry sits in cash
     # - Equal daily-rate normalization of 3d & 7d funding carry windows
+    # - Strictly causal 14-day portfolio volatility ceiling (throttles only vol spikes)
     use_residual_momentum: bool = True
     redeploy_idle_carry: bool = True
     normalize_funding_carry_daily: bool = True
+    portfolio_vol_cap: float | None = 0.12
+    portfolio_vol_cap_floor: float = 0.45
 
-    # Sleeve 1: Delta-Neutral Carry parameters (top-8 across 30 pairs, auto-capped by n_s)
-    carry_top_k: int = 8
+    # Sleeve 1: Delta-Neutral Carry parameters (top-10 across 47 pairs, auto-capped by n_s)
+    carry_top_k: int = 10
     carry_notional_budget: float = 0.80
     carry_enter_ann_pct: float = 6.0
     carry_exit_ann_pct: float = 1.5
@@ -470,17 +473,38 @@ def run_multi_sleeve_portfolio(
     ).fillna(0.45).clip(0.15, 1.50).to_numpy()
     w_cta_aim = cta_aim * np.minimum(cfg.cta_max_leverage, cfg.cta_target_vol / cta_unit_vol)[:, None]
 
-    # ── Internal Netting of Perpetual Sleeves + Idle-Carry Redeployment + GP Smoothing ──
+    # ── Internal Netting of Perpetual Sleeves + Idle-Carry Redeployment + Causal Vol Ceiling ──
+    active_sum = max(1e-9, cfg.w_market_neutral + cfg.w_trend_cta)
+    mn_frac = cfg.w_market_neutral / active_sum
+    cta_frac = cfg.w_trend_cta / active_sum
     if cfg.redeploy_idle_carry and cfg.carry_notional_budget > 0.0:
         u_carry = np.clip(np.sum(w_carry, axis=1) / cfg.carry_notional_budget, 0.0, 1.0)
         idle_share = cfg.w_carry * (1.0 - u_carry)
-        w_mn_eff = (cfg.w_market_neutral + 0.5 * idle_share)[:, None]
-        w_cta_eff = (cfg.w_trend_cta + 0.5 * idle_share)[:, None]
+        w_mn_eff = (cfg.w_market_neutral + mn_frac * idle_share)[:, None]
+        w_cta_eff = (cfg.w_trend_cta + cta_frac * idle_share)[:, None]
     else:
         w_mn_eff = cfg.w_market_neutral
         w_cta_eff = cfg.w_trend_cta
     w_perp_target = cfg.portfolio_scale * (w_mn_eff * w_mn_aim + w_cta_eff * w_cta_aim)
     w_carry_scaled = cfg.portfolio_scale * (cfg.w_carry * cfg.carry_notional_mult * w_carry)
+
+    if cfg.portfolio_vol_cap is not None and cfg.portfolio_vol_cap > 0.0:
+        # Strictly causal 1-bar-shifted 14-day realized portfolio volatility ceiling:
+        # throttles exposure ONLY when short-term realized vol exceeds the ceiling.
+        raw_p_ret = (
+            np.sum(w_perp_target * (ret1_m - fund_next_m), axis=1)
+            + np.sum(w_carry_scaled * (fund_next_m + spot1_m - ret1_m), axis=1)
+        )
+        rv14_p = (
+            pd.Series(raw_p_ret).shift(1).rolling(14 * BARS_PER_DAY_4H, min_periods=18).std()
+            * math.sqrt(BARS_PER_YEAR_4H)
+        ).fillna(cfg.portfolio_vol_cap).to_numpy()
+        cap_mult = np.clip(
+            np.minimum(1.0, cfg.portfolio_vol_cap / np.maximum(rv14_p, 1e-6)),
+            cfg.portfolio_vol_cap_floor,
+            1.0,
+        )
+        w_perp_target = w_perp_target * cap_mult[:, None]
 
     w_perp = np.zeros((n_t, n_s), dtype=float)
     cur_p = np.zeros(n_s, dtype=float)

@@ -1,0 +1,88 @@
+# NeuCast Web/ML Plane (Separate EU VPS — pairs cleanly with Tokyo Data/Execution VPS)
+# Usage:
+#   docker compose -f deploy/web-vps/docker-compose.web.yml --env-file .env.web up -d --build
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: neucast
+      POSTGRES_USER: neucast
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env.web}
+    volumes:
+      - web_pgdata:/var/lib/postgresql/data
+    ports:
+      - "127.0.0.1:5433:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U neucast -d neucast"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--maxmemory", "256mb", "--maxmemory-policy", "allkeys-lru"]
+    volumes:
+      - web_redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  app:
+    build:
+      context: ../..
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    environment:
+      DATABASE_URL: postgresql://neucast:${POSTGRES_PASSWORD}@postgres:5432/neucast
+      REDIS_URL: redis://redis:6379/0
+      SECRET_KEY: ${SECRET_KEY:?Set SECRET_KEY in .env.web}
+      USE_CELERY: ${USE_CELERY:-1}
+      TOKYO_PORTFOLIO_API: ${TOKYO_PORTFOLIO_API:-https://grafana.neucast.ru/portfolio}
+      PYTHONDONTWRITEBYTECODE: "1"
+      TF_CPP_MIN_LOG_LEVEL: "2"
+    volumes:
+      - ../../weights:/app/weights
+    ports:
+      - "127.0.0.1:8100:8100"
+    mem_limit: ${APP_MEM_LIMIT:-2g}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "python -c 'import urllib.request; urllib.request.urlopen(\"http://127.0.0.1:8100/health\", timeout=3)'"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 25s
+
+  celery:
+    build:
+      context: ../..
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    command: celery -A app.celery_worker worker --loglevel=info --concurrency=${CELERY_CONCURRENCY:-2} --max-tasks-per-child=50
+    environment:
+      DATABASE_URL: postgresql://neucast:${POSTGRES_PASSWORD}@postgres:5432/neucast
+      REDIS_URL: redis://redis:6379/0
+      SECRET_KEY: ${SECRET_KEY}
+      PYTHONDONTWRITEBYTECODE: "1"
+      TF_CPP_MIN_LOG_LEVEL: "2"
+    volumes:
+      - ../../weights:/app/weights
+    mem_limit: ${CELERY_MEM_LIMIT:-2g}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+volumes:
+  web_pgdata:
+  web_redisdata:

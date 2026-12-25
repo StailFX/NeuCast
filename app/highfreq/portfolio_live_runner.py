@@ -60,6 +60,13 @@ DEFAULT_UNIVERSE_30: tuple[str, ...] = DEFAULT_UNIVERSE_15 + (
     "ICPUSDT", "VETUSDT", "ALGOUSDT", "HBARUSDT", "XLMUSDT",
 )
 
+DEFAULT_UNIVERSE_47: tuple[str, ...] = DEFAULT_UNIVERSE_30 + (
+    "ZECUSDT", "SUPERUSDT", "WLDUSDT", "GALAUSDT", "POWRUSDT",
+    "ZILUSDT", "JTOUSDT", "FETUSDT", "DASHUSDT", "TIAUSDT",
+    "BATUSDT", "QNTUSDT", "CRVUSDT", "ORDIUSDT", "EGLDUSDT",
+    "PENDLEUSDT", "SEIUSDT",
+)
+
 FAPI_BASE = "https://fapi.binance.com"
 SPOT_BASE = "https://api.binance.com"
 
@@ -68,8 +75,8 @@ SPOT_BASE = "https://api.binance.com"
 class PortfolioPaperState:
     """Durable crash-safe state of the 4h forward paper-trading engine."""
 
-    schema_version: str = "2026-12-25.v3"
-    engine_version: str = "v3_30pair_resid_beta_neutral"
+    schema_version: str = "2026-12-25.v4"
+    engine_version: str = "v4_47pair_volcap_beta_neutral"
     is_paper_only: bool = True
     initial_capital_usd: float = 10_000.0
     equity_retail_usd: float = 10_000.0
@@ -87,7 +94,7 @@ class PortfolioPaperState:
     started_at_utc: str = ""
     last_bar_ts: str | None = None
     last_updated_utc: str = ""
-    symbols: list[str] = field(default_factory=lambda: list(DEFAULT_UNIVERSE_30))
+    symbols: list[str] = field(default_factory=lambda: list(DEFAULT_UNIVERSE_47))
     w_perp: dict[str, float] = field(default_factory=dict)
     w_carry: dict[str, float] = field(default_factory=dict)
     carry_hold_age: dict[str, int] = field(default_factory=dict)
@@ -138,11 +145,11 @@ def _default_http_get_json(url: str, timeout: float = 15.0) -> Any:
 
 
 def fetch_live_universe_4h(
-    symbols: tuple[str, ...] | list[str] = DEFAULT_UNIVERSE_30,
+    symbols: tuple[str, ...] | list[str] = DEFAULT_UNIVERSE_47,
     *,
     lookback_days: int = 75,
     http_get_json: Callable[[str], Any] | None = None,
-    sleep_sec: float = 0.025,
+    sleep_sec: float = 0.05,
 ) -> tuple[dict[str, pd.DataFrame], pd.DatetimeIndex, int]:
     """Fetch strictly CLOSED 4h Spot + Perp klines + 8h funding from Binance REST.
 
@@ -373,10 +380,26 @@ def _compute_target_signals_at_bar(
     cta_vol = float(np.clip(cta_vol, 0.15, 1.50))
     w_cta_now = cta_aim[-1] * min(cfg.cta_max_leverage, cfg.cta_target_vol / cta_vol)
 
+    # Realized trailing 14d vol of active book for V4 causal volatility ceiling
+    vol_cap_mult = 1.0
+    if cfg.portfolio_vol_cap is not None and cfg.portfolio_vol_cap > 0.0 and n_t > 2:
+        # Approximate trailing 14d realized vol of the scaled MN+CTA portfolio strictly causally
+        comb_prev = cfg.portfolio_scale * (
+            cfg.w_market_neutral * (mn_aim[:-1] * min(cfg.mn_max_leverage, cfg.mn_target_vol / mn_vol))
+            + cfg.w_trend_cta * (cta_aim[:-1] * min(cfg.cta_max_leverage, cfg.cta_target_vol / cta_vol))
+        )
+        comb_u_ret = np.sum(comb_prev * (ret_hist_m[1:] - fund_hist_m[1:]), axis=1)
+        tail_14d = comb_u_ret[-14 * BARS_PER_DAY_4H:]
+        if len(tail_14d) >= 18:
+            rv14_p = float(np.std(tail_14d, ddof=1) * math.sqrt(BARS_PER_YEAR_4H))
+            vol_cap_mult = float(
+                np.clip(min(1.0, cfg.portfolio_vol_cap / max(rv14_p, 1e-6)), cfg.portfolio_vol_cap_floor, 1.0)
+            )
+
     _ = sub_idx  # explicit reference
     return (
-        {s: float(w_mn_now[j]) for j, s in enumerate(syms)},
-        {s: float(w_cta_now[j]) for j, s in enumerate(syms)},
+        {s: float(w_mn_now[j] * vol_cap_mult) for j, s in enumerate(syms)},
+        {s: float(w_cta_now[j] * vol_cap_mult) for j, s in enumerate(syms)},
         ann_fund_now,
         basis_now,
         beta_now,
@@ -477,13 +500,16 @@ def step_paper_portfolio(
 
         dc_sum = sum(abs(new_c[s] - cur_c[s]) for s in syms)
 
-        # Dynamic idle-Carry capital redeployment to Beta-Neutral MN + CTA (V3)
+        # Dynamic idle-Carry capital redeployment to Beta-Neutral MN + CTA (V3/V4 proportional)
+        active_sum = max(1e-9, cfg.w_market_neutral + cfg.w_trend_cta)
+        mn_frac = cfg.w_market_neutral / active_sum
+        cta_frac = cfg.w_trend_cta / active_sum
         max_carry_scaled = carry_slot * max(1, top_k)
         if cfg.redeploy_idle_carry and max_carry_scaled > 0.0:
             u_carry = min(1.0, max(0.0, sum(new_c.values()) / max_carry_scaled))
             idle_share = cfg.w_carry * (1.0 - u_carry)
-            w_mn_eff = cfg.w_market_neutral + 0.5 * idle_share
-            w_cta_eff = cfg.w_trend_cta + 0.5 * idle_share
+            w_mn_eff = cfg.w_market_neutral + mn_frac * idle_share
+            w_cta_eff = cfg.w_trend_cta + cta_frac * idle_share
         else:
             w_mn_eff = cfg.w_market_neutral
             w_cta_eff = cfg.w_trend_cta
@@ -527,7 +553,7 @@ def step_paper_portfolio(
         state.w_perp = new_p
         state.w_carry = new_c
         state.carry_hold_age = dict(age_c)
-        state.engine_version = "v3_30pair_resid_beta_neutral"
+        state.engine_version = "v4_47pair_volcap_beta_neutral"
         state.gross_perp_leverage = float(sum(abs(new_p[s] - new_c[s]) for s in syms))
         state.gross_spot_exposure = float(sum(abs(new_c[s]) for s in syms))
         state.net_market_beta = float(sum(new_p[s] * beta_now[s] for s in syms))
@@ -610,7 +636,7 @@ def format_telegram_report(state: PortfolioPaperState, last_entry: dict[str, Any
     carry_str = ", ".join(s[:-4] for s in carry_coins) or "cash"
 
     return (
-        f"<b>NeuCast Portfolio V3 (30p Residual Beta-Neutral, SIM)</b>\n"
+        f"<b>NeuCast Portfolio V4 ({len(state.symbols)}p Vol-Capped Beta-Neutral, SIM)</b>\n"
         f"Bar: <code>{last_entry['bar_ts'][:16]}Z</code> (#{state.n_bars_processed})\n"
         f"Bar PnL: <b>{last_entry['net_retail_bps']:+.2f} bps</b> retail "
         f"(<code>{last_entry['net_maker_bps']:+.2f} bps</code> maker | fund <code>{last_entry['funding_ret_bps']:+.2f} bps</code>)\n"
@@ -657,7 +683,7 @@ def send_telegram_notification(
 def run_once(
     state_dir: Path,
     *,
-    symbols: tuple[str, ...] = DEFAULT_UNIVERSE_30,
+    symbols: tuple[str, ...] = DEFAULT_UNIVERSE_47,
     initial_capital_usd: float = 10_000.0,
     lookback_days: int = 75,
     prom_out: Path | None = None,
@@ -672,7 +698,7 @@ def run_once(
     prom_path = state_dir / "portfolio_paper.prom"
 
     state = load_paper_state(state_path, initial_capital_usd=initial_capital_usd)
-    state.engine_version = f"v2_{len(symbols)}pair_beta_neutral"
+    state.engine_version = f"v4_{len(symbols)}pair_volcap_beta_neutral"
     aligned, idx, _ = fetch_live_universe_4h(
         symbols=symbols,
         lookback_days=lookback_days,
@@ -705,7 +731,7 @@ def main() -> None:
         level=logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
-    parser = argparse.ArgumentParser(description="NeuCast 30-Pair V2 4h Forward Paper-Trader (SIM-ONLY)")
+    parser = argparse.ArgumentParser(description="NeuCast 47-Pair V4 4h Forward Paper-Trader (SIM-ONLY)")
     parser.add_argument(
         "--state-dir",
         type=Path,

@@ -94,8 +94,12 @@ def test_v3_idle_carry_redeployment_increases_active_exposure_when_carry_empty()
     aligned, idx = _synthetic_universe(n_bars=300, n_syms=6)
     for df in aligned.values():
         df["funding_obs"] = -0.0005  # Carry stays 100% in cash
-    r_fixed = run_multi_sleeve_portfolio(aligned, idx, config=PortfolioEngineConfig(redeploy_idle_carry=False))
-    r_redep = run_multi_sleeve_portfolio(aligned, idx, config=PortfolioEngineConfig(redeploy_idle_carry=True))
+    r_fixed = run_multi_sleeve_portfolio(
+        aligned, idx, config=PortfolioEngineConfig(redeploy_idle_carry=False, portfolio_vol_cap=None),
+    )
+    r_redep = run_multi_sleeve_portfolio(
+        aligned, idx, config=PortfolioEngineConfig(redeploy_idle_carry=True, portfolio_vol_cap=None),
+    )
     assert float(np.max(r_redep["w_carry"])) == 0.0
     # Redeploying idle 25% carry lifts MN+CTA weight from 0.75 to 1.00 -> strictly larger active perp gross
     assert float(np.mean(r_redep["gross_perp_leverage"][100:])) > float(np.mean(r_fixed["gross_perp_leverage"][100:])) * 1.15
@@ -103,17 +107,38 @@ def test_v3_idle_carry_redeployment_increases_active_exposure_when_carry_empty()
 
 def test_v3_residual_momentum_preserves_exact_causality_and_beta_neutrality() -> None:
     aligned, idx = _synthetic_universe(n_bars=450, n_syms=6)
-    cfg_v3 = PortfolioEngineConfig(use_residual_momentum=True, redeploy_idle_carry=True)
-    audit = verify_portfolio_prefix_invariance(aligned, idx, config=cfg_v3, tail_fraction=0.25)
+    cfg_v4 = PortfolioEngineConfig(use_residual_momentum=True, redeploy_idle_carry=True, portfolio_vol_cap=0.12)
+    audit = verify_portfolio_prefix_invariance(aligned, idx, config=cfg_v4, tail_fraction=0.25)
     assert audit["passed"] is True
     assert audit["max_diff_w_perp"] == 0.0
     assert audit["max_diff_w_carry"] == 0.0
-    r_v3 = run_multi_sleeve_portfolio(aligned, idx, config=cfg_v3)
+    r_v4 = run_multi_sleeve_portfolio(aligned, idx, config=cfg_v4)
     r_v2 = run_multi_sleeve_portfolio(
-        aligned, idx, config=PortfolioEngineConfig(use_residual_momentum=False, redeploy_idle_carry=False, normalize_funding_carry_daily=False),
+        aligned,
+        idx,
+        config=PortfolioEngineConfig(
+            use_residual_momentum=False,
+            redeploy_idle_carry=False,
+            normalize_funding_carry_daily=False,
+            portfolio_vol_cap=None,
+        ),
     )
-    assert float(np.max(np.abs(np.sum(r_v3["w_mn_aim"] * r_v3["beta_matrix"], axis=1)))) < 1e-11
-    assert float(np.max(np.abs(r_v3["w_mn_aim"] - r_v2["w_mn_aim"]))) > 1e-3
+    assert float(np.max(np.abs(np.sum(r_v4["w_mn_aim"] * r_v4["beta_matrix"], axis=1)))) < 1e-11
+    assert float(np.max(np.abs(r_v4["w_mn_aim"] - r_v2["w_mn_aim"]))) > 1e-3
+
+
+def test_v4_causal_vol_cap_throttles_leverage_under_high_vol() -> None:
+    aligned, idx = _synthetic_universe(n_bars=350, n_syms=6, seed=31)
+    r_uncapped = run_multi_sleeve_portfolio(aligned, idx, config=PortfolioEngineConfig(portfolio_vol_cap=None))
+    r_capped = run_multi_sleeve_portfolio(aligned, idx, config=PortfolioEngineConfig(portfolio_vol_cap=0.06))
+    # Tight 6% vol ceiling must strictly throttle perpetual gross leverage vs uncapped book
+    assert float(np.mean(r_capped["gross_perp_leverage"][120:])) < float(np.mean(r_uncapped["gross_perp_leverage"][120:]))
+    # Prefix invariance stays bit-exact 0.0 even under aggressive vol cap
+    audit = verify_portfolio_prefix_invariance(
+        aligned, idx, config=PortfolioEngineConfig(portfolio_vol_cap=0.06), tail_fraction=0.25,
+    )
+    assert audit["passed"] is True
+    assert audit["max_diff_w_perp"] == 0.0
 
 
 def test_higher_fees_monotonically_reduce_net_return() -> None:

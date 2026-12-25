@@ -124,7 +124,7 @@ def build_command_reply(
             )
 
         return (
-            f"<b>NeuCast V3 Active Positions</b> (<code>{(state.last_bar_ts or '')[:16]}Z</code>)\n\n"
+            f"<b>NeuCast V4 Active Positions</b> (<code>{(state.last_bar_ts or '')[:16]}Z</code>)\n\n"
             f"<b>Top Longs (Perp):</b>\n{fmt_side(longs)}\n\n"
             f"<b>Top Shorts (Perp):</b>\n{fmt_side(shorts)}\n\n"
             f"<b>Delta-Neutral Carry (+Spot / -Perp, {len(carries)}):</b>\n{fmt_side(carries)}"
@@ -253,7 +253,7 @@ def run_polling_loop(
             "setMyCommands",
             {
                 "commands": json.dumps([
-                    {"command": "portfolio", "description": "Live V3 30-pair equity, PnL & risk"},
+                    {"command": "portfolio", "description": "Live V4 47-pair equity, PnL & risk"},
                     {"command": "positions", "description": "Top Longs, Shorts & Carry coins"},
                     {"command": "ledger", "description": "Last 6 closed 4h bars"},
                     {"command": "status", "description": "VPS services & HFT ingestor health"},

@@ -60,7 +60,7 @@ _DASHBOARD_HTML = """<!doctype html>
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>NeuCast Portfolio V3 — Live Forward Paper Dashboard</title>
+<title>NeuCast Portfolio V4 — Live Forward Paper Dashboard</title>
 <style>
   :root {
     --bg:#0b1020; --card:#121a30; --border:#233055; --text:#e8eefc;
@@ -100,11 +100,11 @@ _DASHBOARD_HTML = """<!doctype html>
 <div class="wrap">
   <header>
     <div>
-      <h1>NeuCast Commercial Portfolio V3</h1>
+      <h1>NeuCast Commercial Portfolio V4</h1>
       <div class="sub" id="subtitle">Loading live state...</div>
     </div>
     <div>
-      <span class="badge">SIM-ONLY · 30 PAIRS · RESIDUAL BETA-NEUTRAL · 4H</span>
+      <span class="badge">SIM-ONLY · 47 PAIRS · VOL-CAPPED BETA-NEUTRAL · 4H</span>
       <a href="/" style="color:#4ea8de;font-size:13px;margin-left:12px;text-decoration:none;">Grafana &rarr;</a>
     </div>
   </header>
