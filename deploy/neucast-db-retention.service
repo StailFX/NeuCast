@@ -1,0 +1,23 @@
+[Unit]
+Description=NeuCast Cloud.ru S3 Parquet Archiver, Offsite Mirror & PostgreSQL Rotator
+After=network-online.target docker.service
+Wants=network-online.target
+Requires=docker.service
+
+[Service]
+Type=oneshot
+User=root
+WorkingDirectory=/opt/neucast
+EnvironmentFile=/etc/neucast/env
+Environment=PYTHONPATH=/opt/neucast
+Environment=AWS_SHARED_CREDENTIALS_FILE=/root/.aws/credentials
+Environment=NEUCAST_S3_BUCKET=neucast-tokyo-archive
+Environment=NEUCAST_S3_ENDPOINT=https://s3.cloud.ru
+Environment=NEUCAST_S3_REGION=ru-central-1
+Environment=NEUCAST_S3_PROFILE=neucast-cloudru
+ExecStart=/opt/neucast/venv/bin/python -B -m app.highfreq.db_retention_archiver --ofi-keep-days 7 --l2-keep-days 5 --max-partitions 120
+Nice=15
+IOSchedulingClass=best-effort
+IOSchedulingPriority=6
+MemoryMax=640M
+TimeoutStartSec=45min

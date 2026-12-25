@@ -1,0 +1,10 @@
+[Unit]
+Description=Run NeuCast PostgreSQL Retention & CSV.gz Archiver nightly at 02:35 UTC (before 03:20 pg_dump)
+
+[Timer]
+OnCalendar=*-*-* 02:35:00
+Persistent=true
+AccuracySec=1min
+
+[Install]
+WantedBy=timers.target
