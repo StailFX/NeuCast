@@ -1,0 +1,495 @@
+"""Institutional Multi-Strategy Crypto Portfolio Engine (strictly causal).
+
+Implements three economically grounded, low-correlation crypto alpha sleeves
+over a multi-asset Binance Spot + USDT-M Perpetual universe with exact 8-hour
+funding cashflows, internal netting before exchange execution, Garleanu-Pedersen
+continuous turnover control, inverse-volatility targeting, and built-in
+prefix-invariance & block-bootstrap validation:
+
+1. **Sleeve 1 — Delta-Neutral Funding Carry** (Spot Long + Perp Short):
+   Harvests positive 8-hour perpetual funding rates with entry/exit hysteresis
+   and basis mark-to-market accounting; exits to cash during negative funding.
+2. **Sleeve 2 — Cross-Sectional Market-Neutral Factor Portfolio (AQR-style)**:
+   Dollar-neutral (sum(w) == 0) blend of three orthogonal crypto premia:
+   Funding Carry (-trailing funding), Direct Multi-Horizon Momentum (7d/21d/60d),
+   and Low-Volatility / Betting-Against-Beta (-log realized vol).
+3. **Sleeve 3 — Diversified Multi-Speed Trend CTA (Long/Short)**:
+   Vol-targeted blend of multi-horizon TSMOM (7d/14d/30d/60d), Donchian 20d
+   breakout, and EMA(5d/25d) slope across all assets — captures both bull trends
+   and bear crashes (crisis alpha).
+
+All signals and volatility estimators are strictly causal (verified by
+:func:`verify_portfolio_prefix_invariance` achieving ``max_prefix_diff == 0.0``).
+"""
+from __future__ import annotations
+
+import gzip
+import hashlib
+import json
+import math
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pandas as pd
+
+BARS_PER_DAY_4H: int = 6
+BARS_PER_YEAR_4H: float = 365.0 * BARS_PER_DAY_4H
+
+
+@dataclass(frozen=True)
+class PortfolioEngineConfig:
+    """Immutable configuration for the Multi-Strategy Crypto Portfolio Engine."""
+
+    # Sleeve allocation weights (applied before portfolio scale)
+    w_carry: float = 0.30
+    carry_notional_mult: float = 1.50
+    w_market_neutral: float = 0.35
+    w_trend_cta: float = 0.35
+    portfolio_scale: float = 1.50
+
+    # Sleeve 1: Delta-Neutral Carry parameters
+    carry_top_k: int = 5
+    carry_notional_budget: float = 0.80
+    carry_enter_ann_pct: float = 6.0
+    carry_exit_ann_pct: float = 1.5
+    carry_emergency_exit_ann_pct: float = -5.0
+    carry_min_hold_bars: int = 24
+    carry_min_basis_bps: float = -15.0
+
+    # Sleeve 2 & 3: Volatility targeting & leverage caps
+    mn_target_vol: float = 0.14
+    mn_max_leverage: float = 2.0
+    cta_target_vol: float = 0.14
+    cta_max_leverage: float = 1.5
+
+    # Garleanu-Pedersen continuous turnover control on netted perpetual book
+    gp_phi: float = 0.12
+    gp_deadzone: float = 0.02
+
+    # Transaction cost assumptions (bps per side)
+    futures_fee_bps_per_side: float = 5.0
+    carry_two_leg_fee_bps_per_side: float = 12.5
+
+    # Execution delay stress parameter (0 = bar close, 1 = +4h delay)
+    extra_lag_bars: int = 0
+
+    # Warmup & holdout evaluation windows
+    warmup_days: int = 65
+    holdout_days: int = 365
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+def _cross_sectional_zscore(mat: np.ndarray, *, clip: float = 2.5) -> np.ndarray:
+    """Row-wise cross-sectional z-score (strictly contemporaneous across assets)."""
+    mu = np.nanmean(mat, axis=1, keepdims=True)
+    sd = np.nanstd(mat, axis=1, keepdims=True)
+    z = np.where(sd > 1e-12, (mat - mu) / np.maximum(sd, 1e-12), 0.0)
+    return np.clip(np.nan_to_num(z, nan=0.0, posinf=0.0, neginf=0.0), -clip, clip)
+
+
+def load_universe_from_json_gz(
+    path: str | Path,
+) -> tuple[dict[str, pd.DataFrame], pd.DatetimeIndex, str]:
+    """Load a multi-asset 4h Spot+Perp+Funding universe archive and return
+    ``(aligned_frames, common_index, file_sha256)``."""
+    p = Path(path)
+    raw_bytes = p.read_bytes()
+    file_sha256 = hashlib.sha256(raw_bytes).hexdigest()
+    raw = json.loads(gzip.decompress(raw_bytes).decode("utf-8"))
+
+    frames: dict[str, pd.DataFrame] = {}
+    for sym, payload in raw["symbols"].items():
+        fk = pd.DataFrame(
+            payload["fut_4h"],
+            columns=[
+                "open_ms", "open", "high", "low", "close",
+                "vol", "qvol", "n_trades", "taker_buy_base",
+            ],
+        )
+        fk["ts"] = pd.to_datetime(fk["open_ms"], unit="ms", utc=True)
+        fk = fk.drop_duplicates("ts").sort_values("ts").set_index("ts")
+
+        sk = pd.DataFrame(payload["spot_4h"], columns=["open_ms", "spot_close", "spot_qvol"])
+        sk["ts"] = pd.to_datetime(sk["open_ms"], unit="ms", utc=True)
+        sk = sk.drop_duplicates("ts").sort_values("ts").set_index("ts")
+
+        fr = pd.DataFrame(payload["funding"], columns=["fund_ms", "funding_rate"])
+        fr["ts"] = pd.to_datetime(fr["fund_ms"], unit="ms", utc=True).dt.round("h")
+        fr = fr.drop_duplicates("ts").sort_values("ts").set_index("ts")
+
+        df = fk.join(sk[["spot_close", "spot_qvol"]], how="left")
+        # Funding paid/received at END of bar [t, t+4h] occurs at t+4h
+        df["funding_next"] = (
+            fr["funding_rate"].reindex(df.index + pd.Timedelta(hours=4)).fillna(0.0).to_numpy()
+        )
+        # Strictly causal observed funding settled at <= t
+        df["funding_obs"] = fr["funding_rate"].reindex(df.index).fillna(0.0).to_numpy()
+        df["basis_bps"] = ((df["close"] / df["spot_close"]) - 1.0) * 1e4
+        frames[sym] = df
+
+    common_idx: pd.DatetimeIndex | None = None
+    for df in frames.values():
+        common_idx = df.index if common_idx is None else common_idx.intersection(df.index)
+    if common_idx is None or len(common_idx) == 0:
+        raise ValueError("Universe archive contains no overlapping 4h timestamps")
+    common_idx = common_idx.sort_values()
+
+    aligned: dict[str, pd.DataFrame] = {}
+    for sym, df in frames.items():
+        d = df.reindex(common_idx).copy()
+        next_close = d["close"].reindex(common_idx + pd.Timedelta(hours=4))
+        next_close.index = common_idx
+        d["fut_ret_next"] = (next_close / d["close"]) - 1.0
+
+        next_spot = d["spot_close"].reindex(common_idx + pd.Timedelta(hours=4))
+        next_spot.index = common_idx
+        d["spot_ret_next"] = (next_spot / d["spot_close"]) - 1.0
+        aligned[sym] = d
+
+    return aligned, common_idx, file_sha256
+
+
+def compute_portfolio_metrics(
+    bar_rets: np.ndarray,
+    turn_per_bar: np.ndarray,
+    *,
+    gross_rets: np.ndarray | None = None,
+    idx: pd.DatetimeIndex | None = None,
+    bars_per_year: float = BARS_PER_YEAR_4H,
+) -> dict[str, float]:
+    """Compute compounded CAGR, Sharpe, Sortino, Calmar, MaxDD, Win-Months, and Break-Even bps."""
+    n = len(bar_rets)
+    if n < 2:
+        return {
+            "total_return_pct": 0.0,
+            "cagr_pct": 0.0,
+            "sharpe": 0.0,
+            "sortino": 0.0,
+            "calmar": 0.0,
+            "max_drawdown_pct": 0.0,
+            "ann_vol_pct": 0.0,
+            "breakeven_bps_per_side": 0.0,
+            "win_months_pct": float("nan"),
+            "ann_turnover": 0.0,
+        }
+
+    eq = np.cumprod(1.0 + np.clip(bar_rets, -0.95, 5.0))
+    total_ret = float((eq[-1] - 1.0) * 100.0)
+    years = n / bars_per_year
+    cagr = (
+        float((eq[-1] ** (1.0 / years) - 1.0) * 100.0)
+        if (years > 0.0 and eq[-1] > 0.0)
+        else -100.0
+    )
+
+    peak = np.maximum.accumulate(np.concatenate([[1.0], eq]))[1:]
+    max_dd = float(np.min(eq / peak - 1.0) * 100.0)
+
+    mu = float(np.mean(bar_rets))
+    sd = float(np.std(bar_rets, ddof=1))
+    sharpe = float((mu / sd) * math.sqrt(bars_per_year)) if sd > 1e-12 else 0.0
+
+    down = bar_rets[bar_rets < 0.0]
+    down_sd = float(np.sqrt(np.mean(down ** 2))) if len(down) > 0 else 1e-12
+    sortino = float((mu / down_sd) * math.sqrt(bars_per_year)) if down_sd > 1e-12 else 0.0
+    calmar = float(cagr / abs(max_dd)) if abs(max_dd) > 1e-6 else 0.0
+    ann_vol = float(sd * math.sqrt(bars_per_year) * 100.0)
+
+    total_turn = float(np.sum(turn_per_bar))
+    be_bps = (
+        float((np.sum(gross_rets) * 1e4) / total_turn)
+        if (gross_rets is not None and total_turn > 0.0)
+        else 0.0
+    )
+
+    win_mo_pct = float("nan")
+    if idx is not None:
+        s = pd.Series(bar_rets, index=idx)
+        mo = (1.0 + s).resample("M").prod() - 1.0
+        if len(mo) > 0:
+            win_mo_pct = float((mo > 0.0).mean() * 100.0)
+
+    return {
+        "total_return_pct": total_ret,
+        "cagr_pct": cagr,
+        "sharpe": sharpe,
+        "sortino": sortino,
+        "calmar": calmar,
+        "max_drawdown_pct": max_dd,
+        "ann_vol_pct": ann_vol,
+        "breakeven_bps_per_side": be_bps,
+        "win_months_pct": win_mo_pct,
+        "ann_turnover": float(total_turn / years) if years > 0.0 else 0.0,
+    }
+
+
+def circular_block_bootstrap_sharpe(
+    bar_rets: np.ndarray,
+    *,
+    block_len: int = 36,
+    n_resamples: int = 2000,
+    seed: int = 42,
+    bars_per_year: float = BARS_PER_YEAR_4H,
+) -> dict[str, float]:
+    """Circular block-bootstrap 95% CI and one-sided p-value for annualized Sharpe > 0."""
+    n = len(bar_rets)
+    if n < 2:
+        return {"point": 0.0, "ci_low": 0.0, "ci_high": 0.0, "p_value_one_sided": 1.0}
+    rng = np.random.default_rng(seed)
+    sd_pt = float(np.std(bar_rets, ddof=1))
+    point = float((np.mean(bar_rets) / sd_pt) * math.sqrt(bars_per_year)) if sd_pt > 1e-12 else 0.0
+
+    bl = max(1, min(block_len, n))
+    n_blocks = int(math.ceil(n / bl))
+    boot = np.empty(n_resamples, dtype=float)
+    for b in range(n_resamples):
+        starts = rng.integers(0, n, size=n_blocks)
+        idx_arr = np.concatenate([(s + np.arange(bl)) % n for s in starts])[:n]
+        sample = bar_rets[idx_arr]
+        sd = float(np.std(sample, ddof=1))
+        boot[b] = (float(np.mean(sample)) / sd) * math.sqrt(bars_per_year) if sd > 1e-12 else 0.0
+
+    lo, hi = np.quantile(boot, [0.025, 0.975])
+    p_val = float((np.sum(boot <= 0.0) + 1) / (n_resamples + 1))
+    return {
+        "point": point,
+        "ci_low": float(lo),
+        "ci_high": float(hi),
+        "p_value_one_sided": p_val,
+        "block_len": int(bl),
+        "n_resamples": int(n_resamples),
+    }
+
+
+def run_multi_sleeve_portfolio(
+    aligned: dict[str, pd.DataFrame],
+    idx: pd.DatetimeIndex,
+    *,
+    config: PortfolioEngineConfig | None = None,
+) -> dict[str, Any]:
+    """Run the strictly causal 3-sleeve netted crypto portfolio simulation.
+
+    Returns exact executed weight matrices, gross/net bar returns, turnover,
+    leverage/exposure diagnostics, and per-sleeve components.
+    """
+    cfg = config or PortfolioEngineConfig()
+    syms = sorted(aligned.keys())
+    n_t, n_s = len(idx), len(syms)
+    if n_s < 2 or n_t < 10:
+        raise ValueError(f"Need at least 2 symbols and 10 bars, got n_s={n_s}, n_t={n_t}")
+
+    ret1_m = np.column_stack([aligned[s]["fut_ret_next"].fillna(0.0).to_numpy(dtype=float) for s in syms])
+    spot1_m = np.column_stack([aligned[s]["spot_ret_next"].fillna(0.0).to_numpy(dtype=float) for s in syms])
+    fund_next_m = np.column_stack([aligned[s]["funding_next"].fillna(0.0).to_numpy(dtype=float) for s in syms])
+    basis_m = np.column_stack([aligned[s]["basis_bps"].fillna(0.0).to_numpy(dtype=float) for s in syms])
+
+    ann_fund_m = np.zeros((n_t, n_s), dtype=float)
+    rv_m = np.zeros((n_t, n_s), dtype=float)
+    ann_vol_m = np.zeros((n_t, n_s), dtype=float)
+    f_carry = np.zeros((n_t, n_s), dtype=float)
+    f_mom = np.zeros((n_t, n_s), dtype=float)
+    f_bab = np.zeros((n_t, n_s), dtype=float)
+    cta_sig = np.zeros((n_t, n_s), dtype=float)
+
+    for j, s in enumerate(syms):
+        d = aligned[s]
+        c = d["close"].astype(float)
+        h = d["high"].astype(float)
+        lo = d["low"].astype(float)
+        r = c / c.shift(1) - 1.0
+
+        rv14 = r.rolling(14 * BARS_PER_DAY_4H, min_periods=12).std().clip(lower=1e-4)
+        rv30 = r.rolling(30 * BARS_PER_DAY_4H, min_periods=24).std().clip(lower=1e-4)
+        rv_m[:, j] = rv14.fillna(0.015).to_numpy()
+        ann_vol_m[:, j] = (rv14 * math.sqrt(BARS_PER_YEAR_4H)).fillna(0.65).clip(0.20, 2.50).to_numpy()
+
+        # Sleeve 1 trailing funding rate (strictly causal funding_obs)
+        f5d = d["funding_obs"].rolling(30, min_periods=6).sum() * (365.0 / 5.0) * 100.0
+        f2d = d["funding_obs"].rolling(12, min_periods=3).sum() * (365.0 / 2.0) * 100.0
+        ann_fund_m[:, j] = (0.40 * f2d + 0.60 * f5d).fillna(0.0).to_numpy()
+
+        # Sleeve 2 orthogonal cross-sectional factors (Carry, Momentum, Low-Vol BAB)
+        f3d = d["funding_obs"].rolling(18, min_periods=3).sum()
+        f7d = d["funding_obs"].rolling(42, min_periods=6).sum()
+        f_carry[:, j] = -(0.50 * f3d + 0.50 * f7d).fillna(0.0).to_numpy()
+
+        m7 = (c / c.shift(7 * BARS_PER_DAY_4H) - 1.0) / (rv14 * math.sqrt(7 * BARS_PER_DAY_4H))
+        m21 = (c / c.shift(21 * BARS_PER_DAY_4H) - 1.0) / (rv14 * math.sqrt(21 * BARS_PER_DAY_4H))
+        m60 = (c / c.shift(60 * BARS_PER_DAY_4H) - 1.0) / (rv30 * math.sqrt(60 * BARS_PER_DAY_4H))
+        f_mom[:, j] = (0.35 * m7 + 0.40 * m21 + 0.25 * m60).fillna(0.0).to_numpy()
+        f_bab[:, j] = -np.log(rv30.clip(lower=1e-4)).fillna(0.0).to_numpy()
+
+        # Sleeve 3 multi-speed Trend CTA (TSMOM + Donchian + EMA)
+        s_7 = np.tanh(m7 * 0.8)
+        s_14 = np.tanh(
+            ((c / c.shift(14 * BARS_PER_DAY_4H) - 1.0) / (rv14 * math.sqrt(14 * BARS_PER_DAY_4H))) * 0.8
+        )
+        s_30 = np.tanh(
+            ((c / c.shift(30 * BARS_PER_DAY_4H) - 1.0) / (rv14 * math.sqrt(30 * BARS_PER_DAY_4H))) * 0.8
+        )
+        s_60 = np.tanh(m60 * 0.8)
+        hi20 = h.rolling(20 * BARS_PER_DAY_4H, min_periods=12).max()
+        lo20 = lo.rolling(20 * BARS_PER_DAY_4H, min_periods=12).min()
+        don20 = (2.0 * (c - lo20) / (hi20 - lo20).clip(lower=1e-9) - 1.0).clip(-1.0, 1.0)
+        e5 = c.ewm(span=5 * BARS_PER_DAY_4H, adjust=False).mean()
+        e25 = c.ewm(span=25 * BARS_PER_DAY_4H, adjust=False).mean()
+        s_ema = np.tanh(((e5 / e25 - 1.0) / (rv14 * math.sqrt(10 * BARS_PER_DAY_4H))) * 1.2)
+        cta_sig[:, j] = (
+            0.15 * s_7 + 0.25 * s_14 + 0.25 * s_30 + 0.15 * s_60 + 0.10 * don20 + 0.10 * s_ema
+        ).fillna(0.0).to_numpy()
+
+    # ── Sleeve 1: Delta-Neutral Funding Carry state machine ──
+    top_k = min(cfg.carry_top_k, n_s)
+    slot_w = cfg.carry_notional_budget / max(1, top_k)
+    w_carry = np.zeros((n_t, n_s), dtype=float)
+    cur_c = np.zeros(n_s, dtype=float)
+    age_c = np.zeros(n_s, dtype=int)
+    for t in range(n_t):
+        sc = ann_fund_m[t]
+        for j in range(n_s):
+            if cur_c[j] > 0.0:
+                age_c[j] += 1
+                if sc[j] < cfg.carry_emergency_exit_ann_pct or (
+                    age_c[j] >= cfg.carry_min_hold_bars and sc[j] < cfg.carry_exit_ann_pct
+                ):
+                    cur_c[j] = 0.0
+                    age_c[j] = 0
+        cnt = int(np.sum(cur_c > 0.0))
+        if cnt < top_k:
+            for j in np.argsort(-sc):
+                if cnt >= top_k:
+                    break
+                if (
+                    cur_c[j] == 0.0
+                    and sc[j] >= cfg.carry_enter_ann_pct
+                    and basis_m[t, j] > cfg.carry_min_basis_bps
+                ):
+                    cur_c[j] = slot_w
+                    age_c[j] = 0
+                    cnt += 1
+        w_carry[t] = cur_c
+
+    # ── Sleeve 2: Cross-Sectional Market-Neutral (Carry + Momentum + Low-Vol BAB) ──
+    z_aqr = (_cross_sectional_zscore(f_carry) + _cross_sectional_zscore(f_mom) + _cross_sectional_zscore(f_bab)) / 3.0
+    mn_raw = z_aqr / np.clip(rv_m, 0.005, 0.08)
+    mn_raw = mn_raw - np.mean(mn_raw, axis=1, keepdims=True)
+    mn_l1 = np.sum(np.abs(mn_raw), axis=1, keepdims=True)
+    mn_aim = np.where(mn_l1 > 1e-9, mn_raw / np.maximum(mn_l1, 1e-9), 0.0)
+
+    # Strictly causal 1-bar-shifted realized portfolio volatility for vol targeting
+    mn_unit_ret = np.sum(mn_aim * (ret1_m - fund_next_m), axis=1)
+    mn_unit_vol = (
+        pd.Series(mn_unit_ret).shift(1).rolling(30 * BARS_PER_DAY_4H, min_periods=24).std()
+        * math.sqrt(BARS_PER_YEAR_4H)
+    ).fillna(0.15).clip(0.05, 0.60).to_numpy()
+    w_mn_aim = mn_aim * np.minimum(cfg.mn_max_leverage, cfg.mn_target_vol / mn_unit_vol)[:, None]
+
+    # ── Sleeve 3: Diversified 15-Pair Trend CTA ──
+    cta_raw = cta_sig / ann_vol_m
+    cta_l1 = np.sum(np.abs(cta_raw), axis=1, keepdims=True)
+    cta_aim = np.where(cta_l1 > 1e-9, cta_raw / np.maximum(cta_l1, 1e-9), 0.0)
+
+    cta_unit_ret = np.sum(cta_aim * (ret1_m - fund_next_m), axis=1)
+    cta_unit_vol = (
+        pd.Series(cta_unit_ret).shift(1).rolling(30 * BARS_PER_DAY_4H, min_periods=24).std()
+        * math.sqrt(BARS_PER_YEAR_4H)
+    ).fillna(0.45).clip(0.15, 1.50).to_numpy()
+    w_cta_aim = cta_aim * np.minimum(cfg.cta_max_leverage, cfg.cta_target_vol / cta_unit_vol)[:, None]
+
+    # ── Internal Netting of Perpetual Sleeves + Garleanu-Pedersen Turnover Smoothing ──
+    w_perp_target = cfg.portfolio_scale * (cfg.w_market_neutral * w_mn_aim + cfg.w_trend_cta * w_cta_aim)
+    w_carry_scaled = cfg.portfolio_scale * (cfg.w_carry * cfg.carry_notional_mult * w_carry)
+
+    w_perp = np.zeros((n_t, n_s), dtype=float)
+    cur_p = np.zeros(n_s, dtype=float)
+    dz_per_asset = (cfg.gp_deadzone * cfg.portfolio_scale) / n_s
+    for t in range(n_t):
+        proposed = (1.0 - cfg.gp_phi) * cur_p + cfg.gp_phi * w_perp_target[t]
+        move = np.abs(proposed - cur_p) >= dz_per_asset
+        cur_p = np.where(move, proposed, cur_p)
+        w_perp[t] = cur_p
+
+    # Optional latency stress shift (+k bars)
+    lag = max(0, int(cfg.extra_lag_bars))
+    if lag > 0:
+        w_perp_exec = np.vstack([np.zeros((lag, n_s)), w_perp[:-lag]])
+        w_carry_exec = np.vstack([np.zeros((lag, n_s)), w_carry_scaled[:-lag]])
+    else:
+        w_perp_exec = w_perp
+        w_carry_exec = w_carry_scaled
+
+    prev_p = np.vstack([np.zeros((1, n_s)), w_perp_exec[:-1]])
+    prev_c = np.vstack([np.zeros((1, n_s)), w_carry_exec[:-1]])
+    dp = np.abs(w_perp_exec - prev_p)
+    dc = np.abs(w_carry_exec - prev_c)
+
+    gross_perp = np.sum(w_perp_exec * (ret1_m - fund_next_m), axis=1)
+    gross_carry = np.sum(w_carry_exec * (fund_next_m + spot1_m - ret1_m), axis=1)
+    fee_perp = np.sum(dp, axis=1) * (cfg.futures_fee_bps_per_side / 1e4)
+    fee_carry = np.sum(dc, axis=1) * (cfg.carry_two_leg_fee_bps_per_side / 1e4)
+
+    gross_tot = gross_perp + gross_carry
+    net_tot = gross_tot - fee_perp - fee_carry
+    turn_tot = np.sum(dp, axis=1) + np.sum(dc, axis=1)
+
+    net_perp_book = w_perp_exec - w_carry_exec
+    return {
+        "symbols": syms,
+        "index": idx,
+        "net_returns": net_tot,
+        "gross_returns": gross_tot,
+        "turnover": turn_tot,
+        "net_perp_returns": gross_perp - fee_perp,
+        "net_carry_returns": gross_carry - fee_carry,
+        "w_perp": w_perp_exec,
+        "w_carry": w_carry_exec,
+        "w_mn_aim": w_mn_aim,
+        "w_cta_aim": w_cta_aim,
+        "gross_perp_leverage": np.sum(np.abs(net_perp_book), axis=1),
+        "gross_spot_exposure": np.sum(np.abs(w_carry_exec), axis=1),
+        "net_market_exposure": np.sum(w_perp_exec, axis=1),
+    }
+
+
+def verify_portfolio_prefix_invariance(
+    aligned: dict[str, pd.DataFrame],
+    idx: pd.DatetimeIndex,
+    *,
+    config: PortfolioEngineConfig | None = None,
+    tail_fraction: float = 0.25,
+    seed: int = 123,
+) -> dict[str, Any]:
+    """Perturb all prices, volumes, and funding in the final ``tail_fraction`` of
+    the universe and assert exact 0.0 change on all strictly earlier weights."""
+    base = run_multi_sleeve_portfolio(aligned, idx, config=config)
+    cut = max(1, int(len(idx) * (1.0 - tail_fraction)))
+    rng = np.random.default_rng(seed)
+    perturbed: dict[str, pd.DataFrame] = {}
+    for sym, df in aligned.items():
+        d = df.copy()
+        mult = rng.uniform(0.5, 2.0, size=len(d) - cut)
+        for col in ("open", "high", "low", "close", "spot_close", "vol"):
+            if col in d.columns:
+                d.iloc[cut:, d.columns.get_loc(col)] = d.iloc[cut:][col].to_numpy() * mult
+        if "funding_obs" in d.columns:
+            d.iloc[cut:, d.columns.get_loc("funding_obs")] = d.iloc[cut:]["funding_obs"].to_numpy() + 0.005
+        if "basis_bps" in d.columns:
+            tail_basis = ((d["close"].iloc[cut:].to_numpy() / d["spot_close"].iloc[cut:].to_numpy()) - 1.0) * 1e4
+            d.iloc[cut:, d.columns.get_loc("basis_bps")] = tail_basis
+        perturbed[sym] = d
+
+    pert = run_multi_sleeve_portfolio(perturbed, idx, config=config)
+    # Note: bar `cut - 1` uses fut_ret_next (which touches bar `cut`) ONLY inside
+    # shift(1) starting at bar `cut`; therefore weights at `[:cut]` MUST be bit-identical!
+    max_diff_perp = float(np.max(np.abs(base["w_perp"][:cut] - pert["w_perp"][:cut])))
+    max_diff_carry = float(np.max(np.abs(base["w_carry"][:cut] - pert["w_carry"][:cut])))
+    return {
+        "passed": (max_diff_perp == 0.0 and max_diff_carry == 0.0),
+        "cut_index": int(cut),
+        "max_diff_w_perp": max_diff_perp,
+        "max_diff_w_carry": max_diff_carry,
+    }

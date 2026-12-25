@@ -1067,3 +1067,127 @@ def compare_execution_scenarios(
         rep, _ = simulate_execution(signals, quotes, config=cfg)
         out[mode] = rep.to_dict()
     return out
+
+
+def simulate_hysteresis_positions(
+    proba: pd.Series | np.ndarray | list[float],
+    next_return_bps: pd.Series | np.ndarray | list[float],
+    *,
+    bar_minutes: int = 1,
+    enter_threshold: float = 0.56,
+    exit_threshold: float = 0.48,
+    fee_bps_per_side: float = 2.0,
+    spread_bps_half: float = 0.0,
+    allow_short: bool = True,
+    notional_usd: float = 1_000.0,
+    initial_capital_usd: float = 10_000.0,
+) -> dict[str, Any]:
+    """Causal Garleanu-Pedersen hysteresis position-persistence replay.
+
+    Unlike 1-bar forced-close execution (which pays round-trip fees on every
+    consecutive bar even when directional conviction persists), positions stay
+    open until ``proba`` crosses ``exit_threshold`` (or flips across
+    ``1 - enter_threshold``), slashing turnover and lifting break-even bps.
+    """
+    pm = _check_positive_int("bar_minutes", bar_minutes)
+    enter_th = _check_finite_float("enter_threshold", enter_threshold)
+    exit_th = _check_finite_float("exit_threshold", exit_threshold)
+    fee_bps = _check_finite_float("fee_bps_per_side", fee_bps_per_side)
+    spr_half = _check_finite_float("spread_bps_half", spread_bps_half, non_negative=True)
+    notional = _check_finite_float("notional_usd", notional_usd, strictly_positive=True)
+    cap = _check_finite_float("initial_capital_usd", initial_capital_usd, strictly_positive=True)
+
+    if not (0.5 <= enter_th <= 1.0):
+        raise ValueError(f"enter_threshold must be in [0.5, 1.0], got {enter_th!r}")
+    if not (0.0 <= exit_th <= enter_th):
+        raise ValueError(f"exit_threshold ({exit_th}) must lie in [0.0, enter_threshold ({enter_th})]")
+
+    p_arr = np.asarray(proba, dtype=float)
+    r_arr = np.asarray(next_return_bps, dtype=float)
+    if p_arr.shape != r_arr.shape:
+        raise ValueError(f"proba shape {p_arr.shape} != next_return_bps shape {r_arr.shape}")
+    n = len(p_arr)
+    if n == 0:
+        return {
+            "n_bars": 0,
+            "n_entries": 0,
+            "turnover_units": 0.0,
+            "active_rate": 0.0,
+            "gross_pnl_usd": 0.0,
+            "fees_usd": 0.0,
+            "net_pnl_usd": 0.0,
+            "breakeven_bps_per_side": 0.0,
+            "sharpe_periodic_annualised": float("nan"),
+            "max_drawdown_capital_pct": 0.0,
+        }
+
+    pos = np.zeros(n, dtype=float)
+    cur = 0.0
+    for i in range(n):
+        p = float(p_arr[i])
+        if not math.isfinite(p):
+            pos[i] = cur
+            continue
+        if cur == 0.0:
+            if p >= enter_th:
+                cur = 1.0
+            elif allow_short and p <= 1.0 - enter_th:
+                cur = -1.0
+        elif cur > 0.0:
+            if allow_short and p <= 1.0 - enter_th:
+                cur = -1.0
+            elif p < exit_th:
+                cur = 0.0
+        else:
+            if p >= enter_th:
+                cur = 1.0
+            elif p > 1.0 - exit_th:
+                cur = 0.0
+        pos[i] = cur
+
+    prev_pos = np.concatenate([[0.0], pos[:-1]])
+    delta = np.abs(pos - prev_pos)
+    one_way_bps = fee_bps + spr_half
+    clean_r = np.where(np.isfinite(r_arr), r_arr, 0.0)
+
+    gross_bps = pos * clean_r
+    cost_bps = delta * one_way_bps
+    net_bps = gross_bps - cost_bps
+
+    usd_per_bp = notional / 1e4
+    gross_usd = float(np.sum(gross_bps) * usd_per_bp)
+    fees_usd = float(np.sum(cost_bps) * usd_per_bp)
+    net_usd = float(np.sum(net_bps) * usd_per_bp)
+
+    bar_cap_ret = (net_bps * usd_per_bp) / cap
+    if n > 1:
+        sd = float(np.std(bar_cap_ret, ddof=1))
+        sharpe = (
+            float((np.mean(bar_cap_ret) / sd) * math.sqrt(MINUTES_PER_YEAR / float(pm)))
+            if sd > 1e-12
+            else float("nan")
+        )
+    else:
+        sharpe = float("nan")
+
+    eq = cap + np.cumsum(net_bps * usd_per_bp)
+    full_eq = np.concatenate([[cap], eq])
+    peak = np.maximum.accumulate(full_eq)
+    max_dd = float(np.min((full_eq - peak) / peak))
+
+    n_entries = int(np.sum((prev_pos == 0.0) & (pos != 0.0)) + np.sum((prev_pos * pos) < 0.0))
+    total_turn = float(np.sum(delta))
+    be_bps = float(np.sum(gross_bps) / total_turn) if total_turn > 0.0 else 0.0
+
+    return {
+        "n_bars": n,
+        "n_entries": n_entries,
+        "turnover_units": total_turn,
+        "active_rate": float(np.mean(pos != 0.0)),
+        "gross_pnl_usd": gross_usd,
+        "fees_usd": fees_usd,
+        "net_pnl_usd": net_usd,
+        "breakeven_bps_per_side": be_bps,
+        "sharpe_periodic_annualised": sharpe,
+        "max_drawdown_capital_pct": max_dd,
+    }
