@@ -1,18 +1,19 @@
 """Interactive Telegram control & status bot for NeuCast (SIM-ONLY, ACL-locked).
 
-Uses ONLY Python stdlib (``urllib.request``) with Telegram ``getUpdates``
-long-polling — zero extra dependencies. Strictly restricted to the authorized
-``TELEGRAM_CHAT_ID`` so unauthorized users cannot query system state.
+Uses ONLY Python stdlib (``urllib.request``) for Telegram ``getUpdates``
+long-polling. Strictly restricted to the authorized ``TELEGRAM_CHAT_ID``.
 
 Supported commands:
-  /start, /help  — Command list & links to live Quant Terminal and Grafana
-  /portfolio     — Live V4 47-pair equity, PnL, funding, drawdown, leverage, beta
-  /positions     — Top Longs, Top Shorts, and active Delta-Neutral Carry coins
-  /ledger        — Last 6 closed 4h bars (24h history)
-  /ml            — Live MacBook-trained 23d HFT orderbook ML predictions & conformal intervals
-  /drift         — Live 3-hour median_ks covariate-shift monitor per symbol/horizon
-  /oi            — Top Open Interest & Long/Short / Taker crowding across 47 pairs
-  /status        — VPS services health, HFT ingestor frame/reconnect metrics & freshness
+  /start, /help      — Command list & links to live 4-Tab Quant Terminal and Grafana
+  /portfolio         — Live V4 47-pair equity, PnL, funding, drawdown, leverage, beta
+  /positions         — Top Longs, Top Shorts, and active Delta-Neutral Carry coins
+  /ledger            — Last 6 closed 4h bars (24h history)
+  /ml                — Live MacBook-trained 23d HFT orderbook ML + P(Y|X) scoreboard
+  /drift             — Live 3-hour median_ks covariate-shift monitor P(X)
+  /oi                — Top Open Interest & Long/Short / Taker crowding across 47 pairs
+  /squeezes          — 7-day OI Z-Score & Long/Short Squeeze Risk alerts
+  /forecast [TICKER] — Live 30-day Split-Conformal + Meta-Labeled forecast (27 global assets)
+  /status            — VPS services health, HFT ingestor frame/reconnect metrics & freshness
 """
 from __future__ import annotations
 
@@ -28,6 +29,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Callable
 
+from app.highfreq.portable_daily_bundle import DAILY_27_ASSETS, forecast_daily_live
 from app.highfreq.portfolio_live_runner import (
     format_telegram_report,
     load_paper_state,
@@ -36,6 +38,7 @@ from app.highfreq.portfolio_live_runner import (
 logger = logging.getLogger("neucast.portfolio_bot")
 
 DEFAULT_STATE_DIR = Path(os.environ.get("NEUCAST_PORTFOLIO_STATE_DIR", "/var/lib/neucast-portfolio-paper"))
+DEFAULT_DAILY_WEIGHTS_DIR = Path(os.environ.get("NEUCAST_DAILY_WEIGHTS_DIR", "/opt/neucast/weights/daily_live"))
 DASHBOARD_URL = os.environ.get("NEUCAST_DASHBOARD_URL", "https://grafana.neucast.ru/portfolio/")
 GRAFANA_URL = os.environ.get("NEUCAST_GRAFANA_URL", "https://grafana.neucast.ru/")
 HFT_METRICS_URL = os.environ.get("NEUCAST_HF_METRICS_URL", "http://127.0.0.1:9090/metrics")
@@ -93,11 +96,16 @@ def build_command_reply(
     command: str,
     *,
     state_dir: Path,
+    daily_weights_dir: Path | None = None,
     service_probe: Callable[[tuple[str, ...]], dict[str, str]] | None = None,
     metrics_probe: Callable[[], dict[str, float]] | None = None,
+    daily_forecaster: Callable[[str], dict[str, Any]] | None = None,
 ) -> str:
     """Render an HTML Telegram response for an authorized command."""
-    cmd = command.strip().split()[0].split("@")[0].lower() if command.strip() else "/help"
+    parts = command.strip().split()
+    cmd = parts[0].split("@")[0].lower() if parts else "/help"
+    arg = parts[1].strip().upper() if len(parts) > 1 else ""
+    ddir = daily_weights_dir or DEFAULT_DAILY_WEIGHTS_DIR
 
     if cmd in ("/start", "/help"):
         return (
@@ -105,9 +113,11 @@ def build_command_reply(
             "/portfolio — V4 47-pair equity, PnL, leverage & beta\n"
             "/positions — top Longs, Shorts & Carry coins\n"
             "/ledger — last 6 closed 4h bars (24h)\n"
-            "/ml — live L2 orderbook ML predictions (MacBook 23d weights)\n"
+            "/ml — live L2 orderbook ML + P(Y|X) live accuracy\n"
             "/drift — live median-KS covariate-shift monitor\n"
             "/oi — 47-pair Open Interest & Long/Short crowding\n"
+            "/squeezes — 7d OI Z-Score & Squeeze Risk alerts\n"
+            "/forecast AAPL — 30d Conformal forecast (27 global assets)\n"
             "/status — VPS services & HFT ingestor health\n\n"
             f"Quant Terminal: {DASHBOARD_URL}\n"
             f"Grafana: {GRAFANA_URL}"
@@ -163,20 +173,22 @@ def build_command_reply(
         sigs = ml_state.get("signals") or []
         if not sigs:
             return "<b>NeuCast Orderbook ML</b>: waiting for initial live evaluation."
+        sb = ml_state.get("live_scoreboard") or {}
+        agg_acc = f"{sb['aggregate_live_acc_pct']:.1f}%" if sb.get("aggregate_live_acc_pct") is not None else "warming up"
         lines = [
             f"<b>Live Orderbook ML (MacBook 23d Weights)</b>\n"
-            f"Updated: <code>{str(ml_state.get('updated_at_utc',''))[:19]}Z</code>"
+            f"Updated: <code>{str(ml_state.get('updated_at_utc',''))[:19]}Z</code>\n"
+            f"Live P(Y|X) Audit: <code>settled={sb.get('total_settled',0)} | pending={sb.get('total_pending',0)} | hit={agg_acc}</code>"
         ]
         for s in sigs:
             if s.get("bar_minutes") not in (1, 5):
                 continue
             cf = s.get("conformal_90_bps") or [0.0, 0.0]
-            bs = s.get("spot_perp_basis_bps")
-            bs_str = f" | bas {bs:+.1f}bp" if bs is not None else ""
+            lsb = s.get("live_scoreboard") or {}
+            l_str = f" | live {lsb['live_dir_acc_pct']:.0f}%({lsb['n_directional']})" if lsb.get("live_dir_acc_pct") is not None else ""
             lines.append(
                 f"<code>{s['slot']:10s} P(up)={s['prob_up']*100:4.1f}% "
-                f"E={s['expected_move_bps']:+4.2f}bp [{cf[0]:+.0f},{cf[1]:+.0f}] "
-                f"{s['hysteresis_signal']:5s}{bs_str}</code>"
+                f"[{cf[0]:+.0f},{cf[1]:+.0f}]bp {s['hysteresis_signal']:5s}{l_str}</code>"
             )
         return "\n".join(lines)
 
@@ -202,12 +214,53 @@ def build_command_reply(
         if not top_oi:
             return "<b>NeuCast OI & Crowding</b>: waiting for collector snapshot."
         lines = [f"<b>47-Pair Open Interest & Crowding ({ml_state.get('oi_crowding_count', 0)} pairs)</b>"]
-        for r in top_oi[:8]:
+        for r in top_oi[:10]:
+            z = r.get("oi_zscore_7d", 0.0)
+            chg = r.get("oi_chg_24h_pct", 0.0)
             lines.append(
-                f"<code>{r['symbol'][:-4]:5s} OI=${r['open_interest_usd']/1e6:6.1f}M | "
-                f"TopLS={r['top_ls_ratio']:.2f} | Taker={r['taker_buy_sell_ratio']:.2f}</code>"
+                f"<code>{r['symbol'][:-4]:5s} ${r['open_interest_usd']/1e6:6.1f}M "
+                f"({chg:+4.1f}%, {z:+.1f}s) LS={r['top_ls_ratio']:.2f}</code>"
             )
         return "\n".join(lines)
+
+    if cmd == "/squeezes":
+        alerts = ml_state.get("oi_squeeze_alerts") or []
+        if not alerts:
+            return (
+                f"<b>NeuCast Squeeze Radar ({ml_state.get('oi_crowding_count', 0)} pairs)</b>\n"
+                "No extreme OI + L/S squeeze anomalies active right now (market positioning balanced)."
+            )
+        lines = [f"<b>Derivatives Squeeze & Flow Alerts ({len(alerts)} active)</b>"]
+        for r in alerts[:10]:
+            lines.append(
+                f"<code>{r['symbol'][:-4]:5s} {r['squeeze_status']:18s} "
+                f"24h={r.get('oi_chg_24h_pct',0):+5.1f}% Z={r.get('oi_zscore_7d',0):+4.1f}s "
+                f"GLS={r.get('global_ls_ratio',1):.2f}</code>"
+            )
+        return "\n".join(lines)
+
+    if cmd == "/forecast":
+        tk = arg or "SPY"
+        known = ", ".join(t for t, _, _ in DAILY_27_ASSETS)
+        try:
+            fn = daily_forecaster or (lambda t: forecast_daily_live(t, weights_root=ddir, days_ahead=30))
+            fc = fn(tk)
+            m = fc.get("oos_metrics") or {}
+            b90 = fc["pred_end_90_interval"]
+            return (
+                f"<b>NeuCast Daily Forecast — {fc['ticker']} ({fc['asset']})</b>\n"
+                f"As of: <code>{fc['as_of_date']}</code> | Last Close: <b>${fc['last_close']:,.2f}</b>\n"
+                f"1d Pred: <code>{fc['pred_1d_return_pct']:+.2f}%</code> | "
+                f"30d Median (P50): <b>${fc['pred_end_p50']:,.2f}</b> (<code>{fc['pred_end_return_pct']:+.2f}%</code>)\n"
+                f"30d 90% Conformal: <code>[${b90[0]:,.2f} .. ${b90[1]:,.2f}]</code>\n"
+                f"Meta-Label Signal: <b>{fc['meta_signal']}</b> (conf <code>{fc['meta_confidence_pct']}%</code>, size <code>{fc['recommended_size_pct']}%</code>)\n"
+                f"Holdout Audit: <code>MAPE={m.get('mape_pct')}% | R2={m.get('r2')} | Cov90={m.get('conformal_90_coverage_pct')}%</code>\n"
+                f"<i>Try: /forecast NVDA, /forecast GC=F, /forecast BTC-USD</i>"
+            )
+        except KeyError:
+            return f"Unknown ticker <code>{tk}</code>.\nSupported 27 assets: <code>{known}</code>"
+        except Exception as exc:
+            return f"Forecast temporarily unavailable for <code>{tk}</code>: <code>{exc}</code>"
 
     if cmd in ("/status", "/health"):
         units = (
@@ -235,10 +288,12 @@ def build_command_reply(
             if frames is not None
             else "Spot WS metrics: unavailable"
         )
+        sb = ml_state.get("live_scoreboard") or {}
         return (
             f"<b>NeuCast Infrastructure Status</b>\n"
             f"Last portfolio bar: <code>{state.last_bar_ts or 'none'}</code> (#{state.n_bars_processed})\n"
-            f"Active ML bundles: <code>{ml_state.get('n_active_bundles', 0)}</code> | OI pairs: <code>{ml_state.get('oi_crowding_count', 0)}</code>\n"
+            f"ML bundles: <code>{ml_state.get('n_active_bundles', 0)}</code> (settled: <code>{sb.get('total_settled', 0)}</code>) | "
+            f"OI pairs: <code>{ml_state.get('oi_crowding_count', 0)}</code>\n"
             f"{hf_str}\n\n"
             f"<b>Services:</b>\n{svc_lines}"
         )
@@ -325,7 +380,9 @@ def run_polling_loop(
                 "commands": json.dumps([
                     {"command": "portfolio", "description": "Live V4 47-pair equity, PnL & risk"},
                     {"command": "positions", "description": "Top Longs, Shorts & Carry coins"},
-                    {"command": "ml", "description": "Live L2 orderbook ML signals (MacBook 23d)"},
+                    {"command": "forecast", "description": "30d Conformal forecast (e.g. /forecast NVDA)"},
+                    {"command": "squeezes", "description": "7d OI Z-score & Long/Short Squeeze Radar"},
+                    {"command": "ml", "description": "Live L2 orderbook ML & P(Y|X) accuracy"},
                     {"command": "drift", "description": "Live median-KS covariate-shift health"},
                     {"command": "oi", "description": "47-pair Open Interest & L/S crowding"},
                     {"command": "ledger", "description": "Last 6 closed 4h bars"},

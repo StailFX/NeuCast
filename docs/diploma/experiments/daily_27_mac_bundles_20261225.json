@@ -1,0 +1,555 @@
+{
+  "bundle_version": "20261225_daily_v1",
+  "bundles": [
+    {
+      "active_version": "20261225_daily_v1",
+      "asset": "Золото (GC=F)",
+      "asset_class": "Сырьё",
+      "bundle_relpath": "GC_F/20261225_daily_v1",
+      "metrics": {
+        "blend_w_cb": 1.0,
+        "conformal_90_coverage_pct": 79.66,
+        "dir_acc_pct": 49.66,
+        "mape_pct": 1.301,
+        "meta_holdout_win_base_pct": 47.59,
+        "meta_top35_dir_acc_pct": 46.11,
+        "n_holdout_days": 290,
+        "n_total_days": 1509,
+        "r2": 0.9588
+      },
+      "slot": "GC_F",
+      "ticker": "GC=F",
+      "updated_at_utc": "2026-12-25T17:47:30.310335+00:00"
+    },
+    {
+      "active_version": "20261225_daily_v1",
+      "asset": "Серебро (SLV)",
+      "asset_class": "Сырьё",
+      "bundle_relpath": "SLV/20261225_daily_v1",
+      "metrics": {
+        "blend_w_cb": 1.0,
+        "conformal_90_coverage_pct": 57.44,
+        "dir_acc_pct": 53.98,
+        "mape_pct": 2.833,
+        "meta_holdout_win_base_pct": 53.29,
+        "meta_top35_dir_acc_pct": 51.48,
+        "n_holdout_days": 289,
+        "n_total_days": 1506,
+        "r2": 0.9493
+      },
+      "slot": "SLV",
+      "ticker": "SLV",
+      "updated_at_utc": "2026-12-25T17:47:31.264579+00:00"
+    },
+    {
+      "active_version": "20261225_daily_v1",
+      "asset": "Платина (PPLT)",
+      "asset_class": "Сырьё",
+      "bundle_relpath": "PPLT/20261225_daily_v1",
+      "metrics": {
+        "blend_w_cb": 1.0,
+        "conformal_90_coverage_pct": 75.09,
+        "dir_acc_pct": 49.13,
+        "mape_pct": 2.299,
+        "meta_holdout_win_base_pct": 48.1,
+        "meta_top35_dir_acc_pct": 46.63,
+        "n_holdout_days": 289,
+        "n_total_days": 1506,
+        "r2": 0.9547
+      },
+      "slot": "PPLT",
+      "ticker": "PPLT",
+      "updated_at_utc": "2026-12-25T17:47:32.051564+00:00"
+    },
+    {
+      "active_version": "20261225_daily_v1",
+      "asset": "Палладий (PALL)",
+      "asset_class": "Сырьё",
+      "bundle_relpath": "PALL/20261225_daily_v1",
+      "metrics": {
+        "blend_w_cb": 1.0,
+        "conformal_90_coverage_pct": 76.82,
+        "dir_acc_pct": 51.56,
+        "mape_pct": 2.263,
+        "meta_holdout_win_base_pct": 49.83,
+        "meta_top35_dir_acc_pct": 48.12,
+        "n_holdout_days": 289,
+        "n_total_days": 1506,
+        "r2": 0.9674
+      },
+      "slot": "PALL",
+      "ticker": "PALL",
+      "updated_at_utc": "2026-12-25T17:47:33.356524+00:00"
+    },
+    {
+      "active_version": "20261225_daily_v1",
+      "asset": "Нефть (USO)",
+      "asset_class": "Энергия",
+      "bundle_relpath": "USO/20261225_daily_v1",
+      "metrics": {
+        "blend_w_cb": 0.75,
+        "conformal_90_coverage_pct": 71.28,
+        "dir_acc_pct": 47.4,
+        "mape_pct": 2.397,
+        "meta_holdout_win_base_pct": 46.37,
+        "meta_top35_dir_acc_pct": 48.6,
+        "n_holdout_days": 289,
+        "n_total_days": 1506,
+        "r2": 0.9832
+      },
+      "slot": "USO",
+      "ticker": "USO",
+      "updated_at_utc": "2026-12-25T17:47:34.313950+00:00"
+    },
+    {
+      "active_version": "20261225_daily_v1",
+      "asset": "Природный газ (UNG)",
+      "asset_class": "Энергия",
+      "bundle_relpath": "UNG/20261225_daily_v1",
+      "metrics": {
+        "blend_w_cb": 1.0,
+        "conformal_90_coverage_pct": 93.77,
+        "dir_acc_pct": 45.33,
+        "mape_pct": 2.518,
+        "meta_holdout_win_base_pct": 45.33,
+        "meta_top35_dir_acc_pct": 46.09,
+        "n_holdout_days": 289,
+        "n_total_days": 1506,
+        "r2": 0.9039
+      },
+      "slot": "UNG",
+      "ticker": "UNG",
+      "updated_at_utc": "2026-12-25T17:47:35.299850+00:00"
+    },
+    {
+      "active_version": "20261225_daily_v1",
+      "asset": "Биткоин",
+      "asset_class": "Крипто",
+      "bundle_relpath": "BTC-USD/20261225_daily_v1",
+      "metrics": {
+        "blend_w_cb": 1.0,
+        "conformal_90_coverage_pct": 88.5,
+        "dir_acc_pct": 47.89,
+        "mape_pct": 1.744,
+        "meta_holdout_win_base_pct": 45.77,
+        "meta_top35_dir_acc_pct": 46.36,
+        "n_holdout_days": 426,
+        "n_total_days": 2192,
+        "r2": 0.9815
+      },
+      "slot": "BTC-USD",
+      "ticker": "BTC-USD",
+      "updated_at_utc": "2026-12-25T17:47:36.128108+00:00"
+    },
+    {
+      "active_version": "20261225_daily_v1",
+      "asset": "Эфир",
+      "asset_class": "Крипто",
+      "bundle_relpath": "ETH-USD/20261225_daily_v1",
+      "metrics": {
+        "blend_w_cb": 1.0,
+        "conformal_90_coverage_pct": 92.25,
+        "dir_acc_pct": 49.77,
+        "mape_pct": 2.25,
+        "meta_holdout_win_base_pct": 47.42,
+        "meta_top35_dir_acc_pct": 50.15,
+        "n_holdout_days": 426,
+        "n_total_days": 2192,
+        "r2": 0.9811
+      },
+      "slot": "ETH-USD",
+      "ticker": "ETH-USD",
+      "updated_at_utc": "2026-12-25T17:47:36.966036+00:00"
+    },
+    {
+      "active_version": "20261225_daily_v1",
+      "asset": "Binance Coin",
+      "asset_class": "Крипто",
+      "bundle_relpath": "BNB-USD/20261225_daily_v1",
+      "metrics": {
+        "blend_w_cb": 1.0,
+        "conformal_90_coverage_pct": 93.43,
+        "dir_acc_pct": 50.47,
+        "mape_pct": 1.727,
+        "meta_holdout_win_base_pct": 47.89,
+        "meta_top35_dir_acc_pct": 50.71,
+        "n_holdout_days": 426,
+        "n_total_days": 2192,
+        "r2": 0.9839
+      },
+      "slot": "BNB-USD",
+      "ticker": "BNB-USD",
+      "updated_at_utc": "2026-12-25T17:47:37.805630+00:00"
+    },
+    {
+      "active_version": "20261225_daily_v1",
+      "asset": "Solana",
+      "asset_class": "Крипто",
+      "bundle_relpath": "SOL-USD/20261225_daily_v1",
+      "metrics": {
+        "blend_w_cb": 1.0,
+        "conformal_90_coverage_pct": 94.6,
+        "dir_acc_pct": 48.12,
+        "mape_pct": 2.494,
+        "meta_holdout_win_base_pct": 47.18,
+        "meta_top35_dir_acc_pct": 48.33,
+        "n_holdout_days": 426,
+        "n_total_days": 2192,
+        "r2": 0.9842
+      },
+      "slot": "SOL-USD",
+      "ticker": "SOL-USD",
+      "updated_at_utc": "2026-12-25T17:47:38.925143+00:00"
+    },
+    {
+      "active_version": "20261225_daily_v1",
+      "asset": "Cardano",
+      "asset_class": "Крипто",
+      "bundle_relpath": "ADA-USD/20261225_daily_v1",
+      "metrics": {
+        "blend_w_cb": 0.5,
+        "conformal_90_coverage_pct": 92.96,
+        "dir_acc_pct": 49.77,
+        "mape_pct": 2.899,
+        "meta_holdout_win_base_pct": 48.83,
+        "meta_top35_dir_acc_pct": 56.94,
+        "n_holdout_days": 426,
+        "n_total_days": 2192,
+        "r2": 0.989
+      },
+      "slot": "ADA-USD",
+      "ticker": "ADA-USD",
+      "updated_at_utc": "2026-12-25T17:47:39.998842+00:00"
+    },
+    {
+      "active_version": "20261225_daily_v1",
+      "asset": "Apple",
+      "asset_class": "Акции (Tech)",
+      "bundle_relpath": "AAPL/20261225_daily_v1",
+      "metrics": {
+        "blend_w_cb": 0.75,
+        "conformal_90_coverage_pct": 95.16,
+        "dir_acc_pct": 50.52,
+        "mape_pct": 1.107,
+        "meta_holdout_win_base_pct": 49.48,
+        "meta_top35_dir_acc_pct": 50.52,
+        "n_holdout_days": 289,
+        "n_total_days": 1506,
+        "r2": 0.9812
+      },
+      "slot": "AAPL",
+      "ticker": "AAPL",
+      "updated_at_utc": "2026-12-25T17:47:41.226415+00:00"
+    },
+    {
+      "active_version": "20261225_daily_v1",
+      "asset": "Microsoft",
+      "asset_class": "Акции (Tech)",
+      "bundle_relpath": "MSFT/20261225_daily_v1",
+      "metrics": {
+        "blend_w_cb": 1.0,
+        "conformal_90_coverage_pct": 77.51,
+        "dir_acc_pct": 49.48,
+        "mape_pct": 1.502,
+        "meta_holdout_win_base_pct": 48.1,
+        "meta_top35_dir_acc_pct": 47.93,
+        "n_holdout_days": 289,
+        "n_total_days": 1506,
+        "r2": 0.9678
+      },
+      "slot": "MSFT",
+      "ticker": "MSFT",
+      "updated_at_utc": "2026-12-25T17:47:42.347038+00:00"
+    },
+    {
+      "active_version": "20261225_daily_v1",
+      "asset": "NVIDIA",
+      "asset_class": "Акции (Tech)",
+      "bundle_relpath": "NVDA/20261225_daily_v1",
+      "metrics": {
+        "blend_w_cb": 0.5,
+        "conformal_90_coverage_pct": 93.43,
+        "dir_acc_pct": 46.37,
+        "mape_pct": 2.311,
+        "meta_holdout_win_base_pct": 45.33,
+        "meta_top35_dir_acc_pct": 44.76,
+        "n_holdout_days": 289,
+        "n_total_days": 1506,
+        "r2": 0.9429
+      },
+      "slot": "NVDA",
+      "ticker": "NVDA",
+      "updated_at_utc": "2026-12-25T17:47:43.430665+00:00"
+    },
+    {
+      "active_version": "20261225_daily_v1",
+      "asset": "Alphabet",
+      "asset_class": "Акции (Tech)",
+      "bundle_relpath": "GOOGL/20261225_daily_v1",
+      "metrics": {
+        "blend_w_cb": 1.0,
+        "conformal_90_coverage_pct": 86.85,
+        "dir_acc_pct": 51.56,
+        "mape_pct": 1.551,
+        "meta_holdout_win_base_pct": 49.48,
+        "meta_top35_dir_acc_pct": 47.92,
+        "n_holdout_days": 289,
+        "n_total_days": 1506,
+        "r2": 0.9509
+      },
+      "slot": "GOOGL",
+      "ticker": "GOOGL",
+      "updated_at_utc": "2026-12-25T17:47:44.392053+00:00"
+    },
+    {
+      "active_version": "20261225_daily_v1",
+      "asset": "Meta Platforms",
+      "asset_class": "Акции (Tech)",
+      "bundle_relpath": "META/20261225_daily_v1",
+      "metrics": {
+        "blend_w_cb": 1.0,
+        "conformal_90_coverage_pct": 85.81,
+        "dir_acc_pct": 49.48,
+        "mape_pct": 1.874,
+        "meta_holdout_win_base_pct": 48.79,
+        "meta_top35_dir_acc_pct": 49.6,
+        "n_holdout_days": 289,
+        "n_total_days": 1506,
+        "r2": 0.879
+      },
+      "slot": "META",
+      "ticker": "META",
+      "updated_at_utc": "2026-12-25T17:47:45.568167+00:00"
+    },
+    {
+      "active_version": "20261225_daily_v1",
+      "asset": "Amazon",
+      "asset_class": "Акции (Consumer)",
+      "bundle_relpath": "AMZN/20261225_daily_v1",
+      "metrics": {
+        "blend_w_cb": 1.0,
+        "conformal_90_coverage_pct": 86.16,
+        "dir_acc_pct": 50.87,
+        "mape_pct": 1.586,
+        "meta_holdout_win_base_pct": 47.75,
+        "meta_top35_dir_acc_pct": 52.78,
+        "n_holdout_days": 289,
+        "n_total_days": 1506,
+        "r2": 0.9244
+      },
+      "slot": "AMZN",
+      "ticker": "AMZN",
+      "updated_at_utc": "2026-12-25T17:47:46.552471+00:00"
+    },
+    {
+      "active_version": "20261225_daily_v1",
+      "asset": "Tesla",
+      "asset_class": "Акции (Consumer)",
+      "bundle_relpath": "TSLA/20261225_daily_v1",
+      "metrics": {
+        "blend_w_cb": 1.0,
+        "conformal_90_coverage_pct": 96.19,
+        "dir_acc_pct": 51.9,
+        "mape_pct": 2.279,
+        "meta_holdout_win_base_pct": 49.83,
+        "meta_top35_dir_acc_pct": 50.78,
+        "n_holdout_days": 289,
+        "n_total_days": 1506,
+        "r2": 0.898
+      },
+      "slot": "TSLA",
+      "ticker": "TSLA",
+      "updated_at_utc": "2026-12-25T17:47:47.814360+00:00"
+    },
+    {
+      "active_version": "20261225_daily_v1",
+      "asset": "JPMorgan Chase",
+      "asset_class": "Акции (Finance)",
+      "bundle_relpath": "JPM/20261225_daily_v1",
+      "metrics": {
+        "blend_w_cb": 0.75,
+        "conformal_90_coverage_pct": 86.85,
+        "dir_acc_pct": 51.21,
+        "mape_pct": 1.088,
+        "meta_holdout_win_base_pct": 49.83,
+        "meta_top35_dir_acc_pct": 50.36,
+        "n_holdout_days": 289,
+        "n_total_days": 1506,
+        "r2": 0.9548
+      },
+      "slot": "JPM",
+      "ticker": "JPM",
+      "updated_at_utc": "2026-12-25T17:47:48.664406+00:00"
+    },
+    {
+      "active_version": "20261225_daily_v1",
+      "asset": "ExxonMobil",
+      "asset_class": "Акции (Energy)",
+      "bundle_relpath": "XOM/20261225_daily_v1",
+      "metrics": {
+        "blend_w_cb": 1.0,
+        "conformal_90_coverage_pct": 80.62,
+        "dir_acc_pct": 54.33,
+        "mape_pct": 1.297,
+        "meta_holdout_win_base_pct": 52.94,
+        "meta_top35_dir_acc_pct": 58.06,
+        "n_holdout_days": 289,
+        "n_total_days": 1506,
+        "r2": 0.9801
+      },
+      "slot": "XOM",
+      "ticker": "XOM",
+      "updated_at_utc": "2026-12-25T17:47:49.822966+00:00"
+    },
+    {
+      "active_version": "20261225_daily_v1",
+      "asset": "Johnson & Johnson",
+      "asset_class": "Акции (Healthcare)",
+      "bundle_relpath": "JNJ/20261225_daily_v1",
+      "metrics": {
+        "blend_w_cb": 1.0,
+        "conformal_90_coverage_pct": 83.74,
+        "dir_acc_pct": 49.13,
+        "mape_pct": 1.011,
+        "meta_holdout_win_base_pct": 45.33,
+        "meta_top35_dir_acc_pct": 49.12,
+        "n_holdout_days": 289,
+        "n_total_days": 1506,
+        "r2": 0.9833
+      },
+      "slot": "JNJ",
+      "ticker": "JNJ",
+      "updated_at_utc": "2026-12-25T17:47:50.789319+00:00"
+    },
+    {
+      "active_version": "20261225_daily_v1",
+      "asset": "S&P 500 (SPY)",
+      "asset_class": "Индекс",
+      "bundle_relpath": "SPY/20261225_daily_v1",
+      "metrics": {
+        "blend_w_cb": 0.5,
+        "conformal_90_coverage_pct": 92.39,
+        "dir_acc_pct": 50.17,
+        "mape_pct": 0.708,
+        "meta_holdout_win_base_pct": 46.71,
+        "meta_top35_dir_acc_pct": 47.6,
+        "n_holdout_days": 289,
+        "n_total_days": 1506,
+        "r2": 0.969
+      },
+      "slot": "SPY",
+      "ticker": "SPY",
+      "updated_at_utc": "2026-12-25T17:47:51.930096+00:00"
+    },
+    {
+      "active_version": "20261225_daily_v1",
+      "asset": "Nasdaq-100 (QQQ)",
+      "asset_class": "Индекс",
+      "bundle_relpath": "QQQ/20261225_daily_v1",
+      "metrics": {
+        "blend_w_cb": 1.0,
+        "conformal_90_coverage_pct": 87.89,
+        "dir_acc_pct": 51.21,
+        "mape_pct": 1.097,
+        "meta_holdout_win_base_pct": 50.17,
+        "meta_top35_dir_acc_pct": 51.21,
+        "n_holdout_days": 289,
+        "n_total_days": 1506,
+        "r2": 0.9646
+      },
+      "slot": "QQQ",
+      "ticker": "QQQ",
+      "updated_at_utc": "2026-12-25T17:47:52.938815+00:00"
+    },
+    {
+      "active_version": "20261225_daily_v1",
+      "asset": "Russell 2000 (IWM)",
+      "asset_class": "Индекс",
+      "bundle_relpath": "IWM/20261225_daily_v1",
+      "metrics": {
+        "blend_w_cb": 0.75,
+        "conformal_90_coverage_pct": 92.73,
+        "dir_acc_pct": 51.21,
+        "mape_pct": 0.951,
+        "meta_holdout_win_base_pct": 48.1,
+        "meta_top35_dir_acc_pct": 50.65,
+        "n_holdout_days": 289,
+        "n_total_days": 1506,
+        "r2": 0.9694
+      },
+      "slot": "IWM",
+      "ticker": "IWM",
+      "updated_at_utc": "2026-12-25T17:47:53.916687+00:00"
+    },
+    {
+      "active_version": "20261225_daily_v1",
+      "asset": "20+ Year T-Bond ETF",
+      "asset_class": "Облигации",
+      "bundle_relpath": "TLT/20261225_daily_v1",
+      "metrics": {
+        "blend_w_cb": 1.0,
+        "conformal_90_coverage_pct": 94.46,
+        "dir_acc_pct": 50.52,
+        "mape_pct": 0.478,
+        "meta_holdout_win_base_pct": 44.98,
+        "meta_top35_dir_acc_pct": 46.23,
+        "n_holdout_days": 289,
+        "n_total_days": 1506,
+        "r2": 0.9481
+      },
+      "slot": "TLT",
+      "ticker": "TLT",
+      "updated_at_utc": "2026-12-25T17:47:54.766445+00:00"
+    },
+    {
+      "active_version": "20261225_daily_v1",
+      "asset": "High-Yield Bond ETF",
+      "asset_class": "Облигации",
+      "bundle_relpath": "HYG/20261225_daily_v1",
+      "metrics": {
+        "blend_w_cb": 1.0,
+        "conformal_90_coverage_pct": 94.81,
+        "dir_acc_pct": 47.06,
+        "mape_pct": 0.181,
+        "meta_holdout_win_base_pct": 35.64,
+        "meta_top35_dir_acc_pct": 46.91,
+        "n_holdout_days": 289,
+        "n_total_days": 1506,
+        "r2": 0.9385
+      },
+      "slot": "HYG",
+      "ticker": "HYG",
+      "updated_at_utc": "2026-12-25T17:47:55.864510+00:00"
+    },
+    {
+      "active_version": "20261225_daily_v1",
+      "asset": "Investment-Grade Bond",
+      "asset_class": "Облигации",
+      "bundle_relpath": "LQD/20261225_daily_v1",
+      "metrics": {
+        "blend_w_cb": 1.0,
+        "conformal_90_coverage_pct": 92.73,
+        "dir_acc_pct": 49.13,
+        "mape_pct": 0.265,
+        "meta_holdout_win_base_pct": 38.06,
+        "meta_top35_dir_acc_pct": 51.67,
+        "n_holdout_days": 289,
+        "n_total_days": 1506,
+        "r2": 0.9367
+      },
+      "slot": "LQD",
+      "ticker": "LQD",
+      "updated_at_utc": "2026-12-25T17:47:56.692618+00:00"
+    }
+  ],
+  "generated_at_utc": "2026-12-25T17:47:56.715683+00:00",
+  "n_assets": 27,
+  "report_sha256": "a647f58198f799a01c33546a7e7717249085204ea576fa60280f386cf8e00898",
+  "summary": {
+    "mean_conformal_90_coverage_pct": 86.78,
+    "mean_dir_acc_pct": 49.9,
+    "mean_mape_pct": 1.63,
+    "mean_meta_top35_dir_acc_pct": 49.47
+  },
+  "trained_on": "MacBook-Local"
+}

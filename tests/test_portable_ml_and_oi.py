@@ -10,7 +10,12 @@ import pandas as pd
 import pytest
 
 from app.highfreq.live_ml_runner import evaluate_live_bundles, format_ml_prometheus_metrics
-from app.highfreq.oi_crowding_collector import fetch_symbol_oi_crowding_15m
+from app.highfreq.oi_crowding_collector import classify_squeeze_risk, fetch_symbol_oi_crowding_15m
+from app.highfreq.portable_daily_bundle import (
+    PortableDailyBundle,
+    forecast_daily_live,
+    train_portable_daily_bundle,
+)
 from app.highfreq.portable_ml_bundle import (
     PortableHFTBundle,
     aggregate_seconds_to_closed_bars,
@@ -138,3 +143,107 @@ def test_daily_prediction_gracefully_handles_missing_or_disabled_tensorflow(monk
     assert m is None
     assert mtype == "returns"
     assert is_mt is False
+
+
+def test_squeeze_radar_classification_and_live_py_x_scoreboard(tmp_path: Path) -> None:
+    tag_long, sc_l = classify_squeeze_risk(
+        oi_chg_24h_pct=12.0, oi_zscore=2.1, top_ls_ratio=2.5, global_ls_ratio=2.4, taker_buy_sell_ratio=1.0,
+    )
+    assert tag_long == "LONG_SQUEEZE_RISK" and sc_l > 2.0
+
+    tag_short, _ = classify_squeeze_risk(
+        oi_chg_24h_pct=9.0, oi_zscore=1.7, top_ls_ratio=0.75, global_ls_ratio=0.80, taker_buy_sell_ratio=1.0,
+    )
+    assert tag_short == "SHORT_SQUEEZE_RISK"
+
+    tag_norm, _ = classify_squeeze_risk(
+        oi_chg_24h_pct=0.5, oi_zscore=0.1, top_ls_ratio=1.1, global_ls_ratio=1.2, taker_buy_sell_ratio=1.0,
+    )
+    assert tag_norm == "NORMAL"
+
+    # Train 1m bundle and advance clock across two sequential live ticks to verify P(Y|X) settlement
+    df_full = _synthetic_1s_l2(n_minutes=345, seed=23)
+    w_dir = tmp_path / "w_hft"
+    s_dir = tmp_path / "state"
+    bars = aggregate_seconds_to_closed_bars(df_full, bar_minutes=1)
+    train_portable_hft_bundle(bars, symbol="BTCUSDT", bar_minutes=1, output_root=w_dir, bundle_version="v1")
+
+    all_ts = sorted(df_full["ts_sec"].unique())
+    t_tick1 = int(all_ts[-40])  # ~2 minutes before end
+    df_tick1 = df_full[df_full["ts_sec"] <= t_tick1]
+    st1 = evaluate_live_bundles(
+        df_tick1,
+        weights_root=w_dir,
+        oi_radar=[{"symbol": "SOLUSDT", "squeeze_status": "LONG_SQUEEZE_RISK", "squeeze_score": 3.4, "open_interest_usd": 5e8}],
+        now_sec=t_tick1,
+        state_dir=s_dir,
+    )
+    assert st1["live_scoreboard"]["total_pending"] >= 1
+    assert len(st1["oi_squeeze_alerts"]) == 1
+
+    # Tick 2: new minutes have closed -> previously pending bar MUST now settle into scoreboard!
+    st2 = evaluate_live_bundles(df_full, weights_root=w_dir, state_dir=s_dir)
+    assert st2["live_scoreboard"]["total_settled"] > st1["live_scoreboard"]["total_settled"]
+    assert (s_dir / "ml_live_scoreboard.jsonl").exists()
+
+
+def test_portable_daily_bundle_train_tamper_and_4tab_web_api(tmp_path: Path) -> None:
+    from fastapi.testclient import TestClient
+    from app.highfreq.portfolio_web import create_portfolio_web_app
+
+    rng = np.random.default_rng(77)
+    n_days = 420
+    dates = pd.bdate_range("2025-01-02", periods=n_days, tz="UTC")
+    closes = 200.0 * np.cumprod(1.0 + rng.normal(0.0005, 0.014, size=n_days))
+    df_daily = pd.DataFrame({
+        "date": dates,
+        "open": closes * 0.998,
+        "high": closes * 1.008,
+        "low": closes * 0.992,
+        "close": closes,
+        "volume": rng.uniform(1e7, 5e7, size=n_days),
+    })
+
+    d_weights = tmp_path / "daily_w"
+    ptr = train_portable_daily_bundle(
+        df_daily,
+        ticker="AAPL",
+        asset="Apple",
+        asset_class="Акции (Tech)",
+        output_root=d_weights,
+        bundle_version="d_v1",
+    )
+    bdir = d_weights / ptr["bundle_relpath"]
+
+    def fake_yahoo(_url: str) -> dict[str, Any]:
+        ts = [int(pd.Timestamp(d).timestamp()) for d in df_daily["date"].tail(120)]
+        cl = [float(x) for x in df_daily["close"].tail(120)]
+        return {
+            "chart": {
+                "result": [{
+                    "timestamp": ts,
+                    "indicators": {
+                        "quote": [{"open": cl, "high": cl, "low": cl, "close": cl, "volume": [1e7] * len(cl)}],
+                        "adjclose": [{"adjclose": cl}],
+                    },
+                }]
+            }
+        }
+
+    fc = forecast_daily_live("AAPL", weights_root=d_weights, days_ahead=20, http_get_json=fake_yahoo)
+    assert fc["ticker"] == "AAPL"
+    assert len(fc["forecast_fan"]) == 20
+    assert fc["pred_end_90_interval"][0] < fc["pred_end_p50"] < fc["pred_end_90_interval"][1]
+
+    # Verify 4-tab Quant Terminal endpoints
+    client = TestClient(create_portfolio_web_app(state_dir=tmp_path / "s", daily_weights_dir=d_weights))
+    assert client.get("/health").json()["status"] == "ok"
+    assert len(client.get("/api/daily/tickers").json()) == 27
+    assert "4. Daily Forecast (27 Global Assets)" in client.get("/").text
+
+    # Tampering with bundle.json MUST fail SHA-256 verification
+    bad = json.loads((bdir / "bundle.json").read_text(encoding="utf-8"))
+    bad["ridge_intercept"] += 0.5
+    (bdir / "bundle.json").write_text(json.dumps(bad), encoding="utf-8")
+    with pytest.raises(ValueError, match="SHA-256 mismatch"):
+        PortableDailyBundle.load(bdir)

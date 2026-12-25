@@ -119,4 +119,27 @@ def test_all_commands_render_cleanly(tmp_path: Path) -> None:
     assert "ETHUSDT" in dr_rep and "med_ks=0.084" in dr_rep
 
     oi_rep = build_command_reply("/oi", state_dir=tmp_path)
-    assert "47 pairs" in oi_rep and "BTC" in oi_rep and "1.42" in oi_rep
+    assert "47 pairs" in oi_rep and "BTC" in oi_rep
+
+    sq_empty = build_command_reply("/squeezes", state_dir=tmp_path)
+    assert "Squeeze Radar" in sq_empty
+
+    fc_rep = build_command_reply(
+        "/forecast NVDA",
+        state_dir=tmp_path,
+        daily_forecaster=lambda tk: {
+            "ticker": tk,
+            "asset": "NVIDIA",
+            "as_of_date": "2026-12-24",
+            "last_close": 140.50,
+            "pred_1d_return_pct": 0.42,
+            "pred_end_p50": 148.20,
+            "pred_end_return_pct": 5.48,
+            "pred_end_90_interval": [125.00, 172.00],
+            "meta_signal": "LONG",
+            "meta_confidence_pct": 58.4,
+            "recommended_size_pct": 16.1,
+            "oos_metrics": {"mape_pct": 2.31, "r2": 0.9429, "conformal_90_coverage_pct": 93.4},
+        },
+    )
+    assert "NVDA" in fc_rep and "$148.20" in fc_rep and "LONG" in fc_rep

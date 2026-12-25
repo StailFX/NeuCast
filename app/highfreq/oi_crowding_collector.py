@@ -1,10 +1,11 @@
-"""15-Minute Proprietary Open Interest & Crowd-Positioning Collector (47 Pairs).
+"""15-Minute Proprietary Open Interest & Crowd-Positioning Collector + Squeeze Radar (47 Pairs).
 
 Binance retains ``openInterestHist``, ``topLongShortPositionRatio``,
 ``globalLongShortAccountRatio``, and ``takerlongshortRatio`` for ONLY 30 days.
-Running this lightweight oneshot collector every 15 minutes on Tokyo VPS builds
-a proprietary longitudinal Derivatives Crowding & Liquidation Pressure dataset
-in PostgreSQL (``highfreq_oi_crowding_15m``) across all 47 liquid pairs.
+Running this lightweight collector every 15 minutes (plus paginated backfill)
+builds a longitudinal Derivatives Crowding & Liquidation Pressure dataset in
+PostgreSQL (``highfreq_oi_crowding_15m``) across all 47 liquid pairs and
+computes 7-day OI Z-scores and Long/Short Squeeze Risk flags.
 """
 from __future__ import annotations
 
@@ -50,21 +51,51 @@ def _normalise_dsn(dsn: str) -> str:
     return dsn
 
 
-def _http_get_json(url: str, timeout: float = 12.0) -> Any:
-    req = urllib.request.Request(url, headers={"User-Agent": "NeuCast-OICollector/1.0"})
+def _http_get_json(url: str, timeout: float = 15.0) -> Any:
+    req = urllib.request.Request(url, headers={"User-Agent": "NeuCast-OICollector/2.0"})
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         return json.loads(resp.read().decode("utf-8"))
+
+
+def classify_squeeze_risk(
+    *,
+    oi_chg_24h_pct: float,
+    oi_zscore: float,
+    top_ls_ratio: float,
+    global_ls_ratio: float,
+    taker_buy_sell_ratio: float,
+) -> tuple[str, float]:
+    """Compute interpretable Squeeze Risk tag and composite intensity score."""
+    # Crowded retail/top longs + expanding OI -> Long Squeeze vulnerability
+    long_crowd = max(global_ls_ratio - 1.8, top_ls_ratio - 2.0, 0.0)
+    short_crowd = max(0.92 - global_ls_ratio, 0.92 - top_ls_ratio, 0.0)
+    oi_heat = max(0.0, oi_zscore) + max(0.0, oi_chg_24h_pct / 6.0)
+
+    if (oi_zscore >= 1.3 or oi_chg_24h_pct >= 5.0) and (global_ls_ratio >= 2.0 or top_ls_ratio >= 2.2):
+        score = round(oi_heat + long_crowd * 1.5, 2)
+        return "LONG_SQUEEZE_RISK", score
+    if (oi_zscore >= 1.3 or oi_chg_24h_pct >= 5.0) and (global_ls_ratio <= 0.88 or top_ls_ratio <= 0.88):
+        score = round(oi_heat + short_crowd * 3.0, 2)
+        return "SHORT_SQUEEZE_RISK", score
+    if oi_zscore >= 1.8 or oi_chg_24h_pct >= 8.0:
+        direction = "BULL_FLOW" if taker_buy_sell_ratio >= 1.03 else ("BEAR_FLOW" if taker_buy_sell_ratio <= 0.97 else "OI_SURGE")
+        return direction, round(oi_heat, 2)
+    return "NORMAL", round(oi_heat, 2)
 
 
 def fetch_symbol_oi_crowding_15m(
     symbol: str,
     *,
     limit: int = 2,
+    end_time_ms: int | None = None,
     http_get_json: Callable[[str], Any] | None = None,
 ) -> list[tuple[float, str, float, float, float | None, float | None, float | None, float | None, float | None]]:
-    """Fetch latest 15m OI + Long/Short + Taker Buy/Sell rows for one symbol."""
+    """Fetch 15m OI + Long/Short + Taker Buy/Sell rows for one symbol."""
     get = http_get_json or _http_get_json
-    q = urllib.parse.urlencode({"symbol": symbol, "period": "15m", "limit": max(1, int(limit))})
+    params: dict[str, Any] = {"symbol": symbol, "period": "15m", "limit": max(1, min(int(limit), 500))}
+    if end_time_ms is not None:
+        params["endTime"] = int(end_time_ms)
+    q = urllib.parse.urlencode(params)
 
     oi_rows = get(f"{FAPI_BASE}/futures/data/openInterestHist?{q}") or []
     if not oi_rows:
@@ -117,23 +148,33 @@ async def collect_and_store_oi(
     *,
     symbols: tuple[str, ...] = DEFAULT_UNIVERSE_47,
     limit: int = 2,
+    pages: int = 1,
     sleep_sec: float = 0.06,
     http_get_json: Callable[[str], Any] | None = None,
 ) -> int:
     all_records = []
     for sym in symbols:
-        try:
-            recs = fetch_symbol_oi_crowding_15m(sym, limit=limit, http_get_json=http_get_json)
-            all_records.extend(recs)
-        except Exception as exc:
-            logger.warning("OI fetch failed for %s: %s", sym, exc)
-        if sleep_sec > 0:
-            time.sleep(sleep_sec)
+        end_ms: int | None = None
+        for _ in range(max(1, int(pages))):
+            try:
+                recs = fetch_symbol_oi_crowding_15m(
+                    sym, limit=limit, end_time_ms=end_ms, http_get_json=http_get_json,
+                )
+                if not recs:
+                    break
+                all_records.extend(recs)
+                earliest_sec = min(r[0] for r in recs)
+                end_ms = int(earliest_sec * 1000) - 1
+            except Exception as exc:
+                logger.warning("OI fetch failed for %s: %s", sym, exc)
+                break
+            if sleep_sec > 0:
+                time.sleep(sleep_sec)
 
     if not all_records:
         return 0
 
-    conn = await asyncpg.connect(_normalise_dsn(dsn), command_timeout=20)
+    conn = await asyncpg.connect(_normalise_dsn(dsn), command_timeout=45)
     try:
         await conn.execute(DDL_OI_TABLE)
         await conn.executemany(
@@ -161,16 +202,101 @@ async def collect_and_store_oi(
     return len(all_records)
 
 
+async def query_squeeze_radar_from_pg(conn: asyncpg.Connection) -> list[dict[str, Any]]:
+    """Compute 24h OI change %, 7d OI Z-score, and Squeeze Risk flags across all 47 pairs."""
+    rows = await conn.fetch(
+        """
+        WITH stats AS (
+            SELECT
+                symbol,
+                avg(open_interest_usd) AS mu_7d,
+                stddev_pop(open_interest_usd) AS sd_7d,
+                count(*) AS n_pts
+            FROM highfreq_oi_crowding_15m
+            WHERE ts >= now() - interval '7 days'
+            GROUP BY symbol
+        ),
+        latest AS (
+            SELECT DISTINCT ON (symbol)
+                symbol,
+                extract(epoch FROM ts)::bigint AS ts_sec,
+                open_interest_usd,
+                COALESCE(top_ls_ratio, 1.0) AS top_ls_ratio,
+                COALESCE(global_ls_ratio, 1.0) AS global_ls_ratio,
+                COALESCE(taker_buy_sell_ratio, 1.0) AS taker_buy_sell_ratio
+            FROM highfreq_oi_crowding_15m
+            ORDER BY symbol, ts DESC
+        ),
+        prev24 AS (
+            SELECT DISTINCT ON (symbol)
+                symbol,
+                open_interest_usd AS oi_24h_ago
+            FROM highfreq_oi_crowding_15m
+            WHERE ts <= now() - interval '23 hours'
+            ORDER BY symbol, ts DESC
+        )
+        SELECT
+            l.symbol,
+            l.ts_sec,
+            l.open_interest_usd,
+            l.top_ls_ratio,
+            l.global_ls_ratio,
+            l.taker_buy_sell_ratio,
+            COALESCE(s.mu_7d, l.open_interest_usd) AS mu_7d,
+            COALESCE(s.sd_7d, 0.0) AS sd_7d,
+            COALESCE(s.n_pts, 1) AS n_pts,
+            COALESCE(p.oi_24h_ago, l.open_interest_usd) AS oi_24h_ago
+        FROM latest l
+        LEFT JOIN stats s USING (symbol)
+        LEFT JOIN prev24 p USING (symbol)
+        """
+    )
+    radar: list[dict[str, Any]] = []
+    for r in rows:
+        oi_now = float(r["open_interest_usd"] or 0.0)
+        oi_prev = float(r["oi_24h_ago"] or oi_now)
+        chg_24h = ((oi_now / oi_prev) - 1.0) * 100.0 if oi_prev > 0 else 0.0
+        sd = float(r["sd_7d"] or 0.0)
+        mu = float(r["mu_7d"] or oi_now)
+        z_oi = ((oi_now - mu) / sd) if sd > 1e-3 else 0.0
+        top_ls = float(r["top_ls_ratio"] or 1.0)
+        glob_ls = float(r["global_ls_ratio"] or 1.0)
+        taker_r = float(r["taker_buy_sell_ratio"] or 1.0)
+        tag, score = classify_squeeze_risk(
+            oi_chg_24h_pct=chg_24h,
+            oi_zscore=z_oi,
+            top_ls_ratio=top_ls,
+            global_ls_ratio=glob_ls,
+            taker_buy_sell_ratio=taker_r,
+        )
+        radar.append({
+            "symbol": str(r["symbol"]),
+            "ts_sec": int(r["ts_sec"]),
+            "open_interest_usd": round(oi_now, 2),
+            "oi_chg_24h_pct": round(chg_24h, 2),
+            "oi_zscore_7d": round(z_oi, 2),
+            "top_ls_ratio": round(top_ls, 3),
+            "global_ls_ratio": round(glob_ls, 3),
+            "taker_buy_sell_ratio": round(taker_r, 3),
+            "squeeze_status": tag,
+            "squeeze_score": score,
+            "n_obs_7d": int(r["n_pts"]),
+        })
+    return radar
+
+
 def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     parser = argparse.ArgumentParser(description="NeuCast 47-Pair 15m Open Interest & Crowding Collector")
-    parser.add_argument("--limit", type=int, default=2, help="Number of recent 15m buckets per symbol (use 96 for 24h backfill)")
+    parser.add_argument("--limit", type=int, default=2, help="15m buckets per page (max 500 = 5.2 days)")
+    parser.add_argument("--pages", type=int, default=1, help="Pages to paginate backwards (e.g. --limit 500 --pages 2 = 10.4 days)")
+    parser.add_argument("--sleep", type=float, default=0.06, help="Pause between requests in seconds")
     args = parser.parse_args()
 
     dsn = os.environ.get("DATABASE_URL", "").strip()
     if not dsn:
         raise SystemExit("DATABASE_URL is required")
-    n = asyncio.run(collect_and_store_oi(dsn, limit=args.limit))
+    n = asyncio.run(collect_and_store_oi(dsn, limit=args.limit, pages=args.pages, sleep_sec=args.sleep))
     logger.info("Upserted %d OI/crowding 15m records across %d symbols", n, len(DEFAULT_UNIVERSE_47))
 
 
