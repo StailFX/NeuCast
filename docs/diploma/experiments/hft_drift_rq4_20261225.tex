@@ -1,0 +1,15 @@
+% RQ4: Covariate Shift (KS) vs Subsequent 3h OOS Predictive Quality (Dec 2026)
+\begin{table}[htbp]
+\centering
+\caption{Эмпирическая связь covariate shift (KS) с последующей 3-часовой OOS-точностью и анализ ложных тревог (10--22 декабря 2026 г.)}
+\label{tab:drift_rq4_dec2026}
+\begin{tabular}{lrrrrrrr}
+\toprule
+Символ & $N_{\text{ч}}$ & $\rho(\text{KS},\text{Acc})$ ($p$) & $\rho(\text{KS},\text{LL})$ ($p$) & Acc $Q_1$ / $Q_3$ & Доля \texttt{high} & Без \texttt{spread} & Медиана KS \\
+\midrule
+\texttt{BTCUSDT} & 137 & -0.190 (0.026) & +0.251 (0.003) & 53.7\% / 52.0\% & 86.9\% & 48.9\% & 1.5\% \\
+\texttt{ETHUSDT} & 138 & -0.165 (0.054) & +0.088 (0.304) & 54.3\% / 52.3\% & 90.6\% & 55.1\% & 2.2\% \\
+\texttt{BNBUSDT} & 143 & -0.153 (0.068) & +0.187 (0.025) & 52.4\% / 51.6\% & 95.1\% & 66.4\% & 0.7\% \\
+\bottomrule
+\end{tabular}
+\end{table}

@@ -1,0 +1,298 @@
+{
+  "protocol": {
+    "calendar_features_excluded": true,
+    "future_eval_window_hours": 3,
+    "ks_high_threshold": 0.3,
+    "ks_warn_threshold": 0.15,
+    "recent_window_hours": 3,
+    "reference_window_hours": 24,
+    "step_hours": 1
+  },
+  "symbols": {
+    "BNBUSDT": {
+      "by_severity": {
+        "high": {
+          "mean_next_3h_dir_acc": 0.524072206801844,
+          "mean_next_3h_log_loss": 0.7892524096445881,
+          "n_checkpoints": 136,
+          "share_pct": 95.1
+        },
+        "ok": {
+          "mean_next_3h_dir_acc": null,
+          "mean_next_3h_log_loss": null,
+          "n_checkpoints": 0,
+          "share_pct": 0.0
+        },
+        "warn": {
+          "mean_next_3h_dir_acc": 0.5475987931697845,
+          "mean_next_3h_log_loss": 0.6886684617014515,
+          "n_checkpoints": 7,
+          "share_pct": 4.9
+        }
+      },
+      "by_tertile": {
+        "high": {
+          "ks_range": [
+            0.6791666666666667,
+            0.875
+          ],
+          "mean_next_3h_dir_acc": 0.5160258827822982,
+          "mean_next_3h_log_loss": 0.8256979442073722,
+          "n_checkpoints": 48
+        },
+        "low": {
+          "ks_range": [
+            0.21319444444444444,
+            0.49583333333333335
+          ],
+          "mean_next_3h_dir_acc": 0.5241546052608168,
+          "mean_next_3h_log_loss": 0.7236664619406407,
+          "n_checkpoints": 48
+        },
+        "mid": {
+          "ks_range": [
+            0.5041666666666667,
+            0.6736111111111112
+          ],
+          "mean_next_3h_dir_acc": 0.5357095372589308,
+          "mean_next_3h_log_loss": 0.8040322435844579,
+          "n_checkpoints": 47
+        }
+      },
+      "experiment_id": "exp_e623542ecbfa7409",
+      "ks_max": 0.875,
+      "ks_mean": 0.5755664459941232,
+      "ks_median": 0.5680555555555555,
+      "ks_p95": 0.8080555555555556,
+      "max_ks_no_spread_high_share_pct": 66.4,
+      "median_ks_high_share_pct": 0.7,
+      "median_ks_mean": 0.16568181748363334,
+      "n_checkpoints": 143,
+      "spearman_ks_vs_next_3h_acc": {
+        "p_value": 0.06821741659190028,
+        "rho": -0.1529382915884353
+      },
+      "spearman_ks_vs_next_3h_logloss": {
+        "p_value": 0.025495858606948047,
+        "rho": 0.18679232895218356
+      },
+      "spearman_median_ks_vs_next_3h_acc": {
+        "p_value": 0.8334026623284936,
+        "rho": -0.017743823676657618
+      },
+      "spread_dominance_pct": 79.7,
+      "top_drifting_features": [
+        {
+          "count": 101,
+          "feature": "spread_bps_mean"
+        },
+        {
+          "count": 13,
+          "feature": "spread_bps_max"
+        },
+        {
+          "count": 10,
+          "feature": "depth_imb_mean"
+        },
+        {
+          "count": 8,
+          "feature": "n_updates_sum"
+        },
+        {
+          "count": 4,
+          "feature": "trade_imb_abs_sum"
+        }
+      ]
+    },
+    "BTCUSDT": {
+      "by_severity": {
+        "high": {
+          "mean_next_3h_dir_acc": 0.5275672898908654,
+          "mean_next_3h_log_loss": 0.693910425912765,
+          "n_checkpoints": 119,
+          "share_pct": 86.86
+        },
+        "ok": {
+          "mean_next_3h_dir_acc": null,
+          "mean_next_3h_log_loss": null,
+          "n_checkpoints": 0,
+          "share_pct": 0.0
+        },
+        "warn": {
+          "mean_next_3h_dir_acc": 0.5391220692871728,
+          "mean_next_3h_log_loss": 0.6900327010961166,
+          "n_checkpoints": 18,
+          "share_pct": 13.14
+        }
+      },
+      "by_tertile": {
+        "high": {
+          "ks_range": [
+            0.53125,
+            0.75625
+          ],
+          "mean_next_3h_dir_acc": 0.5203396880674908,
+          "mean_next_3h_log_loss": 0.6968703452195394,
+          "n_checkpoints": 46
+        },
+        "low": {
+          "ks_range": [
+            0.2,
+            0.3745866172152681
+          ],
+          "mean_next_3h_dir_acc": 0.5373040954524304,
+          "mean_next_3h_log_loss": 0.6895996229450208,
+          "n_checkpoints": 46
+        },
+        "mid": {
+          "ks_range": [
+            0.37552155771905427,
+            0.525
+          ],
+          "mean_next_3h_dir_acc": 0.5296242378281273,
+          "mean_next_3h_log_loss": 0.6937402392839865,
+          "n_checkpoints": 45
+        }
+      },
+      "experiment_id": "exp_1ea8270f1ef4ab7a",
+      "ks_max": 0.75625,
+      "ks_mean": 0.447473645754726,
+      "ks_median": 0.4576388888888889,
+      "ks_p95": 0.6336111111111109,
+      "max_ks_no_spread_high_share_pct": 48.9,
+      "median_ks_high_share_pct": 1.5,
+      "median_ks_mean": 0.1573847672329555,
+      "n_checkpoints": 137,
+      "spearman_ks_vs_next_3h_acc": {
+        "p_value": 0.02649605241796655,
+        "rho": -0.18958468008652757
+      },
+      "spearman_ks_vs_next_3h_logloss": {
+        "p_value": 0.0030714266452958484,
+        "rho": 0.25116619882052266
+      },
+      "spearman_median_ks_vs_next_3h_acc": {
+        "p_value": 0.599985769158763,
+        "rho": -0.04519551197060047
+      },
+      "spread_dominance_pct": 67.9,
+      "top_drifting_features": [
+        {
+          "count": 92,
+          "feature": "spread_bps_mean"
+        },
+        {
+          "count": 23,
+          "feature": "ofi_std"
+        },
+        {
+          "count": 12,
+          "feature": "n_updates_sum"
+        },
+        {
+          "count": 2,
+          "feature": "ofi_sum"
+        },
+        {
+          "count": 2,
+          "feature": "microprice_high_low_bps"
+        }
+      ]
+    },
+    "ETHUSDT": {
+      "by_severity": {
+        "high": {
+          "mean_next_3h_dir_acc": 0.5338117503030435,
+          "mean_next_3h_log_loss": 0.7016035677065816,
+          "n_checkpoints": 125,
+          "share_pct": 90.58
+        },
+        "ok": {
+          "mean_next_3h_dir_acc": null,
+          "mean_next_3h_log_loss": null,
+          "n_checkpoints": 0,
+          "share_pct": 0.0
+        },
+        "warn": {
+          "mean_next_3h_dir_acc": 0.5345732076314801,
+          "mean_next_3h_log_loss": 0.6932220318344885,
+          "n_checkpoints": 13,
+          "share_pct": 9.42
+        }
+      },
+      "by_tertile": {
+        "high": {
+          "ks_range": [
+            0.7034722222222223,
+            0.8416666666666667
+          ],
+          "mean_next_3h_dir_acc": 0.5228948066163859,
+          "mean_next_3h_log_loss": 0.7162660616044986,
+          "n_checkpoints": 46
+        },
+        "low": {
+          "ks_range": [
+            0.16805555555555557,
+            0.43564364085921803
+          ],
+          "mean_next_3h_dir_acc": 0.5427116669143891,
+          "mean_next_3h_log_loss": 0.6943217057805464,
+          "n_checkpoints": 46
+        },
+        "mid": {
+          "ks_range": [
+            0.44375,
+            0.6944444444444444
+          ],
+          "mean_next_3h_dir_acc": 0.5360439718407394,
+          "mean_next_3h_log_loss": 0.6918542408143262,
+          "n_checkpoints": 46
+        }
+      },
+      "experiment_id": "exp_e2cef1d1d54c387b",
+      "ks_max": 0.8416666666666667,
+      "ks_mean": 0.5538564597959138,
+      "ks_median": 0.5444444444444444,
+      "ks_p95": 0.8066666666666668,
+      "max_ks_no_spread_high_share_pct": 55.1,
+      "median_ks_high_share_pct": 2.2,
+      "median_ks_mean": 0.15874416352638007,
+      "n_checkpoints": 138,
+      "spearman_ks_vs_next_3h_acc": {
+        "p_value": 0.05381739321981819,
+        "rho": -0.1645242161706585
+      },
+      "spearman_ks_vs_next_3h_logloss": {
+        "p_value": 0.3041205877982545,
+        "rho": 0.08810944844757267
+      },
+      "spearman_median_ks_vs_next_3h_acc": {
+        "p_value": 0.8143653277023415,
+        "rho": -0.020168775215460333
+      },
+      "spread_dominance_pct": 77.5,
+      "top_drifting_features": [
+        {
+          "count": 104,
+          "feature": "spread_bps_mean"
+        },
+        {
+          "count": 16,
+          "feature": "n_updates_sum"
+        },
+        {
+          "count": 8,
+          "feature": "ofi_std"
+        },
+        {
+          "count": 3,
+          "feature": "spread_bps_max"
+        },
+        {
+          "count": 3,
+          "feature": "depth_imb_mean"
+        }
+      ]
+    }
+  }
+}

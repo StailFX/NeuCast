@@ -1,13 +1,11 @@
 # NeuCast
 
 ![tests](https://github.com/StailFX/NeuCast/actions/workflows/tests.yml/badge.svg)
-![backend-tests](https://img.shields.io/badge/backend--tests-970%20passing-brightgreen)
-![frontend-tests](https://img.shields.io/badge/frontend--tests-115%20passing-brightgreen)
-![coverage](https://img.shields.io/badge/coverage-46%25-yellow)
+![backend-tests](https://img.shields.io/badge/backend--tests-1199%20passing-brightgreen)
+![frontend-tests](https://img.shields.io/badge/frontend--tests-136%20passing-brightgreen)
 ![python](https://img.shields.io/badge/python-3.10%20%7C%203.12-blue)
 ![license](https://img.shields.io/badge/license-MIT-lightgrey)
-![status](https://img.shields.io/badge/status-Phase%20D%20%C2%B7%20sim--only-orange)
-![tokyo](https://img.shields.io/badge/HFT%20ingest-Tokyo%20%C2%B7%2019ms%20to%20Binance-purple)
+![status](https://img.shields.io/badge/status-Audited%20G0--G5%20%C2%B7%20sim--only-orange)
 ![monitoring](https://img.shields.io/badge/monitoring-Prom%20%2B%20Grafana%20%2B%20Telegram-blueviolet)
 
 AI-платформа для прогнозирования финансовых активов: дневные горизонты на стекинг-ансамбле и **HFT-минутный directional forecasting на Binance L2** в едином codebase.
@@ -20,17 +18,17 @@ AI-платформа для прогнозирования финансовых
 
 | | **NeuCast Daily** (this README) | **NeuCast High-Frequency** |
 |---|---|---|
-| Data | Yahoo Finance (OHLCV daily/hourly) | Binance Spot WebSocket (L2 + trades, 1-s grid) |
-| Horizon | 1-30 days, multi-step | 1 minute, directional |
-| Model | TCN + CatBoost + XGBoost + LightGBM stack | CatBoost binary classifier on `sign(return_1m)` |
-| Loss | MSE / MAPE | log-loss + bootstrap CI on `dir_acc` |
-| Output | Price forecast with Monte Carlo bands | Long / short signal with maker + taker P&L |
-| Status | Production at [neucast.ru](https://neucast.ru) | **Phase D sim-only · 3 symbols live · [docs/highfreq/](docs/highfreq/README.md)** |
+| Data | Yahoo Finance (OHLCV daily/hourly) | Binance Spot WebSocket (`@depth20@100ms` + `@trade`, 1s grid) + raw BTC diff-depth |
+| Horizon | 1–30 days, multi-step | 1m / 5m / 15m, directional (offline G0–G5 protocol) |
+| Model | TCN + CatBoost + XGBoost + LightGBM stack | LogisticRegression & CatBoost on causal microstructure (+ `cross_asset`, `long_horizon`) |
+| Evaluation | MSE / MAPE / Diebold-Mariano (HLN) | Purged walk-forward (`label_end`), 3-day frozen holdout, circular block-bootstrap CI |
+| Execution / Risk | Forecast with Monte Carlo bands | Sim-only causal execution simulator (250 ms latency, 6 fee tiers) & durable `PaperStateStore` |
+| Status | Production at [neucast.ru](https://neucast.ru) | **Audited G0–G5 · sim-only · [docs/highfreq/](docs/highfreq/README.md)** |
 | Symbols | 200+ tickers (yfinance) | BTCUSDT · ETHUSDT · BNBUSDT |
-| Update cadence | Daily / hourly | 1 row/sec into Postgres, prediction every minute |
-| Test suite | **970 backend + 115 frontend = 1 085 tests · 100% passing** | (inherits root) |
-| Observability | systemd + nginx logs | Prometheus + Grafana + Telegram alerts (5 rules) |
-| Cold storage | none | Yandex S3 (Parquet+snappy, hot-cold pattern, 7-day hot retention) |
+| Update cadence | Daily / hourly | 1 row/sec into Postgres (`highfreq_ofi_1s`), verified offline experiment manifests |
+| Test suite | **1 199 backend + 136 frontend = 1 335 tests · passing** | (inherits root + NC-004..NC-013 suites) |
+| Observability | systemd + nginx logs | Prometheus + Grafana + Telegram alerts |
+| Cold storage | none | Cloud.ru S3 (`neucast-tokyo-archive`, SHA-256 verified receipts) |
 
 The HF module reuses the same Postgres + FastAPI + systemd backbone but
 addresses the wall the daily side hit: OHLCV-only data converges to
@@ -83,7 +81,7 @@ than buried.
 
 * **Latency:** TCP RTT Tokyo ↔ Binance ≈ **19 ms** (median; vs ~250 ms from Finland)
 * **Architecture decisions:** 11 ADRs in [`docs/highfreq/architecture.md`](docs/highfreq/architecture.md)
-* **Test coverage:** 961 tests, every state-machine branch + endpoint pinned
+* **Test coverage:** **1 199 backend + 136 frontend = 1 335 passing tests** (including causality, prefix-invariance, purged splits, immutable bundles, crash-recovery, and G1–G5 protocol verification)
 * **Live UIs:**
     * [`/forecast`](https://neucast.ru/forecast) — public dashboard: prediction cards per symbol, **drift badge** (KS-test severity, T.21), **ensemble strip** (1m+15m blend, T.19), **conformal CI** (split-conformal 90 %, T.17.b), **cumulative P&L curve** (T.17.c), reliability diagram (T.16), feature importance, robustness suite, conditional accuracy
     * [`/grafana`](https://neucast.ru/grafana) — operations dashboard: ingest health, predictor latency, system metrics, paper P&L trends, **drift KS gauge** (T.18.b), **drift-driven retrain decision** (T.22)
