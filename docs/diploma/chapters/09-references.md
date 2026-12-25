@@ -38,3 +38,7 @@
 36. Gretton, A. A Kernel Two-Sample Test [Текст] / A. Gretton, K. M. Borgwardt, M. J. Rasch, B. Schölkopf, A. Smola // Journal of Machine Learning Research. — 2012. — Vol. 13. — P. 723–773.
 37. Binance Spot WebSocket Market Streams API Documentation [Электронный ресурс]. — Binance, 2026. — URL: https://developers.binance.com/docs/binance-spot-api-docs/web-socket-streams (дата обращения: 24.12.2026).
 38. Prometheus Monitoring System and Time Series Database Documentation [Электронный ресурс]. — Cloud Native Computing Foundation, 2026. — URL: https://prometheus.io/docs/ (дата обращения: 24.12.2026).
+39. Gârleanu, N. Dynamic Trading with Predictable Returns and Transaction Costs [Текст] / N. Gârleanu, L. H. Pedersen // The Journal of Finance. — 2013. — Vol. 68, № 6. — P. 2309–2340.
+40. Moskowitz, T. J. Time Series Momentum [Текст] / T. J. Moskowitz, Y. H. Ooi, L. H. Pedersen // Journal of Financial Economics. — 2012. — Vol. 104, № 2. — P. 228–250.
+41. Frazzini, A. Betting Against Beta [Текст] / A. Frazzini, L. H. Pedersen // Journal of Financial Economics. — 2014. — Vol. 111, № 1. — P. 1–25.
+42. Kolm, P. N. Deep Order Flow Imbalance: Extracting Alpha at Multiple Horizons from the Limit Order Book [Текст] / P. N. Kolm, J. Turiel, N. Westray // Mathematical Finance. — 2023. — Vol. 33, № 4. — P. 1044–1081.

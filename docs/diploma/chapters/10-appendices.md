@@ -36,14 +36,16 @@
 | BTCUSDT | exp_1ea8270f1ef4ab7a | 1 061 721 | 121 | G1/G2/G3/G5 PASS, G4 NEG | a00d8cca80ebdd3e | 3b066c20a689101a |
 | ETHUSDT | exp_e2cef1d1d54c387b | 1 061 708 | 103 | G1/G2/G3/G5 PASS, G4 NEG | 4b94a4f60ae12a63 | 5bd383a85286a3a7 |
 | BNBUSDT | exp_e623542ecbfa7409 | 1 061 475 | 99 | G1/G2/G3/G5 PASS, G4 NEG | fdc0243209aa8be7 | 749ace31ce4452e9 |
+| 15-Pair Portfolio (4h) | commercial_15pairs_4h | 6 179 (×15) | 0 | Prefix=0.0, p=0.0095/0.0195 | c922400d071cc61d | commercial_portfolio_15pairs |
 
 **Ключевые команды воспроизведения экспериментов и сборки ВКР:**
 
-1. Backend-тесты (1 199 passed, 1 skipped): `python3 -B -m pytest -p no:cacheprovider -q tests/`
+1. Backend-тесты (1 211 passed, 1 skipped): `python3 -B -m pytest -p no:cacheprovider -q tests/`
 2. Frontend-тесты (33 файла, 136 passed): `cd frontend && npx vitest run`
 3. Оффлайн-прогон G1 — G5 + LaTeX + SHA-256: `python3 -B tools/run_thesis_protocol.py --parquet <parquet> --symbol BTCUSDT --output-dir <out>`
-4. Тест Дибольда-Мариано (HLN): `python3 -B -m tools.diebold_mariano --errors-a <a.npy> --errors-b <b.npy> --horizon 1`
-5. Сборка `Diplom_2026.docx` (ГОСТ / КФУ): `node tools/build_diploma.js`
+4. Аудит 15-парного портфельного движка (`4h`, 3 года): `python3 -B tools/run_portfolio_engine.py --universe <universe.json.gz> --out <report.json>`
+5. Тест Дибольда-Мариано (HLN): `python3 -B -m tools.diebold_mariano --errors-a <a.npy> --errors-b <b.npy> --horizon 1`
+6. Сборка `Diplom_2026.docx` (ГОСТ / КФУ): `node tools/build_diploma.js`
 
 ## Приложение В. Полная сводка результатов на дневном горизонте (27 инструментов)
 

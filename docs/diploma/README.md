@@ -11,10 +11,10 @@
 | Глава 2. Архитектура веб-сервиса (Daily) | `chapters/03-daily-architecture.md` | ✅ Готово | §§2.1–2.6 из курсовой + сопряжение с HFT-узлом |
 | Глава 3. Эксперименты на дневном горизонте | `chapters/04-daily-experiments.md` | ✅ Готово | §§3.1–3.8 + 27 активов + покомпонентный анализ (`robustness_full_27.json`) |
 | Глава 4. Архитектура высокочастотного слайса | `chapters/05-hft-architecture.md` | ✅ Готово | Контракт данных, аудит NC-004..NC-013, Gate G0 production |
-| Глава 5. Эксперименты на 1m / 5m / 15m | `chapters/06-hft-experiments.md` | ✅ Готово | Протокол G1–G5, 4 рисунка 300 DPI, 6 тарифных режимов |
+| Глава 5. Эксперименты на 1m / 5m / 15m и 15-парный портфель | `chapters/06-hft-experiments.md` | ✅ Готово | Протокол G1–G5, 15-парный 4h движок (`CAGR +12.8%/+14.5%`), 5 рисунков 300 DPI |
 | Глава 6. Детекция дрейфа распределений | `chapters/07-drift-detection.md` | ✅ Готово | RQ4 почасовой KS-анализ, `spread_bps` over-alerting, рисунок 5 |
 | Заключение | `chapters/08-conclusion.md` | ✅ Готово | Итоги по 8 задачам, ограничения, перспективы |
-| Список использованных источников | `chapters/09-references.md` | ✅ Готово | 38 источников по ГОСТ 7.1-2003 |
+| Список использованных источников | `chapters/09-references.md` | ✅ Готово | 42 источника по ГОСТ 7.1-2003 |
 | Приложения А–В | `chapters/10-appendices.md` | ✅ Готово | Реестр NC-004..NC-013, SHA-256 манифесты, полная таблица 27 активов |
 
 ## Структура директории
@@ -35,17 +35,20 @@ docs/diploma/
 │   └── 10-appendices.md
 ├── experiments/                       — JSON и LaTeX-таблицы экспериментов
 │   ├── extended_experiments_30.json
+│   ├── robustness_full_27.json
 │   ├── hft_protocol_g1_g5_20261224.json
 │   ├── hft_audited_matrix_20261224.json
 │   ├── hft_audited_tables_20261224.tex
 │   ├── hft_drift_rq4_20261225.json
-│   └── hft_drift_rq4_20261225.tex
-├── figures/                           — 5 графиков 300 DPI PNG для встройки в .docx
+│   ├── hft_drift_rq4_20261225.tex
+│   └── commercial_portfolio_15pairs_20261225.json
+├── figures/                           — 6 графиков 300 DPI PNG для встройки в .docx
 │   ├── fig1_ablation_and_baselines.png
 │   ├── fig2_models_cross_asset_and_holdout.png
 │   ├── fig3_fee_breakeven_and_horizons.png
 │   ├── fig4_causal_equity_curves.png
-│   └── fig5_drift_ks_vs_oos_accuracy.png
+│   ├── fig5_drift_ks_vs_oos_accuracy.png
+│   └── fig6_commercial_portfolio_15pairs.png
 └── Diplom_2026.docx                   — собранный документ ВКР (ГОСТ / КФУ)
 ```
 
