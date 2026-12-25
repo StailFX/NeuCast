@@ -1,64 +1,58 @@
 # Выпускная квалификационная работа (диплом)
 
-Расширение курсовой работы 2026 года в полноценный диплом.
-Подробный план — `docs/coursework/diploma_outline.md`.
+Полный комплект исходников и верифицированных экспериментальных артефактов выпускной квалификационной работы по платформе **NeuCast** (Daily + High-Frequency Binance Spot, аудит NC-004 — NC-013, протокол ворот G0 — G5, исследование дрейфа RQ4).
 
 ## Текущий статус
 
-| глава | статус | объём | основа |
-|-------|--------|-------|--------|
-| Введение | TODO | — | — |
-| Глава 1. Теоретические основы | переиспользует курсовую + расширения | 12-14 стр | `docs/coursework/Курсовая_2026.docx` Гл.1 |
-| Глава 2. Архитектура веб-сервиса (Daily) | переиспользует курсовую | 8-10 стр | курсовая Гл.2 |
-| Глава 3. Эксперименты на дневном горизонте | расширяется до 30+ активов | 6-8 стр | `tools/run_extended_experiments.py` |
-| **Глава 4. HFT-слайс архитектуры** | **в работе** | 8-10 стр | `docs/highfreq/architecture.md` |
-| **Глава 5. Эксперименты на 1m горизонте** | **в работе** | 6-8 стр | `weights/highfreq/*_metrics.json` |
-| **Глава 6. Детекция концептуального дрейфа** | TODO | 6-8 стр | `docs/defence/03-drift-case-study.md` |
-| Заключение | TODO | 2-3 стр | — |
-| Приложения | частично | 10-15 стр | существующий код |
+| Раздел | Файл | Статус | Основа |
+|--------|------|--------|--------|
+| Введение | `chapters/01-introduction.md` | ✅ Готово | Аудированные результаты G0–G5, RQ1–RQ4 |
+| Глава 1. Теоретические основы | `chapters/02-theory.md` | ✅ Готово | §§1.1–1.9 из курсовой + §§1.10–1.11 (LOB, OFI, purged CV, block-bootstrap, drift) |
+| Глава 2. Архитектура веб-сервиса (Daily) | `chapters/03-daily-architecture.md` | ✅ Готово | §§2.1–2.6 из курсовой + сопряжение с HFT-узлом |
+| Глава 3. Эксперименты на дневном горизонте | `chapters/04-daily-experiments.md` | ✅ Готово | §§3.1–3.8 + 27 активов + покомпонентный анализ (`robustness_full_27.json`) |
+| Глава 4. Архитектура высокочастотного слайса | `chapters/05-hft-architecture.md` | ✅ Готово | Контракт данных, аудит NC-004..NC-013, Gate G0 production |
+| Глава 5. Эксперименты на 1m / 5m / 15m | `chapters/06-hft-experiments.md` | ✅ Готово | Протокол G1–G5, 4 рисунка 300 DPI, 6 тарифных режимов |
+| Глава 6. Детекция дрейфа распределений | `chapters/07-drift-detection.md` | ✅ Готово | RQ4 почасовой KS-анализ, `spread_bps` over-alerting, рисунок 5 |
+| Заключение | `chapters/08-conclusion.md` | ✅ Готово | Итоги по 8 задачам, ограничения, перспективы |
+| Список использованных источников | `chapters/09-references.md` | ✅ Готово | 38 источников по ГОСТ 7.1-2003 |
+| Приложения А–В | `chapters/10-appendices.md` | ✅ Готово | Реестр NC-004..NC-013, SHA-256 манифесты, полная таблица 27 активов |
 
 ## Структура директории
 
 ```
 docs/diploma/
-├── README.md                — этот файл
-├── chapters/                — markdown-черновики глав
+├── README.md                          — этот файл
+├── chapters/                          — полные markdown-исходники всех разделов
 │   ├── 01-introduction.md
 │   ├── 02-theory.md
 │   ├── 03-daily-architecture.md
 │   ├── 04-daily-experiments.md
-│   ├── 05-hft-architecture.md          ← начат
-│   ├── 06-hft-experiments.md           ← начат
+│   ├── 05-hft-architecture.md
+│   ├── 06-hft-experiments.md
 │   ├── 07-drift-detection.md
-│   └── 08-conclusion.md
-├── experiments/             — JSON с результатами экспериментов
-│   └── extended_experiments_30.json   (после прогона)
-├── figures/                 — SVG/PNG для встройки
-└── Diplom_2026.docx         — финальный собранный документ (генерируется)
+│   ├── 08-conclusion.md
+│   ├── 09-references.md
+│   └── 10-appendices.md
+├── experiments/                       — JSON и LaTeX-таблицы экспериментов
+│   ├── extended_experiments_30.json
+│   ├── hft_protocol_g1_g5_20261224.json
+│   ├── hft_audited_matrix_20261224.json
+│   ├── hft_audited_tables_20261224.tex
+│   ├── hft_drift_rq4_20261225.json
+│   └── hft_drift_rq4_20261225.tex
+├── figures/                           — 5 графиков 300 DPI PNG для встройки в .docx
+│   ├── fig1_ablation_and_baselines.png
+│   ├── fig2_models_cross_asset_and_holdout.png
+│   ├── fig3_fee_breakeven_and_horizons.png
+│   ├── fig4_causal_equity_curves.png
+│   └── fig5_drift_ks_vs_oos_accuracy.png
+└── Diplom_2026.docx                   — собранный документ ВКР (ГОСТ / КФУ)
 ```
 
-## Workflow
+## Сборка документа
 
-1. Главы пишутся в markdown в `chapters/`
-2. Скрипт `tools/build_diploma.js` собирает их в финальный `.docx`
-3. Эксперименты запускаются через `tools/run_extended_experiments.py`,
-   результаты пушатся в `experiments/`
-4. Диаграммы рендерятся в SVG через matplotlib (`tools/render_diploma_figures.py`)
+```bash
+node tools/build_diploma.js
+```
 
-## Принципиальные отличия от курсовой
-
-- **Объём:** ~60-80 страниц (курсовая — 34)
-- **Эмпирика:** 30+ активов вместо 5; попарное сравнение моделей через
-  тест Дибольда-Мариано
-- **Дополнительные главы:** HFT-слайс (Гл.4-5), drift detection (Гл.6)
-- **Bibliography:** 35-45 источников (курсовая — 22)
-- **Главный методологический вклад:** drift case study + joint training
-
-## Сроки (target)
-
-- Сентябрь–октябрь 2026: расширенные эксперименты, Diebold-Mariano
-- Ноябрь–декабрь 2026: оформление Гл.4 и Гл.5 (HFT)
-- Январь 2027: Гл.6 (drift detection) + online learning
-- Февраль 2027: внутренний review научрука
-- Март–апрель 2027: антиплагиат, исправления, репетиция
-- Май 2027: защита 🎓
+Скрипт читает все 10 разделов из `docs/diploma/chapters/`, встраивает 5 рисунков PNG с сохранением пропорций и формирует `docs/diploma/Diplom_2026.docx` по требованиям КФУ (A4, поля 30/15/20/20 мм, Times New Roman 14 pt, межстрочный интервал 1.5, нумерация снизу по центру).

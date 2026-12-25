@@ -9,19 +9,12 @@
 //   * References per ГОСТ 7.1-2003
 //
 // Workflow:
-//   1. Each chapter is authored as plain markdown in
-//      docs/diploma/chapters/NN-name.md
-//   2. This script parses minimal markdown (paragraphs, ## headings,
-//      ### subheadings, — / 1. lists) into docx-js Paragraphs
-//   3. Title page + table of contents are hand-built (same approach
-//      as build_kursovaya.js)
-//   4. References list is read from a separate JSON to avoid
-//      rebuilding the script on every reference addition
-//
-// This script is deliberately a SKELETON — at this stage it produces
-// only the title page + a hard-coded chapter list pointing at the
-// markdown drafts. The full text-to-docx parser will be filled in
-// closer to thesis submission, when the chapters have stabilised.
+//   1. Each thesis section is authored as markdown in
+//      docs/diploma/chapters/01-introduction.md .. 10-appendices.md
+//   2. This script parses markdown headings (#, ##, ###), inline **bold**,
+//      lists (— / - / * / 1.), pipe tables, and PNG figures into docx-js
+//   3. Title page + table of contents follow KFU «Памятка по оформлению ВКР»
+//   4. Run `node tools/build_diploma.js` to regenerate Diplom_2026.docx
 
 const fs = require('fs');
 const path = require('path');
@@ -31,8 +24,7 @@ const {
   Table, TableRow, TableCell,
   AlignmentType, NumberFormat, PageNumber,
   Footer, HeadingLevel, PageBreak,
-  PositionalTab, PositionalTabAlignment,
-  PositionalTabRelativeTo, PositionalTabLeader,
+  TabStopType, LeaderType,
   BorderStyle, WidthType, ShadingType, VerticalAlign,
 } = docx;
 
@@ -120,19 +112,13 @@ function pTOC(label, page, { indent = 0, bold = false } = {}) {
   return new Paragraph({
     spacing: { ...LINE, before: 0, after: 0 },
     indent: { left: indent },
+    tabStops: [{
+      type: TabStopType.RIGHT,
+      position: 9356,
+      leader: LeaderType.DOT,
+    }],
     children: [
-      new TextRun({ text: label, font: FONT, size: SZ_BODY, bold }),
-      new TextRun({
-        font: FONT, size: SZ_BODY, bold,
-        children: [
-          new PositionalTab({
-            alignment: PositionalTabAlignment.RIGHT,
-            relativeTo: PositionalTabRelativeTo.MARGIN,
-            leader: PositionalTabLeader.DOT,
-          }),
-          page,
-        ],
-      }),
+      new TextRun({ text: `${label}\t${page}`, font: FONT, size: SZ_BODY, bold }),
     ],
   });
 }
@@ -179,20 +165,23 @@ function makeMarkdownTable(headerCells, dataRows) {
 
   const border = { style: BorderStyle.SINGLE, size: 4, color: '000000' };
   const borders = { top: border, bottom: border, left: border, right: border };
+  const cellFontSize = nCols >= 7 ? 20 : 24; // 10pt for wide tables, 12pt otherwise
 
   function makeCell(text, opts = {}) {
+    const cleaned = text.replace(/`([^`]+)`/g, '$1');
+    const isBold = !!opts.bold || /^\*\*.*\*\*$/.test(cleaned.trim());
     return new TableCell({
       borders,
       width: { size: opts.width, type: WidthType.DXA },
-      margins: { top: 60, bottom: 60, left: 80, right: 80 },
+      margins: { top: 60, bottom: 60, left: 70, right: 70 },
       verticalAlign: VerticalAlign.CENTER,
       children: [new Paragraph({
         alignment: opts.bold ? AlignmentType.CENTER : AlignmentType.LEFT,
         spacing: { ...LINE_SINGLE, before: 0, after: 0 },
         children: [new TextRun({
-          text: text.replace(/\*\*/g, ''),
-          font: FONT, size: 24,  // 12pt for tables
-          bold: !!opts.bold || /^\*\*.*\*\*$/.test(text),
+          text: cleaned.replace(/\*\*/g, ''),
+          font: FONT, size: cellFontSize,
+          bold: isBold,
         })],
       })],
     });
@@ -201,12 +190,14 @@ function makeMarkdownTable(headerCells, dataRows) {
   const rows = [];
   rows.push(new TableRow({
     tableHeader: true,
+    cantSplit: true,
     children: headerCells.map((c, i) =>
       makeCell(c.trim(), { width: widths[i], bold: true }),
     ),
   }));
   for (const row of dataRows) {
     rows.push(new TableRow({
+      cantSplit: true,
       children: row.map((c, i) => makeCell(c.trim(), { width: widths[i] })),
     }));
   }
@@ -222,6 +213,7 @@ function parseChapterMarkdown(md, chapterDir) {
   const lines = md.split('\n');
   const paras = [];
   let buffer = [];
+  let pendingList = null;     // { prefix, hanging, parts: [] }
   let inCode = false;
   let tableHeader = null;     // array of header cell strings
   let tableSeparator = false; // true when we've consumed the |---| line
@@ -233,6 +225,20 @@ function parseChapterMarkdown(md, chapterDir) {
     buffer = [];
     if (!text) return;
     paras.push(pBody(text));
+  }
+
+  function flushList() {
+    if (pendingList == null) return;
+    const text = pendingList.parts.join(' ').trim();
+    const { prefix, hanging } = pendingList;
+    pendingList = null;
+    if (!text) return;
+    paras.push(new Paragraph({
+      spacing: { ...LINE, before: 0, after: 0 },
+      indent: { left: INDENT, hanging },
+      alignment: AlignmentType.JUSTIFIED,
+      children: parseInlineRuns(prefix + text, { size: SZ_BODY }),
+    }));
   }
 
   function flushTable() {
@@ -256,15 +262,25 @@ function parseChapterMarkdown(md, chapterDir) {
     // Code fences — skip until closed (we don't render code in body)
     if (line.startsWith('```')) {
       flushBuffer();
+      flushList();
       flushTable();
       inCode = !inCode;
       continue;
     }
     if (inCode) continue;
 
+    // Horizontal rule (---) — skip visual markdown divider
+    if (/^-{3,}$/.test(line)) {
+      flushBuffer();
+      flushList();
+      flushTable();
+      continue;
+    }
+
     // Markdown pipe-table: lines start and end with '|'.
     if (line.startsWith('|') && line.endsWith('|') && line.length >= 3) {
       flushBuffer();
+      flushList();
       const cells = line.slice(1, -1).split('|');
       // Detect separator row like |---|---|
       const isSeparator = cells.every(c => /^[\s:]*-+[\s:]*$/.test(c));
@@ -281,9 +297,10 @@ function parseChapterMarkdown(md, chapterDir) {
       flushTable();
     }
 
-    // Blank line → paragraph break
+    // Blank line → paragraph / list break
     if (!line) {
       flushBuffer();
+      flushList();
       continue;
     }
 
@@ -291,6 +308,7 @@ function parseChapterMarkdown(md, chapterDir) {
     const imgMatch = line.match(/^!\[([^\]]*)\]\(([^)]+)\)$/);
     if (imgMatch) {
       flushBuffer();
+      flushList();
       flushTable();
       paras.push(...makeFigureParagraphs(imgMatch[1], imgMatch[2], chapterDir));
       continue;
@@ -299,32 +317,40 @@ function parseChapterMarkdown(md, chapterDir) {
     // Chapter-level # Heading (H1) → centered uppercase with page break
     if (line.startsWith('# ')) {
       flushBuffer();
+      flushList();
       flushTable();
-      paras.push(pStructural(line.slice(2).toUpperCase()));
+      const h1 = line.slice(2).replace(/`([^`]+)`/g, '$1').replace(/\*\*/g, '');
+      paras.push(pStructural(h1.toUpperCase()));
       continue;
     }
 
     // Headings
     if (line.startsWith('## ')) {
       flushBuffer();
+      flushList();
       flushTable();
+      const title = line.slice(3).replace(/`([^`]+)`/g, '$1').replace(/\*\*/g, '');
+      const breakAppendix = /^Приложение\s+[БВГДЕ]/u.test(title);
       paras.push(new Paragraph({
-        spacing: { ...LINE, before: 280, after: 140 },
+        spacing: { ...LINE, before: breakAppendix ? 0 : 280, after: 140 },
         alignment: AlignmentType.CENTER,
+        pageBreakBefore: breakAppendix,
         children: [
-          new TextRun({ text: line.slice(3), font: FONT, size: SZ_BODY, bold: true }),
+          new TextRun({ text: title, font: FONT, size: SZ_BODY, bold: true }),
         ],
       }));
       continue;
     }
     if (line.startsWith('### ')) {
       flushBuffer();
+      flushList();
       flushTable();
+      const title = line.slice(4).replace(/`([^`]+)`/g, '$1').replace(/\*\*/g, '');
       paras.push(new Paragraph({
         spacing: { ...LINE, before: 240, after: 120 },
         indent: { firstLine: INDENT },
         children: [
-          new TextRun({ text: line.slice(4), font: FONT, size: SZ_BODY, bold: true }),
+          new TextRun({ text: title, font: FONT, size: SZ_BODY, bold: true }),
         ],
       }));
       continue;
@@ -333,13 +359,8 @@ function parseChapterMarkdown(md, chapterDir) {
     // Dash / hyphen list
     if (line.startsWith('— ') || line.startsWith('- ') || line.startsWith('* ')) {
       flushBuffer();
-      const item = line.slice(2);
-      paras.push(new Paragraph({
-        spacing: { ...LINE, before: 0, after: 0 },
-        indent: { left: INDENT, hanging: 284 },
-        alignment: AlignmentType.JUSTIFIED,
-        children: parseInlineRuns('— ' + item, { size: SZ_BODY }),
-      }));
+      flushList();
+      pendingList = { prefix: '— ', hanging: 284, parts: [line.slice(2)] };
       continue;
     }
 
@@ -347,20 +368,22 @@ function parseChapterMarkdown(md, chapterDir) {
     const numMatch = line.match(/^(\d+)\.\s+(.*)/);
     if (numMatch) {
       flushBuffer();
-      const idx = numMatch[1];
-      const item = numMatch[2];
-      paras.push(new Paragraph({
-        spacing: { ...LINE, before: 0, after: 0 },
-        indent: { left: INDENT, hanging: 360 },
-        alignment: AlignmentType.JUSTIFIED,
-        children: parseInlineRuns(`${idx}. ${item}`, { size: SZ_BODY }),
-      }));
+      flushList();
+      pendingList = { prefix: `${numMatch[1]}. `, hanging: 360, parts: [numMatch[2]] };
       continue;
     }
 
     // Strip leading "> ..." quote marker (used for editorial notes)
     if (line.startsWith('> ')) {
+      flushBuffer();
+      flushList();
       // Skip — these are draft annotations, not part of the thesis
+      continue;
+    }
+
+    // Continuation of multi-line list item
+    if (pendingList != null) {
+      pendingList.parts.push(line);
       continue;
     }
 
@@ -368,6 +391,7 @@ function parseChapterMarkdown(md, chapterDir) {
     buffer.push(line);
   }
   flushBuffer();
+  flushList();
   flushTable();
   return paras;
 }
@@ -462,30 +486,31 @@ const titlePage = [
 
 const body = [];
 
-// Table of contents (page numbers placeholder — refined when content stabilises)
+// Table of contents (exact page numbers verified via LibreOffice Writer PDF export)
 body.push(pStructural('ОГЛАВЛЕНИЕ', { firstSection: true }));
-body.push(pTOC('ВВЕДЕНИЕ', '4'));
-body.push(pTOC('ГЛАВА 1. ТЕОРЕТИЧЕСКИЕ ОСНОВЫ', '8'));
-body.push(pTOC('ГЛАВА 2. АРХИТЕКТУРА ВЕБ-СЕРВИСА (ДНЕВНОЙ ГОРИЗОНТ)', '22'));
-body.push(pTOC('ГЛАВА 3. ЭКСПЕРИМЕНТЫ НА ДНЕВНОМ ГОРИЗОНТЕ', '32'));
-body.push(pTOC('ГЛАВА 4. АРХИТЕКТУРА ВЫСОКОЧАСТОТНОГО СЛАЙСА', '40'));
-body.push(pTOC('ГЛАВА 5. ЭКСПЕРИМЕНТЫ НА 1-МИНУТНОМ ГОРИЗОНТЕ', '50'));
-body.push(pTOC('ГЛАВА 6. ДЕТЕКЦИЯ КОНЦЕПТУАЛЬНОГО ДРЕЙФА', '58'));
-body.push(pTOC('ЗАКЛЮЧЕНИЕ', '66'));
-body.push(pTOC('СПИСОК ИСПОЛЬЗОВАННЫХ ИСТОЧНИКОВ', '69'));
-body.push(pTOC('ПРИЛОЖЕНИЯ', '72'));
+body.push(pTOC('ВВЕДЕНИЕ', '3'));
+body.push(pTOC('ГЛАВА 1. ТЕОРЕТИЧЕСКИЕ ОСНОВЫ ПРОГНОЗИРОВАНИЯ', '9'));
+body.push(pTOC('ГЛАВА 2. АРХИТЕКТУРА ВЕБ-СЕРВИСА (ДНЕВНОЙ ГОРИЗОНТ)', '24'));
+body.push(pTOC('ГЛАВА 3. РЕАЛИЗАЦИЯ И ЭКСПЕРИМЕНТЫ НА ДНЕВНОМ ГОРИЗОНТЕ', '30'));
+body.push(pTOC('ГЛАВА 4. АРХИТЕКТУРА ВЫСОКОЧАСТОТНОГО СЛАЙСА', '41'));
+body.push(pTOC('ГЛАВА 5. ЭМПИРИЧЕСКОЕ ИССЛЕДОВАНИЕ ВЫСОКОЧАСТОТНОГО СЛАЙСА', '47'));
+body.push(pTOC('ГЛАВА 6. ДЕТЕКЦИЯ ДРЕЙФА РАСПРЕДЕЛЕНИЙ И АДАПТИВНОЕ УПРАВЛЕНИЕ', '56'));
+body.push(pTOC('ЗАКЛЮЧЕНИЕ', '62'));
+body.push(pTOC('СПИСОК ИСПОЛЬЗОВАННЫХ ИСТОЧНИКОВ', '67'));
+body.push(pTOC('ПРИЛОЖЕНИЯ', '71'));
 
-// Chapter content from markdown drafts
+// Complete thesis chapters in KFU order
 const chapters = [
   '01-introduction.md',
-  // Theory + Daily-architecture will be ported from Курсовая
-  // closer to submission; for now just include the experiments
-  // chapter (which has the new extended-experiment data).
+  '02-theory.md',
+  '03-daily-architecture.md',
   '04-daily-experiments.md',
   '05-hft-architecture.md',
   '06-hft-experiments.md',
   '07-drift-detection.md',
   '08-conclusion.md',
+  '09-references.md',
+  '10-appendices.md',
 ];
 
 for (const ch of chapters) {
