@@ -10,7 +10,7 @@ Group=stailfx
 WorkingDirectory=/opt/neucast
 EnvironmentFile=/etc/neucast/env
 Environment=PYTHONPATH=/opt/neucast
-ExecStart=/opt/neucast/venv/bin/python -B -m app.highfreq.oi_crowding_collector --limit 2
+ExecStart=/opt/neucast/venv/bin/python -B -m app.highfreq.oi_crowding_collector --limit 4 --prom-out /var/lib/node_exporter/textfile_collector/neucast_oi_collector.prom
 MemoryMax=256M
 Nice=12
 NoNewPrivileges=true

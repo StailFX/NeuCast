@@ -2,7 +2,7 @@
 Description=Run NeuCast 47-Pair 15m Open Interest & Crowding Collector every 15 minutes
 
 [Timer]
-OnCalendar=*:01,16,31,46:20
+OnCalendar=*:03,18,33,48:30
 Persistent=true
 AccuracySec=10s
 

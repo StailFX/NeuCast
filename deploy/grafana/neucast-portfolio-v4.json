@@ -1,0 +1,292 @@
+{
+  "uid": "neucast-portfolio-v4",
+  "title": "NeuCast Portfolio V4 & 6-Month Autopilot (47p + Futures + OI + S3)",
+  "tags": ["neucast", "portfolio", "v4", "futures", "s3", "autopilot"],
+  "timezone": "utc",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "1m",
+  "time": { "from": "now-7d", "to": "now" },
+  "panels": [
+    {
+      "type": "row",
+      "id": 100,
+      "title": "Portfolio V4 Forward Track Record (47 Liquid Pairs, Vol-Capped Beta-Neutral, SIM-ONLY)",
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 0 }
+    },
+    {
+      "id": 1,
+      "type": "stat",
+      "title": "Equity — VIP Maker (2/4 bp)",
+      "gridPos": { "h": 4, "w": 4, "x": 0, "y": 1 },
+      "datasource": { "type": "prometheus", "uid": "prom-tokyo" },
+      "fieldConfig": { "defaults": { "unit": "currencyUSD", "decimals": 2 } },
+      "targets": [{ "expr": "neucast_portfolio_equity_usd{tier=\"vip_maker_2bp\"}", "refId": "A" }]
+    },
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "Equity — Retail Taker (5/12.5 bp)",
+      "gridPos": { "h": 4, "w": 4, "x": 4, "y": 1 },
+      "datasource": { "type": "prometheus", "uid": "prom-tokyo" },
+      "fieldConfig": { "defaults": { "unit": "currencyUSD", "decimals": 2 } },
+      "targets": [{ "expr": "neucast_portfolio_equity_usd{tier=\"retail_taker_5bp\"}", "refId": "A" }]
+    },
+    {
+      "id": 3,
+      "type": "stat",
+      "title": "Cum Funding Harvested",
+      "gridPos": { "h": 4, "w": 4, "x": 8, "y": 1 },
+      "datasource": { "type": "prometheus", "uid": "prom-tokyo" },
+      "fieldConfig": { "defaults": { "unit": "percent", "decimals": 4 } },
+      "targets": [{ "expr": "neucast_portfolio_cum_funding_pnl_pct", "refId": "A" }]
+    },
+    {
+      "id": 4,
+      "type": "stat",
+      "title": "Active Carry Coins",
+      "gridPos": { "h": 4, "w": 4, "x": 12, "y": 1 },
+      "datasource": { "type": "prometheus", "uid": "prom-tokyo" },
+      "fieldConfig": { "defaults": { "unit": "short", "decimals": 0 } },
+      "targets": [{ "expr": "neucast_portfolio_active_carry_coins", "refId": "A" }]
+    },
+    {
+      "id": 5,
+      "type": "stat",
+      "title": "Gross Perp Leverage",
+      "gridPos": { "h": 4, "w": 4, "x": 16, "y": 1 },
+      "datasource": { "type": "prometheus", "uid": "prom-tokyo" },
+      "fieldConfig": { "defaults": { "unit": "short", "decimals": 2 } },
+      "targets": [{ "expr": "neucast_portfolio_gross_perp_leverage", "refId": "A" }]
+    },
+    {
+      "id": 6,
+      "type": "stat",
+      "title": "Net BTC-Beta Exposure",
+      "gridPos": { "h": 4, "w": 4, "x": 20, "y": 1 },
+      "datasource": { "type": "prometheus", "uid": "prom-tokyo" },
+      "fieldConfig": { "defaults": { "unit": "short", "decimals": 3 } },
+      "targets": [{ "expr": "neucast_portfolio_net_market_beta", "refId": "A" }]
+    },
+    {
+      "id": 7,
+      "type": "timeseries",
+      "title": "Forward Paper Equity Curve (USD)",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 5 },
+      "datasource": { "type": "prometheus", "uid": "prom-tokyo" },
+      "fieldConfig": { "defaults": { "unit": "currencyUSD", "decimals": 2 } },
+      "targets": [
+        { "expr": "neucast_portfolio_equity_usd{tier=\"vip_maker_2bp\"}", "legendFormat": "VIP Maker (2/4 bp)", "refId": "A" },
+        { "expr": "neucast_portfolio_equity_usd{tier=\"retail_taker_5bp\"}", "legendFormat": "Retail Taker (5/12.5 bp)", "refId": "B" }
+      ]
+    },
+    {
+      "id": 8,
+      "type": "timeseries",
+      "title": "Cumulative Gross PnL vs Funding Yield vs Fees (%)",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 5 },
+      "datasource": { "type": "prometheus", "uid": "prom-tokyo" },
+      "fieldConfig": { "defaults": { "unit": "percent", "decimals": 3 } },
+      "targets": [
+        { "expr": "neucast_portfolio_cum_gross_pnl_pct", "legendFormat": "Gross PnL %", "refId": "A" },
+        { "expr": "neucast_portfolio_cum_funding_pnl_pct", "legendFormat": "8h Funding Harvested %", "refId": "B" },
+        { "expr": "neucast_portfolio_cum_fees_pct{tier=\"vip_maker_2bp\"}", "legendFormat": "VIP Maker Fees %", "refId": "C" },
+        { "expr": "neucast_portfolio_cum_fees_pct{tier=\"retail_taker_5bp\"}", "legendFormat": "Retail Taker Fees %", "refId": "D" }
+      ]
+    },
+    {
+      "id": 9,
+      "type": "timeseries",
+      "title": "Leverage, Spot Carry & Net BTC-Beta Over Time",
+      "gridPos": { "h": 7, "w": 12, "x": 0, "y": 13 },
+      "datasource": { "type": "prometheus", "uid": "prom-tokyo" },
+      "targets": [
+        { "expr": "neucast_portfolio_gross_perp_leverage", "legendFormat": "Perp Gross Lev", "refId": "A" },
+        { "expr": "neucast_portfolio_gross_spot_exposure", "legendFormat": "Spot Carry Exposure", "refId": "B" },
+        { "expr": "neucast_portfolio_net_market_beta", "legendFormat": "Net BTC Beta", "refId": "C" }
+      ]
+    },
+    {
+      "id": 10,
+      "type": "timeseries",
+      "title": "Maximum Realized Drawdown (%)",
+      "gridPos": { "h": 7, "w": 12, "x": 12, "y": 13 },
+      "datasource": { "type": "prometheus", "uid": "prom-tokyo" },
+      "fieldConfig": { "defaults": { "unit": "percent", "decimals": 2 } },
+      "targets": [
+        { "expr": "neucast_portfolio_max_drawdown_pct{tier=\"vip_maker_2bp\"}", "legendFormat": "VIP Maker MaxDD", "refId": "A" },
+        { "expr": "neucast_portfolio_max_drawdown_pct{tier=\"retail_taker_5bp\"}", "legendFormat": "Retail Taker MaxDD", "refId": "B" }
+      ]
+    },
+    {
+      "type": "row",
+      "id": 200,
+      "title": "1s USDM Perpetual Futures + Spot Microstructure & 47-Pair Open Interest",
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 20 }
+    },
+    {
+      "id": 11,
+      "type": "stat",
+      "title": "BTC Perp Mark Price",
+      "gridPos": { "h": 4, "w": 6, "x": 0, "y": 21 },
+      "datasource": { "type": "prometheus", "uid": "prom-tokyo" },
+      "fieldConfig": { "defaults": { "unit": "currencyUSD", "decimals": 2 } },
+      "targets": [{ "expr": "neucast_hf_futures_mark_price{symbol=\"BTCUSDT\"}", "refId": "A" }]
+    },
+    {
+      "id": 12,
+      "type": "stat",
+      "title": "BTC 8h Funding Rate (bps)",
+      "gridPos": { "h": 4, "w": 6, "x": 6, "y": 21 },
+      "datasource": { "type": "prometheus", "uid": "prom-tokyo" },
+      "fieldConfig": { "defaults": { "unit": "short", "decimals": 2 } },
+      "targets": [{ "expr": "neucast_hf_futures_funding_rate{symbol=\"BTCUSDT\"} * 10000", "refId": "A" }]
+    },
+    {
+      "id": 13,
+      "type": "stat",
+      "title": "47-Pair Aggregate Open Interest",
+      "gridPos": { "h": 4, "w": 6, "x": 12, "y": 21 },
+      "datasource": { "type": "prometheus", "uid": "prom-tokyo" },
+      "fieldConfig": { "defaults": { "unit": "currencyUSD", "decimals": 0 } },
+      "targets": [{ "expr": "neucast_oi_total_usd", "refId": "A" }]
+    },
+    {
+      "id": 14,
+      "type": "stat",
+      "title": "Settled OI Missing Taker (24h)",
+      "gridPos": { "h": 4, "w": 6, "x": 18, "y": 21 },
+      "datasource": { "type": "prometheus", "uid": "prom-tokyo" },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "yellow", "value": 1 },
+              { "color": "red", "value": 10 }
+            ]
+          }
+        }
+      },
+      "targets": [{ "expr": "neucast_oi_settled_null_taker_24h", "refId": "A" }]
+    },
+    {
+      "id": 15,
+      "type": "timeseries",
+      "title": "1s OFI Rows Written / sec (Spot vs USDM Futures)",
+      "gridPos": { "h": 7, "w": 12, "x": 0, "y": 25 },
+      "datasource": { "type": "prometheus", "uid": "prom-tokyo" },
+      "targets": [
+        { "expr": "rate(neucast_hf_ofi_rows_written_total[1m])", "legendFormat": "Spot {{symbol}}", "refId": "A" },
+        { "expr": "rate(neucast_hf_futures_ofi_rows_written_total[1m])", "legendFormat": "Futures {{symbol}}", "refId": "B" }
+      ]
+    },
+    {
+      "id": 16,
+      "type": "timeseries",
+      "title": "Live USDM 8h Funding Rate (bps / 8h)",
+      "gridPos": { "h": 7, "w": 12, "x": 12, "y": 25 },
+      "datasource": { "type": "prometheus", "uid": "prom-tokyo" },
+      "targets": [
+        { "expr": "neucast_hf_futures_funding_rate * 10000", "legendFormat": "{{symbol}} (bps/8h)", "refId": "A" }
+      ]
+    },
+    {
+      "type": "row",
+      "id": 300,
+      "title": "Cloud.ru S3 Parquet Archiver, PostgreSQL Footprint & 6-Month Autopilot Health",
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 32 }
+    },
+    {
+      "id": 17,
+      "type": "stat",
+      "title": "PostgreSQL DB Size (MiB)",
+      "gridPos": { "h": 4, "w": 4, "x": 0, "y": 33 },
+      "datasource": { "type": "prometheus", "uid": "prom-tokyo" },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "mbytes",
+          "decimals": 1,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "yellow", "value": 3000 },
+              { "color": "red", "value": 5000 }
+            ]
+          }
+        }
+      },
+      "targets": [{ "expr": "neucast_s3_retention_pg_database_size_mb", "refId": "A" }]
+    },
+    {
+      "id": 18,
+      "type": "stat",
+      "title": "15m OI Rows Mirrored to S3",
+      "gridPos": { "h": 4, "w": 4, "x": 4, "y": 33 },
+      "datasource": { "type": "prometheus", "uid": "prom-tokyo" },
+      "fieldConfig": { "defaults": { "unit": "short", "decimals": 0 } },
+      "targets": [{ "expr": "neucast_s3_retention_oi_mirrored_rows", "refId": "A" }]
+    },
+    {
+      "id": 19,
+      "type": "stat",
+      "title": "4h Bars Processed",
+      "gridPos": { "h": 4, "w": 4, "x": 8, "y": 33 },
+      "datasource": { "type": "prometheus", "uid": "prom-tokyo" },
+      "targets": [{ "expr": "neucast_portfolio_bars_processed_total", "refId": "A" }]
+    },
+    {
+      "id": 20,
+      "type": "stat",
+      "title": "Time Since Last 4h Bar",
+      "gridPos": { "h": 4, "w": 4, "x": 12, "y": 33 },
+      "datasource": { "type": "prometheus", "uid": "prom-tokyo" },
+      "fieldConfig": { "defaults": { "unit": "s" } },
+      "targets": [{ "expr": "time() - neucast_portfolio_last_bar_timestamp_seconds", "refId": "A" }]
+    },
+    {
+      "id": 21,
+      "type": "stat",
+      "title": "Time Since Last 15m OI Sync",
+      "gridPos": { "h": 4, "w": 4, "x": 16, "y": 33 },
+      "datasource": { "type": "prometheus", "uid": "prom-tokyo" },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "yellow", "value": 1200 },
+              { "color": "red", "value": 2700 }
+            ]
+          }
+        }
+      },
+      "targets": [{ "expr": "time() - neucast_oi_last_success_timestamp_seconds", "refId": "A" }]
+    },
+    {
+      "id": 22,
+      "type": "stat",
+      "title": "Raw L2 Issue Sessions (1h)",
+      "gridPos": { "h": 4, "w": 4, "x": 20, "y": 33 },
+      "datasource": { "type": "prometheus", "uid": "prom-tokyo" },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "red", "value": 1 }
+            ]
+          }
+        }
+      },
+      "targets": [{ "expr": "neucast_quality_raw_issue_sessions", "refId": "A" }]
+    }
+  ]
+}

@@ -1,0 +1,214 @@
+{
+  "title": "NeuCast HF · Spot & USDM Futures Ingest Overview",
+  "uid": "hf-overview",
+  "tags": ["neucast", "hft", "spot", "futures"],
+  "timezone": "utc",
+  "schemaVersion": 39,
+  "refresh": "15s",
+  "time": { "from": "now-1h", "to": "now" },
+  "panels": [
+    {
+      "type": "row",
+      "id": 100,
+      "title": "Spot L2 + 1s OFI Ingest Pipeline (:9101)",
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 0 }
+    },
+    {
+      "type": "stat",
+      "id": 1,
+      "title": "Spot WS frames / sec",
+      "gridPos": { "h": 5, "w": 6, "x": 0, "y": 1 },
+      "datasource": { "type": "prometheus", "uid": "prom-tokyo" },
+      "targets": [{ "expr": "rate(neucast_hf_ws_frames_total[1m])", "legendFormat": "frames/s" }],
+      "options": { "colorMode": "value", "graphMode": "area" },
+      "fieldConfig": { "defaults": { "unit": "ops", "decimals": 0 } }
+    },
+    {
+      "type": "stat",
+      "id": 2,
+      "title": "Spot WS reconnects (1h)",
+      "gridPos": { "h": 5, "w": 6, "x": 6, "y": 1 },
+      "datasource": { "type": "prometheus", "uid": "prom-tokyo" },
+      "targets": [{ "expr": "increase(neucast_hf_ws_reconnects_total[1h])", "legendFormat": "reconnects" }],
+      "options": { "colorMode": "value" },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "yellow", "value": 1 },
+              { "color": "red", "value": 5 }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "type": "timeseries",
+      "id": 3,
+      "title": "Spot OFI 1s rows written / sec by symbol",
+      "gridPos": { "h": 7, "w": 12, "x": 12, "y": 1 },
+      "datasource": { "type": "prometheus", "uid": "prom-tokyo" },
+      "targets": [{ "expr": "rate(neucast_hf_ofi_rows_written_total[1m])", "legendFormat": "{{symbol}}" }]
+    },
+    {
+      "type": "timeseries",
+      "id": 4,
+      "title": "Spot L2 snapshots written / sec by symbol",
+      "gridPos": { "h": 7, "w": 12, "x": 0, "y": 6 },
+      "datasource": { "type": "prometheus", "uid": "prom-tokyo" },
+      "targets": [{ "expr": "rate(neucast_hf_l2_snapshots_written_total[1m])", "legendFormat": "{{symbol}}" }]
+    },
+    {
+      "type": "timeseries",
+      "id": 5,
+      "title": "Spot snapshots dispatched / sec by symbol",
+      "gridPos": { "h": 7, "w": 12, "x": 12, "y": 8 },
+      "datasource": { "type": "prometheus", "uid": "prom-tokyo" },
+      "targets": [{ "expr": "rate(neucast_hf_snapshots_dispatched_total[1m])", "legendFormat": "{{symbol}}" }]
+    },
+    {
+      "type": "row",
+      "id": 200,
+      "title": "USDM Perpetual Futures L2 + Mark/Funding 1s Ingest Pipeline (:9092)",
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 15 }
+    },
+    {
+      "type": "stat",
+      "id": 6,
+      "title": "Futures WS frames / sec",
+      "gridPos": { "h": 5, "w": 6, "x": 0, "y": 16 },
+      "datasource": { "type": "prometheus", "uid": "prom-tokyo" },
+      "targets": [{ "expr": "rate(neucast_hf_futures_ws_frames_total[1m])", "legendFormat": "frames/s" }],
+      "options": { "colorMode": "value", "graphMode": "area" },
+      "fieldConfig": { "defaults": { "unit": "ops", "decimals": 0 } }
+    },
+    {
+      "type": "stat",
+      "id": 7,
+      "title": "Futures WS reconnects (1h)",
+      "gridPos": { "h": 5, "w": 6, "x": 6, "y": 16 },
+      "datasource": { "type": "prometheus", "uid": "prom-tokyo" },
+      "targets": [{ "expr": "increase(neucast_hf_futures_ws_reconnects_total[1h])", "legendFormat": "reconnects" }],
+      "options": { "colorMode": "value" },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "yellow", "value": 1 },
+              { "color": "red", "value": 5 }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "type": "timeseries",
+      "id": 8,
+      "title": "Futures OFI 1s rows written / sec by symbol",
+      "gridPos": { "h": 7, "w": 12, "x": 12, "y": 16 },
+      "datasource": { "type": "prometheus", "uid": "prom-tokyo" },
+      "targets": [{ "expr": "rate(neucast_hf_futures_ofi_rows_written_total[1m])", "legendFormat": "{{symbol}}" }]
+    },
+    {
+      "type": "timeseries",
+      "id": 9,
+      "title": "Futures Mark Price (USD)",
+      "gridPos": { "h": 7, "w": 12, "x": 0, "y": 21 },
+      "datasource": { "type": "prometheus", "uid": "prom-tokyo" },
+      "fieldConfig": { "defaults": { "unit": "currencyUSD", "decimals": 2 } },
+      "targets": [{ "expr": "neucast_hf_futures_mark_price", "legendFormat": "{{symbol}}" }]
+    },
+    {
+      "type": "timeseries",
+      "id": 10,
+      "title": "Futures 8h Funding Rate (bps / 8h)",
+      "gridPos": { "h": 7, "w": 12, "x": 12, "y": 23 },
+      "datasource": { "type": "prometheus", "uid": "prom-tokyo" },
+      "targets": [{ "expr": "neucast_hf_futures_funding_rate * 10000", "legendFormat": "{{symbol}} (bps/8h)" }]
+    },
+    {
+      "type": "row",
+      "id": 400,
+      "title": "Tokyo System Footprint (node_exporter)",
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 30 }
+    },
+    {
+      "type": "stat",
+      "id": 15,
+      "title": "RAM used",
+      "gridPos": { "h": 5, "w": 4, "x": 0, "y": 31 },
+      "datasource": { "type": "prometheus", "uid": "prom-tokyo" },
+      "targets": [{ "expr": "(node_memory_MemTotal_bytes - node_memory_MemAvailable_bytes) / node_memory_MemTotal_bytes" }],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "yellow", "value": 0.75 },
+              { "color": "red", "value": 0.90 }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "type": "stat",
+      "id": 18,
+      "title": "Swap used",
+      "gridPos": { "h": 5, "w": 4, "x": 4, "y": 31 },
+      "datasource": { "type": "prometheus", "uid": "prom-tokyo" },
+      "targets": [{ "expr": "(node_memory_SwapTotal_bytes - node_memory_SwapFree_bytes) / clamp_min(node_memory_SwapTotal_bytes, 1)" }],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "yellow", "value": 0.50 },
+              { "color": "red", "value": 0.80 }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "type": "stat",
+      "id": 16,
+      "title": "Disk used (root)",
+      "gridPos": { "h": 5, "w": 4, "x": 8, "y": 31 },
+      "datasource": { "type": "prometheus", "uid": "prom-tokyo" },
+      "targets": [{ "expr": "1 - (node_filesystem_avail_bytes{mountpoint=\"/\"} / node_filesystem_size_bytes{mountpoint=\"/\"})" }],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "yellow", "value": 0.70 },
+              { "color": "red", "value": 0.85 }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "type": "timeseries",
+      "id": 17,
+      "title": "CPU usage % (1m avg)",
+      "gridPos": { "h": 7, "w": 12, "x": 12, "y": 31 },
+      "datasource": { "type": "prometheus", "uid": "prom-tokyo" },
+      "targets": [{ "expr": "1 - rate(node_cpu_seconds_total{mode=\"idle\"}[1m])", "legendFormat": "CPU {{cpu}}" }],
+      "fieldConfig": { "defaults": { "unit": "percentunit" } }
+    }
+  ]
+}

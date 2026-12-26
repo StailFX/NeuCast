@@ -373,6 +373,54 @@ async def run_s3_retention_and_backup(
     return summary
 
 
+def format_s3_retention_prometheus_metrics(
+    summary: dict[str, Any],
+    *,
+    now_epoch_sec: int | None = None,
+) -> str:
+    ts_sec = int(now_epoch_sec if now_epoch_sec is not None else datetime.now(timezone.utc).timestamp())
+    pg_mb = float(summary.get("pg_database_size_mb") or 0.0)
+    oi_rows = int((summary.get("offsite_mirrors") or {}).get("oi_rows_backed_up") or 0)
+    lines = [
+        "# HELP neucast_s3_retention_pg_database_size_mb Current PostgreSQL database size in MiB after S3 retention",
+        "# TYPE neucast_s3_retention_pg_database_size_mb gauge",
+        f"neucast_s3_retention_pg_database_size_mb {pg_mb:.1f}",
+        "# HELP neucast_s3_retention_oi_mirrored_rows Total 15m OI rows mirrored to Cloud.ru S3 Parquet",
+        "# TYPE neucast_s3_retention_oi_mirrored_rows gauge",
+        f"neucast_s3_retention_oi_mirrored_rows {oi_rows}",
+        "# HELP neucast_s3_retention_rows_deleted_last_run PostgreSQL rows pruned after verified S3 Parquet archive",
+        "# TYPE neucast_s3_retention_rows_deleted_last_run gauge",
+    ]
+    for tbl_key in ("spot_ofi_1s", "futures_ofi_1s", "l2_snapshots"):
+        deleted = int((summary.get(tbl_key) or {}).get("rows_deleted") or 0)
+        lines.append(f'neucast_s3_retention_rows_deleted_last_run{{table="{tbl_key}"}} {deleted}')
+    lines.extend([
+        "# HELP neucast_s3_retention_partitions_uploaded_last_run S3 Parquet partitions uploaded on last retention run",
+        "# TYPE neucast_s3_retention_partitions_uploaded_last_run gauge",
+    ])
+    for tbl_key in ("spot_ofi_1s", "futures_ofi_1s", "l2_snapshots"):
+        up = int((summary.get(tbl_key) or {}).get("partitions_uploaded") or 0)
+        lines.append(f'neucast_s3_retention_partitions_uploaded_last_run{{table="{tbl_key}"}} {up}')
+    lines.extend([
+        "# HELP neucast_s3_retention_last_success_timestamp_seconds UTC epoch when S3 retention & offsite mirror succeeded",
+        "# TYPE neucast_s3_retention_last_success_timestamp_seconds gauge",
+        f"neucast_s3_retention_last_success_timestamp_seconds {ts_sec}",
+        "",
+    ])
+    return "\n".join(lines)
+
+
+def _atomic_write_prom(path: Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + f".tmp.{os.getpid()}")
+    with open(tmp, "w", encoding="utf-8") as fh:
+        fh.write(content)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, path)
+
+
 def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     parser = argparse.ArgumentParser(description="NeuCast Cloud.ru S3 Parquet Archiver & Postgres Rotator")
@@ -381,12 +429,13 @@ def main() -> None:
     parser.add_argument("--ofi-keep-days", type=int, default=7)
     parser.add_argument("--l2-keep-days", type=int, default=5)
     parser.add_argument("--max-partitions", type=int, default=120)
+    parser.add_argument("--prom-out", type=Path, default=None, help="Optional Prometheus textfile_collector output path")
     args = parser.parse_args()
 
     dsn = os.environ.get("DATABASE_URL", "").strip()
     if not dsn:
         raise SystemExit("DATABASE_URL is required")
-    asyncio.run(
+    summary = asyncio.run(
         run_s3_retention_and_backup(
             dsn,
             bucket=args.bucket,
@@ -396,6 +445,8 @@ def main() -> None:
             max_partitions=args.max_partitions,
         )
     )
+    if args.prom_out is not None:
+        _atomic_write_prom(args.prom_out, format_s3_retention_prometheus_metrics(summary))
 
 
 if __name__ == "__main__":

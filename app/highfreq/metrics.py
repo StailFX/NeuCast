@@ -57,6 +57,73 @@ l2_snapshots_written_total = Counter(
 )
 
 # ────────────────────────────────────────────────────────────────────────
+# USDM Futures ingest pipeline (app.highfreq.futures_runner)
+# ────────────────────────────────────────────────────────────────────────
+
+futures_ws_frames_total = Counter(
+    "neucast_hf_futures_ws_frames_total",
+    "Total raw frames received from Binance USDM Futures WebSocket.",
+)
+
+futures_ws_reconnects_total = Counter(
+    "neucast_hf_futures_ws_reconnects_total",
+    "Number of USDM Futures WebSocket reconnects since process start.",
+)
+
+futures_snapshots_dispatched_total = Counter(
+    "neucast_hf_futures_snapshots_dispatched_total",
+    "USDM Futures L2 partial-book snapshots delivered to FuturesAggregator.",
+    ["symbol"],
+)
+
+futures_trades_dispatched_total = Counter(
+    "neucast_hf_futures_trades_dispatched_total",
+    "USDM Futures trades delivered to FuturesAggregator.",
+    ["symbol"],
+)
+
+futures_ofi_rows_written_total = Counter(
+    "neucast_hf_futures_ofi_rows_written_total",
+    "Per-second USDM Futures OFI feature rows committed to highfreq_futures_ofi_1s.",
+    ["symbol"],
+)
+
+futures_flush_failures_total = Counter(
+    "neucast_hf_futures_flush_failures_total",
+    "PostgreSQL batch flush failures in FuturesAggregator (rows retained for retry).",
+)
+
+futures_mark_updates_total = Counter(
+    "neucast_hf_futures_mark_updates_total",
+    "Mark-price & funding-rate cache updates applied to FuturesAggregator by source (ws|rest).",
+    ["symbol", "source"],
+)
+
+futures_mark_price = Gauge(
+    "neucast_hf_futures_mark_price",
+    "Latest USDM Perpetual mark price in USD per symbol.",
+    ["symbol"],
+)
+
+futures_index_price = Gauge(
+    "neucast_hf_futures_index_price",
+    "Latest USDM Perpetual spot index price in USD per symbol.",
+    ["symbol"],
+)
+
+futures_funding_rate = Gauge(
+    "neucast_hf_futures_funding_rate",
+    "Latest USDM Perpetual 8h funding rate (fraction-of-1, e.g. 0.0001 = 1 bp/8h).",
+    ["symbol"],
+)
+
+futures_next_funding_timestamp_seconds = Gauge(
+    "neucast_hf_futures_next_funding_timestamp_seconds",
+    "UTC epoch timestamp (seconds) of the next 8h USDM funding settlement.",
+    ["symbol"],
+)
+
+# ────────────────────────────────────────────────────────────────────────
 # Predictor (app.highfreq.predictor)
 # ────────────────────────────────────────────────────────────────────────
 
@@ -174,10 +241,23 @@ trainer_elapsed_seconds = Histogram(
 def reset_for_tests() -> None:
     """Drop metric state between tests. Internal-only — production
     should never call this."""
+    for unlabelled in (
+        ws_frames_total,
+        ws_reconnects_total,
+        futures_ws_frames_total,
+        futures_ws_reconnects_total,
+        futures_flush_failures_total,
+    ):
+        try:
+            unlabelled._value.set(0.0)  # type: ignore[attr-defined]
+        except AttributeError:
+            pass
     for metric in (
         ws_frames_total, ws_reconnects_total,
         snapshots_dispatched_total, trades_dispatched_total,
         ofi_rows_written_total, l2_snapshots_written_total,
+        futures_snapshots_dispatched_total, futures_trades_dispatched_total,
+        futures_ofi_rows_written_total, futures_mark_updates_total,
         predictions_total, prediction_latency_seconds,
         paper_trades_opened_total, paper_trades_closed_total,
         paper_pnl_usd_total, paper_loss_usd_total,
@@ -194,6 +274,8 @@ def reset_for_tests() -> None:
         predictor_calibrated, predictor_dir_acc_ci_low,
         predictor_model_age_seconds, paper_trader_halted,
         paper_consecutive_losses,
+        futures_mark_price, futures_index_price,
+        futures_funding_rate, futures_next_funding_timestamp_seconds,
     ):
         try:
             gauge._metrics.clear()  # type: ignore[attr-defined]

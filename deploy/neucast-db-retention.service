@@ -15,7 +15,7 @@ Environment=NEUCAST_S3_BUCKET=neucast-tokyo-archive
 Environment=NEUCAST_S3_ENDPOINT=https://s3.cloud.ru
 Environment=NEUCAST_S3_REGION=ru-central-1
 Environment=NEUCAST_S3_PROFILE=neucast-cloudru
-ExecStart=/opt/neucast/venv/bin/python -B -m app.highfreq.db_retention_archiver --ofi-keep-days 7 --l2-keep-days 5 --max-partitions 120
+ExecStart=/opt/neucast/venv/bin/python -B -m app.highfreq.db_retention_archiver --ofi-keep-days 7 --l2-keep-days 5 --max-partitions 120 --prom-out /var/lib/node_exporter/textfile_collector/neucast_s3_retention.prom
 Nice=15
 IOSchedulingClass=best-effort
 IOSchedulingPriority=6

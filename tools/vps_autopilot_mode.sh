@@ -16,6 +16,7 @@ case "${MODE}" in
     ssh -p "${VPS_PORT}" "${VPS_HOST}" "
       systemctl disable --now neucast-portfolio-web.service neucast-portfolio-bot.service neucast-ml-live.timer 2>/dev/null || true
       systemctl stop neucast-ml-live.service 2>/dev/null || true
+      rm -f /var/lib/node_exporter/textfile_collector/neucast_ml_live.prom
       systemctl enable --now neucast-highfreq.service neucast-futures-ingest.service neucast-portfolio-paper.timer neucast-oi-collector.timer neucast-db-retention.timer
     "
     echo "Autopilot enabled. Run '$0 full-ui' anytime before defense to wake up Web UI + Telegram Bot + Live ML."

@@ -17,6 +17,7 @@ import os
 import time
 import urllib.parse
 import urllib.request
+from pathlib import Path
 from typing import Any, Callable
 
 import asyncpg
@@ -147,9 +148,10 @@ async def collect_and_store_oi(
     dsn: str,
     *,
     symbols: tuple[str, ...] = DEFAULT_UNIVERSE_47,
-    limit: int = 2,
+    limit: int = 4,
     pages: int = 1,
     sleep_sec: float = 0.06,
+    prom_out: Path | None = None,
     http_get_json: Callable[[str], Any] | None = None,
 ) -> int:
     all_records = []
@@ -197,9 +199,84 @@ async def collect_and_store_oi(
             """,
             all_records,
         )
+        if prom_out is not None:
+            snap = await conn.fetchrow(
+                """
+                WITH latest AS (
+                    SELECT DISTINCT ON (symbol)
+                        symbol,
+                        extract(epoch FROM ts)::bigint AS ts_sec,
+                        COALESCE(open_interest_usd, 0.0) AS oi_usd
+                    FROM highfreq_oi_crowding_15m
+                    ORDER BY symbol, ts DESC
+                )
+                SELECT
+                    (SELECT count(*)::int FROM latest) AS n_syms,
+                    (SELECT COALESCE(sum(oi_usd), 0.0) FROM latest) AS total_oi_usd,
+                    (SELECT COALESCE(max(ts_sec), 0)::bigint FROM latest) AS max_ts_sec,
+                    (SELECT count(*)::int
+                     FROM highfreq_oi_crowding_15m
+                     WHERE ts >= now() - interval '24 hours'
+                       AND ts <= now() - interval '20 minutes'
+                       AND taker_buy_sell_ratio IS NULL) AS settled_null_taker_24h
+                """
+            )
+            prom_text = format_oi_prometheus_metrics(
+                upserted_rows=len(all_records),
+                tracked_symbols=int(snap["n_syms"] or 0) if snap else 0,
+                total_oi_usd=float(snap["total_oi_usd"] or 0.0) if snap else 0.0,
+                null_taker_recent_rows=int(snap["settled_null_taker_24h"] or 0) if snap else 0,
+                latest_bucket_epoch_sec=int(snap["max_ts_sec"] or 0) if snap else 0,
+                now_epoch_sec=int(time.time()),
+            )
+            _atomic_write_prom(prom_out, prom_text)
     finally:
         await conn.close()
     return len(all_records)
+
+
+def format_oi_prometheus_metrics(
+    *,
+    upserted_rows: int,
+    tracked_symbols: int,
+    total_oi_usd: float,
+    null_taker_recent_rows: int,
+    latest_bucket_epoch_sec: int,
+    now_epoch_sec: int,
+) -> str:
+    lines = [
+        "# HELP neucast_oi_upserted_rows_last_run Number of 15m OI rows upserted on last collector run",
+        "# TYPE neucast_oi_upserted_rows_last_run gauge",
+        f"neucast_oi_upserted_rows_last_run {int(upserted_rows)}",
+        "# HELP neucast_oi_tracked_symbols Number of active symbols in highfreq_oi_crowding_15m",
+        "# TYPE neucast_oi_tracked_symbols gauge",
+        f"neucast_oi_tracked_symbols {int(tracked_symbols)}",
+        "# HELP neucast_oi_total_usd Aggregate Open Interest in USD across all tracked pairs",
+        "# TYPE neucast_oi_total_usd gauge",
+        f"neucast_oi_total_usd {float(total_oi_usd):.2f}",
+        "# HELP neucast_oi_settled_null_taker_24h Settled (>20m old) 15m rows in last 24h missing taker_buy_sell_ratio",
+        "# TYPE neucast_oi_settled_null_taker_24h gauge",
+        f"neucast_oi_settled_null_taker_24h {int(null_taker_recent_rows)}",
+        "# HELP neucast_oi_latest_bucket_timestamp_seconds UTC epoch of latest 15m OI bucket in PostgreSQL",
+        "# TYPE neucast_oi_latest_bucket_timestamp_seconds gauge",
+        f"neucast_oi_latest_bucket_timestamp_seconds {int(latest_bucket_epoch_sec)}",
+        "# HELP neucast_oi_last_success_timestamp_seconds UTC epoch when OI collector last succeeded",
+        "# TYPE neucast_oi_last_success_timestamp_seconds gauge",
+        f"neucast_oi_last_success_timestamp_seconds {int(now_epoch_sec)}",
+        "",
+    ]
+    return "\n".join(lines)
+
+
+def _atomic_write_prom(path: Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + f".tmp.{os.getpid()}")
+    with open(tmp, "w", encoding="utf-8") as fh:
+        fh.write(content)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, path)
 
 
 async def query_squeeze_radar_from_pg(conn: asyncpg.Connection) -> list[dict[str, Any]]:
@@ -288,15 +365,24 @@ async def query_squeeze_radar_from_pg(conn: asyncpg.Connection) -> list[dict[str
 def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     parser = argparse.ArgumentParser(description="NeuCast 47-Pair 15m Open Interest & Crowding Collector")
-    parser.add_argument("--limit", type=int, default=2, help="15m buckets per page (max 500 = 5.2 days)")
+    parser.add_argument("--limit", type=int, default=4, help="15m buckets per page (max 500 = 5.2 days)")
     parser.add_argument("--pages", type=int, default=1, help="Pages to paginate backwards (e.g. --limit 500 --pages 2 = 10.4 days)")
     parser.add_argument("--sleep", type=float, default=0.06, help="Pause between requests in seconds")
+    parser.add_argument("--prom-out", type=Path, default=None, help="Optional Prometheus textfile_collector output path")
     args = parser.parse_args()
 
     dsn = os.environ.get("DATABASE_URL", "").strip()
     if not dsn:
         raise SystemExit("DATABASE_URL is required")
-    n = asyncio.run(collect_and_store_oi(dsn, limit=args.limit, pages=args.pages, sleep_sec=args.sleep))
+    n = asyncio.run(
+        collect_and_store_oi(
+            dsn,
+            limit=args.limit,
+            pages=args.pages,
+            sleep_sec=args.sleep,
+            prom_out=args.prom_out,
+        )
+    )
     logger.info("Upserted %d OI/crowding 15m records across %d symbols", n, len(DEFAULT_UNIVERSE_47))
 
 

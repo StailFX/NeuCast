@@ -28,13 +28,178 @@ Environment
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
+import math
 import os
 import signal
 import sys
+import time
+import urllib.request
+from typing import Any, Callable, Iterable
 
+from app.highfreq import metrics as M
 from app.highfreq.futures_aggregator import FuturesAggregator
-from app.highfreq.futures_l2_consumer import FuturesL2Consumer
+from app.highfreq.futures_l2_consumer import FuturesL2Consumer, MarkPriceUpdate
+
+BINANCE_FAPI_BASE = "https://fapi.binance.com"
+
+
+def _default_http_get_json(url: str, timeout: float = 8.0) -> Any:
+    req = urllib.request.Request(url, headers={"User-Agent": "NeuCast-FuturesIngest/2.0"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def fetch_rest_mark_prices(
+    symbols: Iterable[str],
+    *,
+    http_get_json: Callable[[str], Any] | None = None,
+    base_url: str = BINANCE_FAPI_BASE,
+) -> list[MarkPriceUpdate]:
+    """Fetch mark price, index price & funding rate from ``/fapi/v1/premiumIndex``.
+
+    Serves as a zero-gap fallback (and immediate cold-start seed) when Binance's
+    edge filters ``@markPrice@1s`` WebSocket frames on regional routes (ADR-019).
+    """
+    wanted = {s.strip().upper() for s in symbols if s and s.strip()}
+    if not wanted:
+        return []
+    get = http_get_json or _default_http_get_json
+    payload = get(f"{base_url.rstrip('/')}/fapi/v1/premiumIndex")
+    if isinstance(payload, dict):
+        items = [payload]
+    elif isinstance(payload, list):
+        items = payload
+    else:
+        return []
+
+    local_recv_ms = int(time.time() * 1000)
+    updates: list[MarkPriceUpdate] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        sym = str(item.get("symbol", "")).strip().upper()
+        if sym not in wanted:
+            continue
+        try:
+            mark_price = float(item["markPrice"])
+            index_price = float(item.get("indexPrice") or 0.0)
+            funding_rate = float(item.get("lastFundingRate") or 0.0)
+            next_funding_ms = int(item.get("nextFundingTime") or 0)
+            event_time_ms = int(item.get("time") or local_recv_ms)
+        except (KeyError, TypeError, ValueError):
+            continue
+        if not (
+            math.isfinite(mark_price)
+            and mark_price > 0.0
+            and math.isfinite(index_price)
+            and index_price >= 0.0
+            and math.isfinite(funding_rate)
+        ):
+            continue
+        updates.append(
+            MarkPriceUpdate(
+                event_time_ms=event_time_ms,
+                local_recv_ms=local_recv_ms,
+                symbol=sym,
+                mark_price=mark_price,
+                index_price=index_price,
+                funding_rate=funding_rate,
+                next_funding_ms=next_funding_ms,
+            )
+        )
+    return updates
+
+
+class FuturesMetricsSynchronizer:
+    """Monotonically mirrors FuturesL2Consumer + FuturesAggregator state into Prometheus."""
+
+    def __init__(self, symbols: Iterable[str]) -> None:
+        self.symbols = [s.upper() for s in symbols]
+        self._frames = 0
+        self._reconnects = 0
+        self._flush_failures = 0
+        self._snaps: dict[str, int] = {s: 0 for s in self.symbols}
+        self._trades: dict[str, int] = {s: 0 for s in self.symbols}
+        self._rows: dict[str, int] = {s: 0 for s in self.symbols}
+        self._ws_marks: dict[str, int] = {s: 0 for s in self.symbols}
+
+        # Pre-touch per-symbol label sets so :9092/metrics exposes them immediately.
+        for sym in self.symbols:
+            M.futures_snapshots_dispatched_total.labels(symbol=sym)
+            M.futures_trades_dispatched_total.labels(symbol=sym)
+            M.futures_ofi_rows_written_total.labels(symbol=sym)
+            M.futures_mark_updates_total.labels(symbol=sym, source="ws")
+            M.futures_mark_updates_total.labels(symbol=sym, source="rest")
+
+    def sync(self, consumer: FuturesL2Consumer, aggregator: FuturesAggregator) -> None:
+        d_frames = consumer.frames_received - self._frames
+        if d_frames > 0:
+            M.futures_ws_frames_total.inc(d_frames)
+            self._frames = consumer.frames_received
+
+        d_reconn = consumer.reconnect_count - self._reconnects
+        if d_reconn > 0:
+            M.futures_ws_reconnects_total.inc(d_reconn)
+            self._reconnects = consumer.reconnect_count
+
+        d_fail = aggregator.flush_failures - self._flush_failures
+        if d_fail > 0:
+            M.futures_flush_failures_total.inc(d_fail)
+            self._flush_failures = aggregator.flush_failures
+
+        for sym in self.symbols:
+            cur_snap = consumer.snapshots_per_symbol.get(sym, 0)
+            if cur_snap > self._snaps.get(sym, 0):
+                M.futures_snapshots_dispatched_total.labels(symbol=sym).inc(cur_snap - self._snaps[sym])
+                self._snaps[sym] = cur_snap
+
+            cur_tr = consumer.trades_per_symbol.get(sym, 0)
+            if cur_tr > self._trades.get(sym, 0):
+                M.futures_trades_dispatched_total.labels(symbol=sym).inc(cur_tr - self._trades[sym])
+                self._trades[sym] = cur_tr
+
+            cur_rows = aggregator.rows_per_symbol.get(sym, 0)
+            if cur_rows > self._rows.get(sym, 0):
+                M.futures_ofi_rows_written_total.labels(symbol=sym).inc(cur_rows - self._rows[sym])
+                self._rows[sym] = cur_rows
+
+            cur_ws_mk = consumer.mark_price_per_symbol.get(sym, 0)
+            if cur_ws_mk > self._ws_marks.get(sym, 0):
+                M.futures_mark_updates_total.labels(symbol=sym, source="ws").inc(cur_ws_mk - self._ws_marks[sym])
+                self._ws_marks[sym] = cur_ws_mk
+
+            mp = aggregator._latest_mark.get(sym)
+            if mp is not None:
+                M.futures_mark_price.labels(symbol=sym).set(mp.mark_price)
+                M.futures_index_price.labels(symbol=sym).set(mp.index_price)
+                M.futures_funding_rate.labels(symbol=sym).set(mp.funding_rate)
+                if mp.next_funding_ms > 0:
+                    M.futures_next_funding_timestamp_seconds.labels(symbol=sym).set(mp.next_funding_ms / 1000.0)
+
+
+async def apply_rest_mark_fallback(
+    aggregator: FuturesAggregator,
+    symbols: list[str],
+    *,
+    http_get_json: Callable[[str], Any] | None = None,
+    logger: logging.Logger | None = None,
+) -> int:
+    """Poll REST ``/fapi/v1/premiumIndex`` in a worker thread and seed ``aggregator``."""
+    try:
+        updates = await asyncio.to_thread(
+            fetch_rest_mark_prices, symbols, http_get_json=http_get_json,
+        )
+    except Exception as exc:  # noqa: BLE001
+        if logger is not None:
+            logger.warning("REST premiumIndex mark fallback failed: %s", exc)
+        return 0
+
+    for mp in updates:
+        await aggregator.on_mark_price(mp)
+        M.futures_mark_updates_total.labels(symbol=mp.symbol, source="rest").inc()
+    return len(updates)
 
 
 def _configure_logging() -> None:
@@ -113,6 +278,14 @@ async def _main() -> None:
             metrics_port,
         )
 
+    syncer = FuturesMetricsSynchronizer(symbols)
+    seeded = await apply_rest_mark_fallback(aggregator, symbols, logger=logger)
+    syncer.sync(consumer, aggregator)
+    logger.info(
+        "seeded initial REST premiumIndex mark/funding for %d/%d symbols",
+        seeded, len(symbols),
+    )
+
     loop = asyncio.get_running_loop()
     stop_event = asyncio.Event()
 
@@ -130,28 +303,48 @@ async def _main() -> None:
     consumer_task = asyncio.create_task(consumer.run_forever())
 
     async def _health_log() -> None:
-        """Periodic health log (every 30 s) so journalctl shows progress."""
+        """Sync Prometheus every 15s; poll REST mark fallback & log every 30s."""
+        tick = 0
+        last_ws_marks = dict(consumer.mark_price_per_symbol)
         while not stop_event.is_set():
             try:
-                await asyncio.wait_for(stop_event.wait(), timeout=30.0)
+                await asyncio.wait_for(stop_event.wait(), timeout=15.0)
             except asyncio.TimeoutError:
                 pass
-            logger.info(
-                "futures health: frames=%d snaps=%d trades=%d "
-                "marks=%d rows_emitted=%d rows_written=%d flush_failures=%d "
-                "overflow_dropped=%d late_dropped=%d trade_only_dropped=%d reconnects=%d",
-                consumer.frames_received,
-                consumer.snapshots_dispatched,
-                consumer.trades_dispatched,
-                consumer.mark_price_dispatched,
-                aggregator.rows_emitted,
-                aggregator.rows_written,
-                aggregator.flush_failures,
-                aggregator.rows_dropped_overflow,
-                aggregator.late_events_dropped,
-                aggregator.trade_only_buckets_dropped,
-                consumer.reconnect_count,
-            )
+            tick += 1
+
+            if tick % 2 == 0 and not stop_event.is_set():
+                missing_ws = [
+                    sym for sym in symbols
+                    if consumer.mark_price_per_symbol.get(sym, 0) <= last_ws_marks.get(sym, 0)
+                ]
+                last_ws_marks = dict(consumer.mark_price_per_symbol)
+                if missing_ws:
+                    await apply_rest_mark_fallback(
+                        aggregator, missing_ws, logger=logger,
+                    )
+
+            syncer.sync(consumer, aggregator)
+
+            if tick % 2 == 0 or stop_event.is_set():
+                logger.info(
+                    "futures health: frames=%d snaps=%d trades=%d "
+                    "marks_ws=%d marks_applied=%d rows_emitted=%d rows_written=%d "
+                    "flush_failures=%d overflow_dropped=%d late_dropped=%d "
+                    "trade_only_dropped=%d reconnects=%d",
+                    consumer.frames_received,
+                    consumer.snapshots_dispatched,
+                    consumer.trades_dispatched,
+                    consumer.mark_price_dispatched,
+                    aggregator.mark_frames_seen,
+                    aggregator.rows_emitted,
+                    aggregator.rows_written,
+                    aggregator.flush_failures,
+                    aggregator.rows_dropped_overflow,
+                    aggregator.late_events_dropped,
+                    aggregator.trade_only_buckets_dropped,
+                    consumer.reconnect_count,
+                )
 
     health_task = asyncio.create_task(_health_log())
 

@@ -589,6 +589,7 @@ def format_prometheus_metrics(state: PortfolioPaperState) -> str:
     last_ts_epoch = 0.0
     if state.last_bar_ts:
         last_ts_epoch = float(pd.Timestamp(state.last_bar_ts).timestamp())
+    active_carry = sum(1 for v in state.w_carry.values() if v > 0.0)
     lines = [
         "# HELP neucast_portfolio_equity_usd Forward paper equity in USD",
         "# TYPE neucast_portfolio_equity_usd gauge",
@@ -598,6 +599,25 @@ def format_prometheus_metrics(state: PortfolioPaperState) -> str:
         "# TYPE neucast_portfolio_max_drawdown_pct gauge",
         f'neucast_portfolio_max_drawdown_pct{{tier="retail_taker_5bp"}} {state.max_dd_retail_pct:.4f}',
         f'neucast_portfolio_max_drawdown_pct{{tier="vip_maker_2bp"}} {state.max_dd_maker_pct:.4f}',
+        "# HELP neucast_portfolio_cum_gross_pnl_pct Cumulative gross PnL percentage before fees",
+        "# TYPE neucast_portfolio_cum_gross_pnl_pct gauge",
+        f"neucast_portfolio_cum_gross_pnl_pct {state.cum_gross_pnl_pct:.6f}",
+        "# HELP neucast_portfolio_cum_funding_pnl_pct Cumulative 8h funding yield percentage harvested",
+        "# TYPE neucast_portfolio_cum_funding_pnl_pct gauge",
+        f"neucast_portfolio_cum_funding_pnl_pct {state.cum_funding_pnl_pct:.6f}",
+        "# HELP neucast_portfolio_cum_fees_pct Cumulative execution fees percentage by fee tier",
+        "# TYPE neucast_portfolio_cum_fees_pct gauge",
+        f'neucast_portfolio_cum_fees_pct{{tier="retail_taker_5bp"}} {state.cum_fees_retail_pct:.6f}',
+        f'neucast_portfolio_cum_fees_pct{{tier="vip_maker_2bp"}} {state.cum_fees_maker_pct:.6f}',
+        "# HELP neucast_portfolio_cum_turnover Cumulative portfolio turnover multiple",
+        "# TYPE neucast_portfolio_cum_turnover gauge",
+        f"neucast_portfolio_cum_turnover {state.cum_turnover:.6f}",
+        "# HELP neucast_portfolio_active_carry_coins Number of active delta-neutral funding carry positions",
+        "# TYPE neucast_portfolio_active_carry_coins gauge",
+        f"neucast_portfolio_active_carry_coins {active_carry}",
+        "# HELP neucast_portfolio_universe_size Number of liquid pairs in the active V4 portfolio universe",
+        "# TYPE neucast_portfolio_universe_size gauge",
+        f"neucast_portfolio_universe_size {len(state.symbols)}",
         "# HELP neucast_portfolio_gross_perp_leverage Netted perpetual gross leverage multiple",
         "# TYPE neucast_portfolio_gross_perp_leverage gauge",
         f"neucast_portfolio_gross_perp_leverage {state.gross_perp_leverage:.6f}",
