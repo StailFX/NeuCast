@@ -305,6 +305,18 @@ async def backup_longitudinal_datasets_to_s3(
             ):
                 s3.put_object(Bucket=bucket, Key=k, Body=raw)
             out["paper_files_backed_up"].append(fname)
+
+    arena_dir = paper_dir / "arena"
+    for afname in ("arena_state.json", "arena_ledger.jsonl", "arena_forecasts_settled.jsonl"):
+        afp = arena_dir / afname
+        if afp.exists():
+            raw = afp.read_bytes()
+            for k in (
+                f"{prefix.strip('/')}/multi_horizon_arena/latest_{afname}",
+                f"{prefix.strip('/')}/multi_horizon_arena/snapshots/{today_tag}_{afname}",
+            ):
+                s3.put_object(Bucket=bucket, Key=k, Body=raw)
+            out["paper_files_backed_up"].append(f"arena/{afname}")
     return out
 
 

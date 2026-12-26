@@ -1,0 +1,158 @@
+{
+  "uid": "neucast-multi-horizon-arena",
+  "title": "NeuCast Multi-Horizon Forecasting & Paper-Trading Arena (1m · 5m · 15m · 1h · 4h · 1d)",
+  "tags": ["neucast", "arena", "multi-horizon", "forecasts", "paper-trading", "v5"],
+  "timezone": "utc",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "1m",
+  "time": { "from": "now-7d", "to": "now" },
+  "panels": [
+    {
+      "type": "row",
+      "id": 100,
+      "title": "6 Independent $10,000 Virtual Paper-Trading Books Across Time Scales (SIM-ONLY)",
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 0 }
+    },
+    {
+      "id": 1,
+      "type": "stat",
+      "title": "1m HFT Book (L2 + TOX Veto)",
+      "gridPos": { "h": 4, "w": 4, "x": 0, "y": 1 },
+      "datasource": { "type": "prometheus", "uid": "prom-tokyo" },
+      "fieldConfig": { "defaults": { "unit": "currencyUSD", "decimals": 2 } },
+      "targets": [{ "expr": "neucast_arena_equity_usd{horizon=\"1m\",tier=\"vip_maker\"}", "refId": "A" }]
+    },
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "5m Order-Flow Book",
+      "gridPos": { "h": 4, "w": 4, "x": 4, "y": 1 },
+      "datasource": { "type": "prometheus", "uid": "prom-tokyo" },
+      "fieldConfig": { "defaults": { "unit": "currencyUSD", "decimals": 2 } },
+      "targets": [{ "expr": "neucast_arena_equity_usd{horizon=\"5m\",tier=\"vip_maker\"}", "refId": "A" }]
+    },
+    {
+      "id": 3,
+      "type": "stat",
+      "title": "15m L2 + OI Squeeze Book",
+      "gridPos": { "h": 4, "w": 4, "x": 8, "y": 1 },
+      "datasource": { "type": "prometheus", "uid": "prom-tokyo" },
+      "fieldConfig": { "defaults": { "unit": "currencyUSD", "decimals": 2 } },
+      "targets": [{ "expr": "neucast_arena_equity_usd{horizon=\"15m\",tier=\"vip_maker\"}", "refId": "A" }]
+    },
+    {
+      "id": 4,
+      "type": "stat",
+      "title": "1h Crypto Swing (15 Perps)",
+      "gridPos": { "h": 4, "w": 4, "x": 12, "y": 1 },
+      "datasource": { "type": "prometheus", "uid": "prom-tokyo" },
+      "fieldConfig": { "defaults": { "unit": "currencyUSD", "decimals": 2 } },
+      "targets": [{ "expr": "neucast_arena_equity_usd{horizon=\"1h\",tier=\"vip_maker\"}", "refId": "A" }]
+    },
+    {
+      "id": 5,
+      "type": "stat",
+      "title": "4h Portfolio V5 (47 Pairs)",
+      "gridPos": { "h": 4, "w": 4, "x": 16, "y": 1 },
+      "datasource": { "type": "prometheus", "uid": "prom-tokyo" },
+      "fieldConfig": { "defaults": { "unit": "currencyUSD", "decimals": 2 } },
+      "targets": [{ "expr": "neucast_arena_equity_usd{horizon=\"4h\",tier=\"vip_maker\"}", "refId": "A" }]
+    },
+    {
+      "id": 6,
+      "type": "stat",
+      "title": "1d Global Meta-Kelly (27 Assets)",
+      "gridPos": { "h": 4, "w": 4, "x": 20, "y": 1 },
+      "datasource": { "type": "prometheus", "uid": "prom-tokyo" },
+      "fieldConfig": { "defaults": { "unit": "currencyUSD", "decimals": 2 } },
+      "targets": [{ "expr": "neucast_arena_equity_usd{horizon=\"1d\",tier=\"vip_maker\"}", "refId": "A" }]
+    },
+    {
+      "id": 7,
+      "type": "timeseries",
+      "title": "Multi-Horizon Forward Equity Comparison ($10,000 Starting Capital, Maker/Inst Net)",
+      "gridPos": { "h": 9, "w": 12, "x": 0, "y": 5 },
+      "datasource": { "type": "prometheus", "uid": "prom-tokyo" },
+      "fieldConfig": { "defaults": { "unit": "currencyUSD", "decimals": 2 } },
+      "targets": [
+        { "expr": "neucast_arena_equity_usd{tier=\"vip_maker\"}", "legendFormat": "{{horizon}} Net Equity", "refId": "A" }
+      ]
+    },
+    {
+      "id": 8,
+      "type": "timeseries",
+      "title": "Microstructure Friction Decomposition on 1m / 5m / 15m (Gross 0bp vs Maker 2bp)",
+      "gridPos": { "h": 9, "w": 12, "x": 12, "y": 5 },
+      "datasource": { "type": "prometheus", "uid": "prom-tokyo" },
+      "fieldConfig": { "defaults": { "unit": "currencyUSD", "decimals": 2 } },
+      "targets": [
+        { "expr": "neucast_arena_equity_usd{horizon=~\"1m|5m|15m\",tier=\"gross_0bp\"}", "legendFormat": "{{horizon}} Gross (0 bp)", "refId": "A" },
+        { "expr": "neucast_arena_equity_usd{horizon=~\"1m|5m|15m\",tier=\"vip_maker\"}", "legendFormat": "{{horizon}} Maker (2 bp)", "refId": "B" }
+      ]
+    },
+    {
+      "type": "row",
+      "id": 200,
+      "title": "Live Multi-Horizon Forecasts & Realized Out-of-Sample Accuracy / Conformal Coverage",
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 14 }
+    },
+    {
+      "id": 9,
+      "type": "timeseries",
+      "title": "Live Intraday Expected Return Forecasts % (1m · 5m · 15m · 1h)",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 15 },
+      "datasource": { "type": "prometheus", "uid": "prom-tokyo" },
+      "fieldConfig": { "defaults": { "unit": "percent", "decimals": 3 } },
+      "targets": [
+        { "expr": "neucast_arena_forecast_ret_pct{horizon=~\"1m|5m|15m\",symbol=~\"BTCUSDT|ETHUSDT|BNBUSDT\"}", "legendFormat": "{{horizon}} {{symbol}}", "refId": "A" },
+        { "expr": "neucast_arena_forecast_ret_pct{horizon=\"1h\",symbol=~\"BTCUSDT|ETHUSDT|SOLUSDT|BNBUSDT\"}", "legendFormat": "1h {{symbol}}", "refId": "B" }
+      ]
+    },
+    {
+      "id": 10,
+      "type": "bargauge",
+      "title": "Global 27-Asset 30-Day Point Forecasts (% Expected Return)",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 15 },
+      "datasource": { "type": "prometheus", "uid": "prom-tokyo" },
+      "options": { "orientation": "horizontal", "displayMode": "gradient" },
+      "fieldConfig": { "defaults": { "unit": "percent", "decimals": 2 } },
+      "targets": [
+        { "expr": "neucast_arena_forecast_ret_pct{horizon=\"30d\"}", "legendFormat": "{{symbol}}", "refId": "A" }
+      ]
+    },
+    {
+      "id": 11,
+      "type": "timeseries",
+      "title": "Realized Live Forward Directional Accuracy % by Horizon",
+      "gridPos": { "h": 7, "w": 8, "x": 0, "y": 23 },
+      "datasource": { "type": "prometheus", "uid": "prom-tokyo" },
+      "fieldConfig": { "defaults": { "unit": "percent", "decimals": 1 } },
+      "targets": [
+        { "expr": "neucast_arena_live_dir_acc_pct", "legendFormat": "{{horizon}} DirAcc %", "refId": "A" }
+      ]
+    },
+    {
+      "id": 12,
+      "type": "timeseries",
+      "title": "Realized Live 90% Adaptive Conformal Coverage % (NexCP + ACI)",
+      "gridPos": { "h": 7, "w": 8, "x": 8, "y": 23 },
+      "datasource": { "type": "prometheus", "uid": "prom-tokyo" },
+      "fieldConfig": { "defaults": { "unit": "percent", "decimals": 1 } },
+      "targets": [
+        { "expr": "neucast_arena_live_cov90_pct", "legendFormat": "{{horizon}} Cov90 %", "refId": "A" }
+      ]
+    },
+    {
+      "id": 13,
+      "type": "stat",
+      "title": "Active Positions / Closed Bars by Horizon",
+      "gridPos": { "h": 7, "w": 8, "x": 16, "y": 23 },
+      "datasource": { "type": "prometheus", "uid": "prom-tokyo" },
+      "targets": [
+        { "expr": "neucast_arena_active_positions", "legendFormat": "{{horizon}} pos", "refId": "A" },
+        { "expr": "neucast_arena_bars_processed_total", "legendFormat": "{{horizon}} bars", "refId": "B" }
+      ]
+    }
+  ]
+}

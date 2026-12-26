@@ -78,6 +78,13 @@ def _read_ml_state(state_dir: Path) -> dict[str, Any]:
     return json.loads(fp.read_text(encoding="utf-8"))
 
 
+def _read_arena_state(state_dir: Path) -> dict[str, Any]:
+    fp = state_dir / "arena/arena_state.json"
+    if not fp.exists():
+        return {"status": "initializing", "is_paper_only": True, "horizons_summary": [], "books": {}}
+    return json.loads(fp.read_text(encoding="utf-8"))
+
+
 def _list_daily_tickers(daily_weights_dir: Path) -> list[dict[str, Any]]:
     idx_fp = daily_weights_dir / "daily_index.json"
     if idx_fp.exists():
@@ -156,10 +163,43 @@ _DASHBOARD_HTML = """<!doctype html>
   </header>
 
   <div class="tabs">
-    <button class="tab-btn active" onclick="showTab('port', this)">1. Portfolio V4 Live (47 Pairs)</button>
+    <button class="tab-btn active" onclick="showTab('port', this)">1. Portfolio V5 Live (47 Pairs)</button>
     <button class="tab-btn" onclick="showTab('ml', this)">2. Orderbook ML &amp; Live P(Y|X) Audit</button>
     <button class="tab-btn" onclick="showTab('oi', this)">3. OI Z-Score &amp; Squeeze Radar</button>
     <button class="tab-btn" onclick="showTab('daily', this)">4. Daily Forecast (27 Global Assets)</button>
+    <button class="tab-btn" onclick="showTab('arena', this)">5. Multi-Horizon Arena (1m&middot;5m&middot;15m&middot;1h&middot;4h&middot;1d)</button>
+  </div>
+
+  <div id="tab-arena" class="tab-pane">
+    <div class="panel">
+      <h2>Multi-Horizon Simulated Paper-Trading Books ($10,000 Virtual Capital per Horizon &middot; SIM-ONLY)</h2>
+      <div class="sub" id="arena_sub" style="margin-bottom:12px;">Loading multi-horizon simulation books...</div>
+      <table>
+        <thead>
+          <tr>
+            <th>Horizon</th><th>Strategy &amp; Universe</th>
+            <th class="num">Gross (0bp)</th><th class="num">Maker Equity</th>
+            <th class="num">Maker Return</th><th class="num">Retail Equity</th>
+            <th class="num">MaxDD</th><th class="num">Bars</th>
+            <th class="num">Active Pos</th><th class="num">Live Hit / Cov90</th>
+          </tr>
+        </thead>
+        <tbody id="arena_books_body"></tbody>
+      </table>
+    </div>
+    <div class="panel">
+      <h2>Latest Multi-Horizon Forecasts &amp; 90% Adaptive Conformal (NexCP + ACI) Intervals</h2>
+      <table>
+        <thead>
+          <tr>
+            <th>Horizon</th><th>Symbol</th><th class="num">Entry Px</th>
+            <th class="num">Point Forecast</th><th class="num">90% ACI Interval</th>
+            <th class="num">Target P50 / 30d</th><th class="num">Sim Weight</th>
+          </tr>
+        </thead>
+        <tbody id="arena_fc_body"></tbody>
+      </table>
+    </div>
   </div>
 
   <div id="tab-port" class="tab-pane active">
@@ -379,15 +419,52 @@ async function loadDailyForecast() {
 
 async function refresh() {
   try {
-    const [sRes, lRes, mRes] = await Promise.all([
+    const [sRes, lRes, mRes, aRes] = await Promise.all([
       fetch(BASE + 'api/state'),
       fetch(BASE + 'api/ledger?limit=120'),
-      fetch(BASE + 'api/ml')
+      fetch(BASE + 'api/ml'),
+      fetch(BASE + 'api/arena')
     ]);
     const st = await sRes.json();
     const led = await lRes.json();
     const ml = await mRes.json();
+    const ar = await aRes.json();
     const cap = st.initial_capital_usd || 10000;
+
+    document.getElementById('arena_sub').textContent =
+      `Updated: ${ar.updated_at_utc || 'initializing'} · Independent $10,000 paper books across 6 horizons`;
+    document.getElementById('arena_books_body').innerHTML = (ar.horizons_summary || []).map(h => {
+      const rCls = h.return_maker_pct >= 0 ? 'pos' : 'neg';
+      const accStr = (h.live_dir_acc_pct != null ? `${h.live_dir_acc_pct}%` : '—') +
+                     ' / ' + (h.live_cov90_pct != null ? `${h.live_cov90_pct}%` : '—');
+      return `<tr><td><b>${h.horizon}</b></td><td>${h.label}</td>` +
+             `<td class="num">${fmtUsd(h.equity_gross_usd)}</td>` +
+             `<td class="num"><b>${fmtUsd(h.equity_maker_usd)}</b></td>` +
+             `<td class="num ${rCls}"><b>${fmtPct(h.return_maker_pct)}</b></td>` +
+             `<td class="num">${fmtUsd(h.equity_retail_usd)}</td>` +
+             `<td class="num">${Number(h.max_dd_maker_pct||0).toFixed(2)}%</td>` +
+             `<td class="num">${h.n_bars_processed}</td>` +
+             `<td class="num">${h.n_active_positions}</td>` +
+             `<td class="num">${accStr}</td></tr>`;
+    }).join('');
+
+    const bks = ar.books || {};
+    const fcRows = [];
+    ['1m','5m','15m','1h','1d'].forEach(hz => {
+      const list = ((bks[hz] || {}).latest_forecasts || []).slice(0, hz === '1d' ? 8 : 5);
+      list.forEach(f => fcRows.push(Object.assign({hz}, f)));
+    });
+    document.getElementById('arena_fc_body').innerHTML = fcRows.map(f => {
+      const pCls = f.pred_ret_pct >= 0 ? 'pos' : 'neg';
+      const wCls = f.position_weight > 0 ? 'pill-l' : (f.position_weight < 0 ? 'pill-s' : '');
+      const tgt = f.pred_30d_ret_pct != null ? `30d: ${fmtPct(f.pred_30d_ret_pct)}` : `$${Number(f.target_price_p50||0).toLocaleString()}`;
+      return `<tr><td><b>${f.hz}</b></td><td><b>${f.symbol}</b></td>` +
+             `<td class="num">$${Number(f.entry_price||0).toLocaleString()}</td>` +
+             `<td class="num ${pCls}">${fmtPct(f.pred_ret_pct)}</td>` +
+             `<td class="num">[${fmtPct(f.lo90_ret_pct)}, ${fmtPct(f.hi90_ret_pct)}]</td>` +
+             `<td class="num">${tgt}</td>` +
+             `<td class="num ${wCls}">${(Number(f.position_weight||0)*100).toFixed(1)}%</td></tr>`;
+    }).join('');
     const retP = ((st.equity_retail_usd / cap) - 1) * 100;
     const makP = ((st.equity_maker_usd / cap) - 1) * 100;
     const sb = ml.live_scoreboard || {};
@@ -527,6 +604,10 @@ def create_portfolio_web_app(
     @app.get("/api/ml")
     def api_ml() -> dict[str, Any]:
         return _read_ml_state(sdir)
+
+    @app.get("/api/arena")
+    def api_arena() -> dict[str, Any]:
+        return _read_arena_state(sdir)
 
     @app.get("/api/squeezes")
     def api_squeezes() -> list[dict[str, Any]]:

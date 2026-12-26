@@ -1,0 +1,10 @@
+[Unit]
+Description=Run NeuCast Multi-Horizon Intraday Arena (1m/5m/15m/1h) every 15 minutes
+
+[Timer]
+OnCalendar=*:04,19,34,49:15
+Persistent=true
+AccuracySec=10s
+
+[Install]
+WantedBy=timers.target

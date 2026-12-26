@@ -1,0 +1,10 @@
+[Unit]
+Description=Run NeuCast 27-Asset Daily Simulation & 30d Forecast Arena once daily after US close
+
+[Timer]
+OnCalendar=*-*-* 22:10:00
+Persistent=true
+AccuracySec=30s
+
+[Install]
+WantedBy=timers.target

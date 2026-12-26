@@ -1,0 +1,18 @@
+[Unit]
+Description=NeuCast Multi-Horizon Daily 27-Asset Simulation & 30d NexCP+ACI Forecast Arena (SIM-ONLY)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=stailfx
+Group=stailfx
+WorkingDirectory=/opt/neucast
+EnvironmentFile=-/etc/neucast/grafana-telegram.env
+Environment=PYTHONPATH=/opt/neucast
+ExecStart=/opt/neucast/venv/bin/python -B -m app.highfreq.multi_horizon_arena --mode daily --prom-out /var/lib/node_exporter/textfile_collector/neucast_arena.prom --notify-telegram
+MemoryMax=320M
+Nice=12
+NoNewPrivileges=true
+PrivateTmp=true
+TimeoutStartSec=240

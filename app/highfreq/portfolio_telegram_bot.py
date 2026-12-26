@@ -110,7 +110,8 @@ def build_command_reply(
     if cmd in ("/start", "/help"):
         return (
             "<b>NeuCast Quant Control Bot (SIM-ONLY)</b>\n\n"
-            "/portfolio — V4 47-pair equity, PnL, leverage & beta\n"
+            "/arena — Multi-Horizon Arena (1m, 5m, 15m, 1h, 4h V5, 1d–30d)\n"
+            "/portfolio — V5 47-pair equity, PnL, leverage & beta\n"
             "/positions — top Longs, Shorts & Carry coins\n"
             "/ledger — last 6 closed 4h bars (24h)\n"
             "/ml — live L2 orderbook ML + P(Y|X) live accuracy\n"
@@ -122,6 +123,17 @@ def build_command_reply(
             f"Quant Terminal: {DASHBOARD_URL}\n"
             f"Grafana: {GRAFANA_URL}"
         )
+
+    if cmd == "/arena":
+        from app.highfreq.multi_horizon_arena import (
+            build_unified_arena_snapshot,
+            format_arena_telegram_digest,
+            load_arena_state,
+        )
+
+        ar_st = load_arena_state(state_dir / "arena")
+        snap = build_unified_arena_snapshot(ar_st, paper_root=state_dir)
+        return format_arena_telegram_digest(snap)
 
     state = load_paper_state(state_dir / "portfolio_paper_state.json")
     ledger = _read_ledger_tail(state_dir, limit=6)

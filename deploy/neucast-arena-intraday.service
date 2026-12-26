@@ -1,0 +1,18 @@
+[Unit]
+Description=NeuCast Multi-Horizon Intraday Simulation Arena (1m, 5m, 15m, 1h SIM-ONLY)
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=stailfx
+Group=stailfx
+WorkingDirectory=/opt/neucast
+EnvironmentFile=/etc/neucast/env
+Environment=PYTHONPATH=/opt/neucast
+ExecStart=/opt/neucast/venv/bin/python -B -m app.highfreq.multi_horizon_arena --mode intraday --prom-out /var/lib/node_exporter/textfile_collector/neucast_arena.prom
+MemoryMax=320M
+Nice=12
+NoNewPrivileges=true
+PrivateTmp=true
+TimeoutStartSec=180

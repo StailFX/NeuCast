@@ -17,14 +17,14 @@ case "${MODE}" in
       systemctl disable --now neucast-portfolio-web.service neucast-portfolio-bot.service neucast-ml-live.timer 2>/dev/null || true
       systemctl stop neucast-ml-live.service 2>/dev/null || true
       rm -f /var/lib/node_exporter/textfile_collector/neucast_ml_live.prom
-      systemctl enable --now neucast-highfreq.service neucast-futures-ingest.service neucast-portfolio-paper.timer neucast-oi-collector.timer neucast-db-retention.timer
+      systemctl enable --now neucast-highfreq.service neucast-futures-ingest.service neucast-portfolio-paper.timer neucast-oi-collector.timer neucast-db-retention.timer neucast-arena-intraday.timer neucast-arena-daily.timer
     "
     echo "Autopilot enabled. Run '$0 full-ui' anytime before defense to wake up Web UI + Telegram Bot + Live ML."
     ;;
   full-ui)
-    echo "Waking up full 4-Tab Quant Terminal + Interactive Telegram Bot + 2m Live ML on Tokyo VPS..."
+    echo "Waking up full 5-Tab Quant Terminal + Interactive Telegram Bot + 2m Live ML on Tokyo VPS..."
     ssh -p "${VPS_PORT}" "${VPS_HOST}" "
-      systemctl enable --now neucast-highfreq.service neucast-futures-ingest.service neucast-portfolio-paper.timer neucast-oi-collector.timer neucast-db-retention.timer
+      systemctl enable --now neucast-highfreq.service neucast-futures-ingest.service neucast-portfolio-paper.timer neucast-oi-collector.timer neucast-db-retention.timer neucast-arena-intraday.timer neucast-arena-daily.timer
       systemctl start neucast-ml-live.service
       systemctl enable --now neucast-ml-live.timer neucast-portfolio-web.service neucast-portfolio-bot.service
     "
