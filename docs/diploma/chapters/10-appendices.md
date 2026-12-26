@@ -39,13 +39,14 @@
 | 15-Pair Portfolio V1 (4h) | commercial_15pairs_4h | 6 179 (×15) | 0 | Prefix=0.0, p=0.0095/0.0195 | c922400d071cc61d | commercial_portfolio_15pairs |
 | 30-Pair Portfolio V3 (4h) | commercial_v3_30pairs | 6 179 (×30) | 0 | Prefix=0.0, p=0.0005 | b9a5768920ec3c57 | commercial_portfolio_v3_30pairs |
 | **47-Pair Portfolio V4 (4h)** | **commercial_v4_47pairs** | **6 184 (×47)** | **0** | **Prefix=0.0, p=0.0005, Sh +2.35/+2.13** | **8d0a82857bf9b867** | **commercial_portfolio_v4_47pairs** |
+| **NeuCast V5 Full Suite (4h+1s+1d)** | **neucast_v5_deep_research** | **6 184 (×47) + 5.87M 1s + 27×1d** | **0** | **Prefix=0.0, Sh +2.55 (Hold +2.63), DSR 99.95%, ACI 27/27, ΔIS -1.90bp** | **d1c813983676f8d1** | **neucast_v5_deep_research_suite** |
 
 **Ключевые команды воспроизведения экспериментов и сборки ВКР:**
 
-1. Backend-тесты (1 217 passed, 1 skipped): `python3 -B -m pytest -p no:cacheprovider -q tests/`
+1. Backend-тесты (1 234 passed, 1 skipped): `python3 -B -m pytest -p no:cacheprovider -q tests/`
 2. Frontend-тесты (33 файла, 136 passed): `cd frontend && npx vitest run`
 3. Оффлайн-прогон G1 — G5 + LaTeX + SHA-256: `python3 -B tools/run_thesis_protocol.py --parquet <parquet> --symbol BTCUSDT --output-dir <out>`
-4. Аудит мультистратегического портфельного движка V4 (`4h`, 47 пар, 3 года): `python3 -B tools/run_portfolio_engine.py --universe <universe.json.gz> --out <report.json>`
+4. Полный эмпирический и эконометрический аудит NeuCast V5 (WS1 + WS2 + WS3): `PYTHONPATH=. python3 -B tools/evaluate_neucast_v5_suite.py`
 5. Тест Дибольда-Мариано (HLN): `python3 -B -m tools.diebold_mariano --errors-a <a.npy> --errors-b <b.npy> --horizon 1`
 6. Сборка `Diplom_2026.docx` (ГОСТ / КФУ): `node tools/build_diploma.js`
 

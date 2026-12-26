@@ -81,6 +81,24 @@ class PortfolioEngineConfig:
     gp_phi: float = 0.12
     gp_deadzone: float = 0.02
 
+    # V5 risk-geometry upgrades (opt-in so V4 configs stay 100% bit-identical):
+    # - Ledoit-Wolf (2020) analytical nonlinear shrinkage covariance
+    # - Marchenko-Pastur PC1 neutrality + secondary PC2..PC4 exposure caps
+    # - Diagonal-cost Matrix Garleanu-Pedersen multi-asset smoothing
+    # - Causal 4h Basis/Funding/Taker-Imbalance crowding tail de-risking gate
+    use_eigenfactor_mn: bool = False
+    cov_window_days: int = 30
+    cov_reestimate_bars: int = 6
+    secondary_pc_cap: float = 0.18
+    max_neutral_pcs: int = 4
+    use_matrix_gp: bool = False
+    matrix_gp_target_trace_phi: float = 0.12
+    matrix_gp_illiq_weight: float = 0.25
+    use_4h_crowding_gate: bool = False
+    crowding_gate_q0: float = 2.0
+    crowding_gate_q1: float = 4.0
+    crowding_gate_gmin: float = 0.35
+
     # Transaction cost assumptions (bps per side)
     futures_fee_bps_per_side: float = 5.0
     carry_two_leg_fee_bps_per_side: float = 12.5
@@ -331,6 +349,9 @@ def run_multi_sleeve_portfolio(
     spot1_m = np.column_stack([aligned[s]["spot_ret_next"].fillna(0.0).to_numpy(dtype=float) for s in syms])
     fund_next_m = np.column_stack([aligned[s]["funding_next"].fillna(0.0).to_numpy(dtype=float) for s in syms])
     basis_m = np.column_stack([aligned[s]["basis_bps"].fillna(0.0).to_numpy(dtype=float) for s in syms])
+    ret_obs_m = np.zeros((n_t, n_s), dtype=float)
+    pti_4h_m = np.zeros((n_t, n_s), dtype=float)
+    illiq_m = np.ones((n_t, n_s), dtype=float)
 
     ann_fund_m = np.zeros((n_t, n_s), dtype=float)
     rv_m = np.zeros((n_t, n_s), dtype=float)
@@ -353,6 +374,17 @@ def run_multi_sleeve_portfolio(
         h = d["high"].astype(float)
         lo = d["low"].astype(float)
         r = (c / c.shift(1) - 1.0).fillna(0.0)
+        ret_obs_m[:, j] = r.to_numpy(dtype=float)
+
+        if "taker_buy_base" in d.columns and "vol" in d.columns:
+            v_tot = d["vol"].astype(float).clip(lower=1e-9)
+            tb = d["taker_buy_base"].astype(float).fillna(0.5 * v_tot)
+            ti_4h = ((2.0 * tb - v_tot) / v_tot).clip(-1.0, 1.0)
+            pti_4h_m[:, j] = ti_4h.ewm(span=3, adjust=False).mean().fillna(0.0).to_numpy(dtype=float)
+        if "qvol" in d.columns:
+            qv = d["qvol"].astype(float).rolling(30, min_periods=6).mean().clip(lower=1e3)
+            # Cross-sectionally comparable Amihud-like relative cost proxy (1 / sqrt(dollar_volume))
+            illiq_m[:, j] = (1.0 / np.sqrt(qv)).ffill().fillna(1e-3).to_numpy(dtype=float)
 
         rv14 = r.rolling(14 * BARS_PER_DAY_4H, min_periods=12).std().clip(lower=1e-4)
         rv30 = r.rolling(30 * BARS_PER_DAY_4H, min_periods=24).std().clip(lower=1e-4)
@@ -443,10 +475,41 @@ def run_multi_sleeve_portfolio(
                     cnt += 1
         w_carry[t] = cur_c
 
+    # ── V5 Nonlinear Shrinkage Covariance & MP Spectrum (cached every cov_reestimate_bars) ──
+    cov_cache: list[dict[str, Any] | None] = [None] * n_t
+    if cfg.use_eigenfactor_mn or cfg.use_matrix_gp:
+        from app.highfreq.portfolio_v5_risk import analytical_nonlinear_shrinkage_cov
+
+        cov_win = max(24, int(cfg.cov_window_days) * BARS_PER_DAY_4H)
+        reest = max(1, int(cfg.cov_reestimate_bars))
+        last_spec: dict[str, Any] | None = None
+        for t in range(n_t):
+            if last_spec is None or (t % reest == 0):
+                start_w = max(1, t + 1 - cov_win)
+                win_slice = ret_obs_m[start_w : t + 1]
+                last_spec = analytical_nonlinear_shrinkage_cov(win_slice)
+            cov_cache[t] = last_spec
+
     # ── Sleeve 2: Cross-Sectional Market-Neutral (Carry + Momentum + Low-Vol BAB) ──
     z_aqr = (_cross_sectional_zscore(f_carry) + _cross_sectional_zscore(f_mom) + _cross_sectional_zscore(f_bab)) / 3.0
     mn_raw = z_aqr / np.clip(rv_m, 0.005, 0.08)
-    if cfg.beta_neutral_mn:
+    if cfg.use_eigenfactor_mn:
+        from app.highfreq.portfolio_v5_risk import eigenfactor_neutralize_and_cap
+
+        mn_aim = np.zeros_like(mn_raw, dtype=float)
+        for t in range(n_t):
+            spec_t = cov_cache[t]
+            assert spec_t is not None
+            mn_aim[t] = eigenfactor_neutralize_and_cap(
+                mn_raw[t],
+                spec_t["eigvals_raw"],
+                spec_t["eigvecs"],
+                spec_t["mp_upper"],
+                vol=spec_t["vol"],
+                secondary_pc_cap=cfg.secondary_pc_cap,
+                max_pcs=cfg.max_neutral_pcs,
+            )
+    elif cfg.beta_neutral_mn:
         mn_aim = beta_neutralize_weights(mn_raw, beta_m)
     else:
         mn_raw = mn_raw - np.mean(mn_raw, axis=1, keepdims=True)
@@ -472,6 +535,21 @@ def run_multi_sleeve_portfolio(
         * math.sqrt(BARS_PER_YEAR_4H)
     ).fillna(0.45).clip(0.15, 1.50).to_numpy()
     w_cta_aim = cta_aim * np.minimum(cfg.cta_max_leverage, cfg.cta_target_vol / cta_unit_vol)[:, None]
+
+    # ── Optional V5 4h Basis/Funding/Taker-Flow Crowding Tail Gate on CTA & Carry ──
+    if cfg.use_4h_crowding_gate:
+        from app.highfreq.crowding_risk_gate import _causal_positive_ts_zscore
+
+        win_q = 42 * BARS_PER_DAY_4H
+        q_4h = (
+            _causal_positive_ts_zscore(np.abs(basis_m), window=win_q, min_periods=24)
+            + _causal_positive_ts_zscore(np.abs(ann_fund_m), window=win_q, min_periods=24)
+            + _causal_positive_ts_zscore(np.abs(pti_4h_m), window=win_q, min_periods=24)
+        )
+        dq = max(1e-6, cfg.crowding_gate_q1 - cfg.crowding_gate_q0)
+        g_4h = np.clip(1.0 - 0.75 * ((q_4h - cfg.crowding_gate_q0) / dq), cfg.crowding_gate_gmin, 1.0)
+        same_dir = (np.sign(w_cta_aim) == np.sign(ret_obs_m)) & (np.abs(ret_obs_m) > 0.0)
+        w_cta_aim = np.where(same_dir, g_4h * w_cta_aim, w_cta_aim)
 
     # ── Internal Netting of Perpetual Sleeves + Idle-Carry Redeployment + Causal Vol Ceiling ──
     active_sum = max(1e-9, cfg.w_market_neutral + cfg.w_trend_cta)
@@ -509,11 +587,39 @@ def run_multi_sleeve_portfolio(
     w_perp = np.zeros((n_t, n_s), dtype=float)
     cur_p = np.zeros(n_s, dtype=float)
     dz_per_asset = (cfg.gp_deadzone * cfg.portfolio_scale) / n_s
-    for t in range(n_t):
-        proposed = (1.0 - cfg.gp_phi) * cur_p + cfg.gp_phi * w_perp_target[t]
-        move = np.abs(proposed - cur_p) >= dz_per_asset
-        cur_p = np.where(move, proposed, cur_p)
-        w_perp[t] = cur_p
+    if cfg.use_matrix_gp:
+        from app.highfreq.portfolio_v5_risk import matrix_garleanu_pedersen_step
+
+        phi_ref = min(max(float(cfg.matrix_gp_target_trace_phi), 0.01), 0.80)
+        for t in range(n_t):
+            spec_t = cov_cache[t]
+            assert spec_t is not None
+            cov_t = spec_t["cov"]
+            # Calibrate baseline Omega to the MEDIAN covariance eigenvalue (not mean(diag),
+            # which is 3x inflated by PC1!) so cross-sectional MN directions trade at phi_ref
+            # while PC1/PC2 unhedged factor drift closes rapidly!
+            cov_eigs = np.linalg.eigvalsh(cov_t)
+            med_eig = max(float(np.median(cov_eigs)), 1e-8)
+            om_base = med_eig * ((1.0 - phi_ref) / phi_ref)
+            illiq_row = illiq_m[t] / max(float(np.median(illiq_m[t])), 1e-9) - 1.0
+            illiq_row = np.clip(illiq_row, 0.0, 4.0)
+            cur_p = matrix_garleanu_pedersen_step(
+                cur_p,
+                w_perp_target[t],
+                cov_t,
+                omega_base=om_base * (1.0 - 0.25 * cfg.matrix_gp_illiq_weight),
+                omega_illiquidity_mult=om_base * cfg.matrix_gp_illiq_weight,
+                illiquidity_ratio=illiq_row,
+                risk_aversion_gamma=1.0,
+                deadzone_per_asset=dz_per_asset,
+            )
+            w_perp[t] = cur_p
+    else:
+        for t in range(n_t):
+            proposed = (1.0 - cfg.gp_phi) * cur_p + cfg.gp_phi * w_perp_target[t]
+            move = np.abs(proposed - cur_p) >= dz_per_asset
+            cur_p = np.where(move, proposed, cur_p)
+            w_perp[t] = cur_p
 
     # Optional latency stress shift (+k bars)
     lag = max(0, int(cfg.extra_lag_bars))

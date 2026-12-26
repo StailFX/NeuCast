@@ -284,6 +284,34 @@ class PortableDailyBundle:
         q75 = float(self.spec["conformal_q75_log"])
         q95 = float(self.spec["conformal_q95_log"])
 
+        # V5 Adaptive Conformal (Vol-Normalized NexCP + Gibbs-Candès ACI) on realized
+        # trailing history (strictly causal up to last_dt, zero bundle retraining!):
+        if len(closes) >= 65:
+            from app.highfreq.adaptive_conformal import AdaptiveConformalConfig, run_online_conformal
+
+            y_hist = np.log(np.maximum(closes[1:], 1e-9) / np.maximum(closes[:-1], 1e-9))
+            p_hist = pred_rets[:-1]
+            seed_n = min(40, max(10, len(y_hist) // 3))
+            if len(y_hist) > seed_n + 5:
+                aci90 = run_online_conformal(
+                    y_hist[seed_n:],
+                    p_hist[seed_n:],
+                    val_y_true=y_hist[:seed_n],
+                    val_y_pred=p_hist[:seed_n],
+                    config=AdaptiveConformalConfig(alpha_target=0.10, gamma=0.005, vol_halflife=20.0, ew_halflife=63.0),
+                )
+                aci50 = run_online_conformal(
+                    y_hist[seed_n:],
+                    p_hist[seed_n:],
+                    val_y_true=y_hist[:seed_n],
+                    val_y_pred=p_hist[:seed_n],
+                    config=AdaptiveConformalConfig(alpha_target=0.50, gamma=0.005, vol_halflife=20.0, ew_halflife=63.0),
+                )
+                hw90 = max(1e-4, float(aci90["final_half_width"]))
+                hw50 = min(hw90 * 0.85, max(5e-5, float(aci50["final_half_width"])))
+                q05, q95 = -hw90, hw90
+                q25, q75 = -hw50, hw50
+
         # Damped mean-reverting drift blend over h = 1..days_ahead
         is_crypto = str(self.spec["ticker"]).endswith("-USD")
         if is_crypto:

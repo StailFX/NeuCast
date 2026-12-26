@@ -42,3 +42,17 @@
 40. Moskowitz, T. J. Time Series Momentum [Текст] / T. J. Moskowitz, Y. H. Ooi, L. H. Pedersen // Journal of Financial Economics. — 2012. — Vol. 104, № 2. — P. 228–250.
 41. Frazzini, A. Betting Against Beta [Текст] / A. Frazzini, L. H. Pedersen // Journal of Financial Economics. — 2014. — Vol. 111, № 1. — P. 1–25.
 42. Kolm, P. N. Deep Order Flow Imbalance: Extracting Alpha at Multiple Horizons from the Limit Order Book [Текст] / P. N. Kolm, J. Turiel, N. Westray // Mathematical Finance. — 2023. — Vol. 33, № 4. — P. 1044–1081.
+43. Grossman, S. J. On the Impossibility of Informationally Efficient Markets [Текст] / S. J. Grossman, J. E. Stiglitz // The American Economic Review. — 1980. — Vol. 70, № 3. — P. 393–408.
+44. Budish, E. The High-Frequency Trading Arms Race: Frequent Batch Auctions as a Market Design Response [Текст] / E. Budish, P. Cramton, J. Shim // The Quarterly Journal of Economics. — 2015. — Vol. 130, № 4. — P. 1547–1621.
+45. Shleifer, A. The Limits of Arbitrage [Текст] / A. Shleifer, R. W. Vishny // The Journal of Finance. — 1997. — Vol. 52, № 1. — P. 35–55.
+46. Ledoit, O. Analytical Nonlinear Shrinkage of Large-Dimensional Covariance Matrices [Текст] / O. Ledoit, M. Wolf // The Annals of Statistics. — 2020. — Vol. 48, № 5. — P. 3043–3065.
+47. Cartea, Á. Incorporating Order-Flow into Optimal Execution [Текст] / Á. Cartea, S. Jaimungal // Mathematics and Financial Economics. — 2016. — Vol. 10, № 3. — P. 339–364.
+48. Xu, K. Multi-Level Order-Flow Imbalance in a Limit Order Book [Текст] / K. Xu, M. D. Gould, S. D. Howison // Market Microstructure and Liquidity. — 2018. — Vol. 4, № 3–4. — P. 1950011.
+49. Gibbs, I. Adaptive Conformal Inference Under Distribution Shift [Текст] / I. Gibbs, E. Candès // Advances in Neural Information Processing Systems (NeurIPS). — 2021. — Vol. 34. — P. 1660–1672.
+50. Barber, R. F. Conformal Prediction Beyond Exchangeability [Текст] / R. F. Barber, E. J. Candès, A. Ramdas, R. J. Tibshirani // The Annals of Statistics. — 2023. — Vol. 51, № 2. — P. 816–845.
+51. Bailey, D. H. The Deflated Sharpe Ratio: Correcting for Selection Bias, Backtest Overfitting, and Non-Normality [Текст] / D. H. Bailey, M. López de Prado // The Journal of Portfolio Management. — 2014. — Vol. 40, № 5. — P. 94–107.
+52. Bailey, D. H. The Probability of Backtest Overfitting [Текст] / D. H. Bailey, J. Borwein, M. López de Prado, Q. J. Zhu // Journal of Computational Finance. — 2017. — Vol. 20, № 4. — P. 39–69.
+53. White, H. A Reality Check for Data Snooping [Текст] / H. White // Econometrica. — 2000. — Vol. 68, № 5. — P. 1097–1126.
+54. Romano, J. P. Stepwise Multiple Testing as Formalized Data Snooping [Текст] / J. P. Romano, M. Wolf // Econometrica. — 2005. — Vol. 73, № 4. — P. 1237–1282.
+55. Giacomini, R. Tests of Conditional Predictive Ability [Текст] / R. Giacomini, H. White // Econometrica. — 2006. — Vol. 74, № 6. — P. 1545–1578.
+56. Christoffersen, P. F. Evaluating Interval Forecasts [Текст] / P. F. Christoffersen // International Economic Review. — 1998. — Vol. 39, № 4. — P. 841–862.

@@ -70,6 +70,19 @@ DEFAULT_UNIVERSE_47: tuple[str, ...] = DEFAULT_UNIVERSE_30 + (
 FAPI_BASE = "https://fapi.binance.com"
 SPOT_BASE = "https://api.binance.com"
 
+PORTFOLIO_LIVE_V5_CONFIG = PortfolioEngineConfig(
+    use_eigenfactor_mn=True,
+    secondary_pc_cap=0.22,
+    use_matrix_gp=True,
+    matrix_gp_target_trace_phi=0.12,
+    matrix_gp_illiq_weight=0.25,
+    use_4h_crowding_gate=True,
+    crowding_gate_q0=2.2,
+    crowding_gate_q1=4.2,
+    crowding_gate_gmin=0.45,
+    cov_reestimate_bars=6,
+)
+
 
 @dataclass
 class PortfolioPaperState:
@@ -348,7 +361,25 @@ def _compute_target_signals_at_bar(
         + _cross_sectional_zscore(f_bab)
     ) / 3.0
     mn_raw = z_aqr / np.clip(rv_m, 0.005, 0.08)
-    if cfg.beta_neutral_mn:
+    if cfg.use_eigenfactor_mn and n_s >= 3:
+        from app.highfreq.portfolio_v5_risk import (
+            analytical_nonlinear_shrinkage_cov,
+            eigenfactor_neutralize_and_cap,
+        )
+
+        cov_win = max(24, int(cfg.cov_window_days) * BARS_PER_DAY_4H)
+        mn_aim = beta_neutralize_weights(mn_raw, beta_m)
+        spec_last = analytical_nonlinear_shrinkage_cov(ret_hist_m[max(1, n_t - cov_win) :])
+        mn_aim[-1] = eigenfactor_neutralize_and_cap(
+            mn_raw[-1],
+            spec_last["eigvals_raw"],
+            spec_last["eigvecs"],
+            spec_last["mp_upper"],
+            vol=spec_last["vol"],
+            secondary_pc_cap=cfg.secondary_pc_cap,
+            max_pcs=cfg.max_neutral_pcs,
+        )
+    elif cfg.beta_neutral_mn:
         mn_aim = beta_neutralize_weights(mn_raw, beta_m)
     else:
         mn_raw = mn_raw - np.mean(mn_raw, axis=1, keepdims=True)
@@ -514,15 +545,49 @@ def step_paper_portfolio(
             w_mn_eff = cfg.w_market_neutral
             w_cta_eff = cfg.w_trend_cta
 
-        # Update Garleanu-Pedersen netted perpetual book
+        # Update Garleanu-Pedersen netted perpetual book (Scalar V4 or Matrix V5)
         new_p: dict[str, float] = {}
         dp_sum = 0.0
-        for s in syms:
-            target_s = cfg.portfolio_scale * (w_mn_eff * w_mn_now[s] + w_cta_eff * w_cta_now[s])
-            proposed = (1.0 - cfg.gp_phi) * cur_p[s] + cfg.gp_phi * target_s
-            nw = proposed if abs(proposed - cur_p[s]) >= dz_per_asset else cur_p[s]
-            dp_sum += abs(nw - cur_p[s])
-            new_p[s] = float(nw)
+        target_vec = np.array(
+            [cfg.portfolio_scale * (w_mn_eff * w_mn_now[s] + w_cta_eff * w_cta_now[s]) for s in syms],
+            dtype=float,
+        )
+        cur_vec = np.array([cur_p[s] for s in syms], dtype=float)
+        if cfg.use_matrix_gp and n_s >= 3 and pos_i >= 12:
+            from app.highfreq.portfolio_v5_risk import (
+                analytical_nonlinear_shrinkage_cov,
+                matrix_garleanu_pedersen_step,
+            )
+
+            cov_win = max(24, int(cfg.cov_window_days) * BARS_PER_DAY_4H)
+            ret_win = np.column_stack([
+                aligned[s]["fut_ret_bar"].iloc[max(1, pos_i + 1 - cov_win) : pos_i + 1].fillna(0.0).to_numpy(dtype=float)
+                for s in syms
+            ])
+            spec_gp = analytical_nonlinear_shrinkage_cov(ret_win)
+            cov_t = spec_gp["cov"]
+            phi_ref = min(max(float(cfg.matrix_gp_target_trace_phi), 0.01), 0.80)
+            med_eig = max(float(np.median(np.linalg.eigvalsh(cov_t))), 1e-8)
+            om_base = med_eig * ((1.0 - phi_ref) / phi_ref)
+            new_vec = matrix_garleanu_pedersen_step(
+                cur_vec,
+                target_vec,
+                cov_t,
+                omega_base=om_base,
+                risk_aversion_gamma=1.0,
+                deadzone_per_asset=dz_per_asset,
+            )
+            for j_s, s in enumerate(syms):
+                nw = float(new_vec[j_s])
+                dp_sum += abs(nw - cur_p[s])
+                new_p[s] = nw
+        else:
+            for j_s, s in enumerate(syms):
+                target_s = float(target_vec[j_s])
+                proposed = (1.0 - cfg.gp_phi) * cur_p[s] + cfg.gp_phi * target_s
+                nw = proposed if abs(proposed - cur_p[s]) >= dz_per_asset else cur_p[s]
+                dp_sum += abs(nw - cur_p[s])
+                new_p[s] = float(nw)
 
         # Dual fee schedule accounting (Retail Taker 5/12.5 bps & VIP Maker 2/4 bps)
         fee_retail_r = dp_sum * (5.0 / 1e4) + dc_sum * (12.5 / 1e4)
@@ -553,7 +618,11 @@ def step_paper_portfolio(
         state.w_perp = new_p
         state.w_carry = new_c
         state.carry_hold_age = dict(age_c)
-        state.engine_version = "v4_47pair_volcap_beta_neutral"
+        state.engine_version = (
+            f"v5_{len(syms)}pair_nls_mp_matrixgp"
+            if (cfg.use_eigenfactor_mn or cfg.use_matrix_gp)
+            else f"v4_{len(syms)}pair_volcap_beta_neutral"
+        )
         state.gross_perp_leverage = float(sum(abs(new_p[s] - new_c[s]) for s in syms))
         state.gross_spot_exposure = float(sum(abs(new_c[s]) for s in syms))
         state.net_market_beta = float(sum(new_p[s] * beta_now[s] for s in syms))
@@ -718,13 +787,18 @@ def run_once(
     prom_path = state_dir / "portfolio_paper.prom"
 
     state = load_paper_state(state_path, initial_capital_usd=initial_capital_usd)
-    state.engine_version = f"v4_{len(symbols)}pair_volcap_beta_neutral"
+    live_cfg = PORTFOLIO_LIVE_V5_CONFIG if len(symbols) >= 15 else PortfolioEngineConfig()
+    state.engine_version = (
+        f"v5_{len(symbols)}pair_nls_mp_matrixgp"
+        if (live_cfg.use_eigenfactor_mn or live_cfg.use_matrix_gp)
+        else f"v4_{len(symbols)}pair_volcap_beta_neutral"
+    )
     aligned, idx, _ = fetch_live_universe_4h(
         symbols=symbols,
         lookback_days=lookback_days,
         http_get_json=http_get_json,
     )
-    state, new_entries = step_paper_portfolio(state, aligned, idx)
+    state, new_entries = step_paper_portfolio(state, aligned, idx, config=live_cfg)
 
     if new_entries:
         with open(ledger_path, "a", encoding="utf-8") as lf:
