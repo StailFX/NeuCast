@@ -400,6 +400,7 @@ def _fetch_15m_perp_overlay_predictions(
     perp_weights_root: Path,
     cutoff_sec: int,
     http_get_json: Callable[[str], Any] | None = None,
+    frames_out: dict[str, pd.DataFrame] | None = None,
 ) -> dict[str, tuple[dict[int, float], dict[int, float]]]:
     """Evaluate 1-year trained ``{SYM}_PERP_15m`` bundles on closed 15m USDM Perp + Spot-Basis bars."""
     majors = ("BTCUSDT", "ETHUSDT", "BNBUSDT")
@@ -472,6 +473,9 @@ def _fetch_15m_perp_overlay_predictions(
         logger.warning("15m Perp overlay kline fetch skipped (falling back to L2): %s", exc)
         return {}
 
+    if frames_out is not None:
+        frames_out.update({sym: frame.copy() for sym, frame in perp_frames.items()})
+
     out: dict[str, tuple[dict[int, float], dict[int, float]]] = {}
     for sym, p_bundle in active_bundles.items():
         if sym not in perp_frames:
@@ -497,6 +501,7 @@ def step_hft_horizons(
     oi_radar: list[dict[str, Any]] | None = None,
     now_sec: int | None = None,
     http_get_json: Callable[[str], Any] | None = None,
+    high_leverage_inputs: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Advance 1m, 5m, and 15m books & forecasts causally across newly closed L2 bars."""
     if df_sec.empty:
@@ -515,12 +520,14 @@ def step_hft_horizons(
             continue
 
         perp_15m_overlay: dict[str, tuple[dict[int, float], dict[int, float]]] = {}
+        perp_15m_frames: dict[str, pd.DataFrame] = {}
         if bm == 15:
             perp_15m_overlay = _fetch_15m_perp_overlay_predictions(
                 bars_map,
                 perp_weights_root=perp_weights_root,
                 cutoff_sec=cutoff,
                 http_get_json=http_get_json,
+                frames_out=perp_15m_frames,
             )
 
         sym_data: dict[str, dict[str, Any]] = {}
@@ -593,6 +600,21 @@ def step_hft_horizons(
 
         if not sym_data or not common_bsecs:
             continue
+
+        if bm == 15 and high_leverage_inputs is not None:
+            klines_15m = high_leverage_inputs.setdefault("klines_15m", {})
+            probs_15m = high_leverage_inputs.setdefault("probs_15m", {})
+            tox_15m = high_leverage_inputs.setdefault("tox_15m", {})
+            for sym, sd in sym_data.items():
+                frame = perp_15m_frames.get(sym)
+                if frame is None:
+                    # Do not feed spot/L2 microprice bars into a futures
+                    # liquidation simulator. The hook waits for real USDM
+                    # OHLCV frames from the perp overlay instead.
+                    continue
+                klines_15m[sym] = frame.copy()
+                probs_15m[sym] = dict(sd["prob_by_sec"])
+                tox_15m[sym] = dict(sd["tox_by_sec"])
 
         sorted_secs = sorted(common_bsecs)
         last_key = book.get("last_bar_key")
@@ -704,6 +726,7 @@ def step_1h_crypto_swing(
     perp_weights_root: Path = DEFAULT_PERP_WEIGHTS,
     http_get_json: Callable[[str], Any] | None = None,
     sleep_sec: float = 0.03,
+    high_leverage_inputs: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Advance the 1-Hour 15-Pair USDM Perpetual ML + Swing + OI Crowding Book on closed 1h bars."""
     getter = http_get_json or _default_http_get_json
@@ -917,6 +940,15 @@ def step_1h_crypto_swing(
             [f for f in emitted_fc if f["bar_key"] == last_k],
             key=lambda r: -abs(float(r["position_weight"])),
         )
+    if high_leverage_inputs is not None:
+        high_leverage_inputs["klines_1h"] = {s: d.copy() for s, d in perp_feature_frames.items()}
+        p_matrix = ml_prob_mat
+        if p_matrix is None:
+            p_matrix = np.clip(0.5 + 0.25 * np.tanh(raw_score), 0.01, 0.99)
+        high_leverage_inputs["probs_1h"] = {
+            s: {int(sec): float(p_matrix[i, j]) for i, sec in enumerate(secs)}
+            for j, s in enumerate(syms)
+        }
     book["live_accuracy"] = _settle_and_enqueue_forecasts(
         arena_dir,
         horizon="1h",
@@ -1235,6 +1267,12 @@ def build_unified_arena_snapshot(
     out["updated_at_utc"] = datetime.now(timezone.utc).isoformat()
     out["horizons_summary"] = horizons_summary
     out["turbo_4h_35x"] = turbo_4h
+    # Keep the high-leverage league as a read-only SIM-ONLY view of its
+    # independently persisted state. The summary cold-starts safely when the
+    # league has not received its first live tick yet.
+    from app.highfreq.high_leverage_futures import build_high_leverage_summary
+
+    out["high_leverage_league"] = build_high_leverage_summary(paper_root / "arena", paper_root)
     out["showcase_accounts"] = [
         turbo_4h,
         {
@@ -1323,6 +1361,12 @@ def format_arena_prometheus_metrics(snapshot: dict[str, Any]) -> str:
     for h in snapshot.get("horizons_summary", []):
         if h.get("live_cov90_pct") is not None:
             lines.append(f'neucast_arena_live_cov90_pct{{horizon="{h["horizon"]}"}} {float(h["live_cov90_pct"]):.2f}')
+
+    from app.highfreq.high_leverage_futures import format_high_leverage_prometheus_metrics
+
+    high_leverage_metrics = format_high_leverage_prometheus_metrics(snapshot.get("high_leverage_league") or [])
+    if high_leverage_metrics:
+        lines.append(high_leverage_metrics.rstrip("\n"))
 
     lines += [
         "# HELP neucast_arena_forecast_ret_pct Latest point forecast return percentage by horizon and symbol",
@@ -1444,6 +1488,64 @@ async def _fetch_intraday_pg_inputs(dsn: str, lookback_hours: int = 14) -> tuple
     return df_sec, fut_latest, oi_radar, now_sec
 
 
+def _sanitize_high_leverage_klines(raw: Any) -> dict[str, pd.DataFrame]:
+    """Keep only finite, closed OHLC rows suitable for the SIM physics engine."""
+    required = {"open_sec", "open", "high", "low", "close"}
+    clean: dict[str, pd.DataFrame] = {}
+    if not isinstance(raw, dict):
+        return clean
+    for symbol, frame in raw.items():
+        if not isinstance(frame, pd.DataFrame) or not required.issubset(frame.columns):
+            continue
+        d = frame.copy()
+        for col in required:
+            d[col] = pd.to_numeric(d[col], errors="coerce")
+        valid = (
+            d[list(required)].notna().all(axis=1)
+            & np.isfinite(d[list(required)]).all(axis=1)
+            & (d["open_sec"] >= 0)
+            & (d["open"] > 0)
+            & (d["high"] > 0)
+            & (d["low"] > 0)
+            & (d["close"] > 0)
+            & (d["high"] >= d["low"])
+        )
+        d = d.loc[valid].drop_duplicates("open_sec").sort_values("open_sec").reset_index(drop=True)
+        if d.empty:
+            continue
+        if "funding_obs" not in d.columns:
+            d["funding_obs"] = 0.0
+        clean[str(symbol)] = d
+    return clean
+
+
+def advance_high_leverage_collector_hook(
+    arena_dir: Path,
+    *,
+    paper_root: Path,
+    collector_inputs: dict[str, Any],
+    oi_map: dict[str, dict[str, Any]],
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Advance the SIM-ONLY leverage league from transient closed-bar inputs.
+
+    The input dictionary is owned by the current collector tick and is never
+    attached to ``arena_state`` or serialized. Missing maps are treated as an
+    empty feed so a cold or partially available collector cannot mutate equity.
+    """
+    from app.highfreq.high_leverage_futures import step_high_leverage_live_league
+
+    return step_high_leverage_live_league(
+        arena_dir,
+        paper_root=paper_root,
+        klines_15m=_sanitize_high_leverage_klines(collector_inputs.get("klines_15m")),
+        probs_15m=dict(collector_inputs.get("probs_15m") or {}),
+        tox_15m=dict(collector_inputs.get("tox_15m") or {}),
+        klines_1h=_sanitize_high_leverage_klines(collector_inputs.get("klines_1h")),
+        probs_1h=dict(collector_inputs.get("probs_1h") or {}),
+        oi_map=dict(oi_map or {}),
+    )
+
+
 def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     parser = argparse.ArgumentParser(description="NeuCast Multi-Horizon Forecasting & Paper-Trading Arena (SIM-ONLY)")
@@ -1462,6 +1564,7 @@ def main() -> None:
     arena_state = load_arena_state(arena_dir)
 
     n_hft_led, n_1h_led, n_1d_led = 0, 0, 0
+    hl_events: list[dict[str, Any]] = []
     if args.mode in ("intraday", "all"):
         dsn = os.environ.get("DATABASE_URL", "").strip()
         if not dsn:
@@ -1469,29 +1572,44 @@ def main() -> None:
         df_sec, fut_latest, oi_radar, now_sec = asyncio.run(
             _fetch_intraday_pg_inputs(dsn, lookback_hours=args.lookback_hours),
         )
-        n_hft_led = len(
-            step_hft_horizons(
+        hl_inputs: dict[str, Any] = {
+            "klines_15m": {}, "probs_15m": {}, "tox_15m": {},
+            "klines_1h": {}, "probs_1h": {},
+        }
+        n_hft_led = len(step_hft_horizons(
+            arena_state,
+            arena_dir,
+            df_sec,
+            hft_weights_root=args.hft_weights,
+            perp_weights_root=args.perp_weights,
+            fut_latest=fut_latest,
+            oi_radar=oi_radar,
+            now_sec=now_sec,
+            high_leverage_inputs=hl_inputs,
+        ))
+        try:
+            n_1h_led = len(step_1h_crypto_swing(
                 arena_state,
                 arena_dir,
-                df_sec,
-                hft_weights_root=args.hft_weights,
-                perp_weights_root=args.perp_weights,
-                fut_latest=fut_latest,
                 oi_radar=oi_radar,
-                now_sec=now_sec,
-            )
-        )
-        try:
-            n_1h_led = len(
-                step_1h_crypto_swing(
-                    arena_state,
-                    arena_dir,
-                    oi_radar=oi_radar,
-                    perp_weights_root=args.perp_weights,
-                )
-            )
+                perp_weights_root=args.perp_weights,
+                high_leverage_inputs=hl_inputs,
+            ))
         except Exception as exc:
             logger.warning("1h swing step skipped (non-fatal): %s", exc)
+        try:
+            _, hl_events = advance_high_leverage_collector_hook(
+                arena_dir,
+                paper_root=args.paper_root,
+                collector_inputs=hl_inputs,
+                oi_map={
+                    str(r["symbol"]): r
+                    for r in oi_radar
+                    if isinstance(r, dict) and r.get("symbol")
+                },
+            )
+        except Exception as exc:
+            logger.warning("high-leverage SIM hook skipped (non-fatal): %s", exc)
 
     if args.mode in ("daily", "all"):
         n_1d_led = len(
@@ -1514,6 +1632,10 @@ def main() -> None:
         except OSError:
             pass
 
+    if args.notify_telegram and hl_events:
+        from app.highfreq.high_leverage_futures import format_high_leverage_telegram_report
+
+        send_telegram_notification(format_high_leverage_telegram_report(snapshot.get("high_leverage_league") or []))
     if args.notify_telegram and (n_1d_led > 0 or args.mode == "all"):
         send_telegram_notification(format_arena_telegram_digest(snapshot))
 
