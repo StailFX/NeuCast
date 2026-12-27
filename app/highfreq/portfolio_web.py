@@ -178,10 +178,10 @@ _DASHBOARD_HTML = """<!doctype html>
         <thead>
           <tr>
             <th>Horizon</th><th>Strategy &amp; Universe</th>
-            <th class="num">Gross (0bp)</th><th class="num">Maker Equity</th>
-            <th class="num">Maker Return</th><th class="num">Retail Equity</th>
-            <th class="num">MaxDD</th><th class="num">Bars</th>
-            <th class="num">Active Pos</th><th class="num">Live Hit / Cov90</th>
+            <th class="num">MM Rebate (-0.5bp)</th><th class="num">VIP9 (0bp)</th>
+            <th class="num">Maker Equity</th><th class="num">Maker Return</th>
+            <th class="num">Retail Equity</th><th class="num">MaxDD</th>
+            <th class="num">Bars</th><th class="num">Active Pos</th><th class="num">Live Hit / Cov90</th>
           </tr>
         </thead>
         <tbody id="arena_books_body"></tbody>
@@ -432,12 +432,17 @@ async function refresh() {
     const cap = st.initial_capital_usd || 10000;
 
     document.getElementById('arena_sub').textContent =
-      `Updated: ${ar.updated_at_utc || 'initializing'} · Independent $10,000 paper books across 6 horizons`;
-    document.getElementById('arena_books_body').innerHTML = (ar.horizons_summary || []).map(h => {
+      `Updated: ${ar.updated_at_utc || 'initializing'} · Independent $10,000 paper books across 6 horizons + 4h 3.5x Turbo Futures & HFT MM Rebate`;
+    const arenaRows = (ar.horizons_summary || []).slice();
+    if (ar.turbo_4h_35x) { arenaRows.push(ar.turbo_4h_35x); }
+    document.getElementById('arena_books_body').innerHTML = arenaRows.map(h => {
       const rCls = h.return_maker_pct >= 0 ? 'pos' : 'neg';
+      const mmEq = h.equity_mm_rebate_usd != null ? h.equity_mm_rebate_usd : h.equity_gross_usd;
+      const mmCls = mmEq >= 10000 ? 'pos' : '';
       const accStr = (h.live_dir_acc_pct != null ? `${h.live_dir_acc_pct}%` : '—') +
                      ' / ' + (h.live_cov90_pct != null ? `${h.live_cov90_pct}%` : '—');
       return `<tr><td><b>${h.horizon}</b></td><td>${h.label}</td>` +
+             `<td class="num ${mmCls}"><b>${fmtUsd(mmEq)}</b></td>` +
              `<td class="num">${fmtUsd(h.equity_gross_usd)}</td>` +
              `<td class="num"><b>${fmtUsd(h.equity_maker_usd)}</b></td>` +
              `<td class="num ${rCls}"><b>${fmtPct(h.return_maker_pct)}</b></td>` +

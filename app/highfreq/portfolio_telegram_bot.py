@@ -110,7 +110,7 @@ def build_command_reply(
     if cmd in ("/start", "/help"):
         return (
             "<b>NeuCast Quant Control Bot (SIM-ONLY)</b>\n\n"
-            "/arena — Multi-Horizon Arena (1m, 5m, 15m, 1h, 4h V5, 1d–30d)\n"
+            "/arena — Multi-Horizon Arena + 4h 3.5x Turbo + HFT MM Rebate\n"
             "/portfolio — V5 47-pair equity, PnL, leverage & beta\n"
             "/positions — top Longs, Shorts & Carry coins\n"
             "/ledger — last 6 closed 4h bars (24h)\n"
@@ -390,7 +390,8 @@ def run_polling_loop(
             "setMyCommands",
             {
                 "commands": json.dumps([
-                    {"command": "portfolio", "description": "Live V4 47-pair equity, PnL & risk"},
+                    {"command": "arena", "description": "Multi-Horizon Arena + 4h 3.5x Turbo + MM Rebate"},
+                    {"command": "portfolio", "description": "Live V5 47-pair equity, PnL & risk"},
                     {"command": "positions", "description": "Top Longs, Shorts & Carry coins"},
                     {"command": "forecast", "description": "30d Conformal forecast (e.g. /forecast NVDA)"},
                     {"command": "squeezes", "description": "7d OI Z-score & Long/Short Squeeze Radar"},

@@ -1,0 +1,119 @@
+{
+  "bundles": [
+    {
+      "active_version": "20261227_perp_v1",
+      "bundle_relpath": "PERP_15P_1h/20261227_perp_v1",
+      "horizon_label": "1h",
+      "metrics": {
+        "blend_w_cb": 1.0,
+        "holdout_big_move_acc_pct": 51.57,
+        "holdout_dir_acc_pct": 51.84,
+        "holdout_ece": 0.0051,
+        "holdout_roc_auc": 0.5232,
+        "holdout_top20_conf_acc_pct": 53.66,
+        "n_holdout": 64297,
+        "n_train": 208872,
+        "n_val": 48156,
+        "per_symbol_holdout_dir_acc_pct": {
+          "ADAUSDT": 51.74,
+          "ATOMUSDT": 53.74,
+          "AVAXUSDT": 52.71,
+          "BNBUSDT": 50.3,
+          "BTCUSDT": 52.18,
+          "DOGEUSDT": 51.82,
+          "DOTUSDT": 52.85,
+          "ETHUSDT": 51.9,
+          "LINKUSDT": 51.82,
+          "LTCUSDT": 51.36,
+          "NEARUSDT": 52.61,
+          "SOLUSDT": 51.94,
+          "TRXUSDT": 49.39,
+          "UNIUSDT": 51.48,
+          "XRPUSDT": 51.51
+        },
+        "pesaran_timmermann_pvalue": 0.0,
+        "pesaran_timmermann_z": 9.156,
+        "selected_train_regime": "single"
+      },
+      "slot": "PERP_15P_1h",
+      "updated_at_utc": "2026-12-27T04:48:37.086024+00:00"
+    },
+    {
+      "active_version": "20261227_perp_v1",
+      "bundle_relpath": "BTCUSDT_PERP_15m/20261227_perp_v1",
+      "horizon_label": "15m",
+      "metrics": {
+        "blend_w_cb": 0.75,
+        "holdout_big_move_acc_pct": 51.45,
+        "holdout_dir_acc_pct": 51.12,
+        "holdout_ece": 0.0269,
+        "holdout_roc_auc": 0.5227,
+        "holdout_top20_conf_acc_pct": 53.61,
+        "n_holdout": 6809,
+        "n_train": 22124,
+        "n_val": 5103,
+        "per_symbol_holdout_dir_acc_pct": {
+          "BTCUSDT": 51.12
+        },
+        "pesaran_timmermann_pvalue": 0.011445,
+        "pesaran_timmermann_z": 2.2753,
+        "selected_train_regime": "single"
+      },
+      "slot": "BTCUSDT_PERP_15m",
+      "updated_at_utc": "2026-12-27T04:48:38.667289+00:00"
+    },
+    {
+      "active_version": "20261227_perp_v1",
+      "bundle_relpath": "ETHUSDT_PERP_15m/20261227_perp_v1",
+      "horizon_label": "15m",
+      "metrics": {
+        "blend_w_cb": 1.0,
+        "holdout_big_move_acc_pct": 49.73,
+        "holdout_dir_acc_pct": 51.93,
+        "holdout_ece": 0.0203,
+        "holdout_roc_auc": 0.535,
+        "holdout_top20_conf_acc_pct": 54.07,
+        "n_holdout": 6953,
+        "n_train": 22592,
+        "n_val": 5211,
+        "per_symbol_holdout_dir_acc_pct": {
+          "ETHUSDT": 51.93
+        },
+        "pesaran_timmermann_pvalue": 0.000254,
+        "pesaran_timmermann_z": 3.4763,
+        "selected_train_regime": "single"
+      },
+      "slot": "ETHUSDT_PERP_15m",
+      "updated_at_utc": "2026-12-27T04:48:40.601539+00:00"
+    },
+    {
+      "active_version": "20261227_perp_v1",
+      "bundle_relpath": "BNBUSDT_PERP_15m/20261227_perp_v1",
+      "horizon_label": "15m",
+      "metrics": {
+        "blend_w_cb": 0.75,
+        "holdout_big_move_acc_pct": 49.71,
+        "holdout_dir_acc_pct": 50.95,
+        "holdout_ece": 0.011,
+        "holdout_roc_auc": 0.5134,
+        "holdout_top20_conf_acc_pct": 51.58,
+        "n_holdout": 6872,
+        "n_train": 22328,
+        "n_val": 5150,
+        "per_symbol_holdout_dir_acc_pct": {
+          "BNBUSDT": 50.95
+        },
+        "pesaran_timmermann_pvalue": 0.039451,
+        "pesaran_timmermann_z": 1.7571,
+        "selected_train_regime": "single"
+      },
+      "slot": "BNBUSDT_PERP_15m",
+      "updated_at_utc": "2026-12-27T04:48:41.725534+00:00"
+    }
+  ],
+  "elapsed_seconds": 11.93,
+  "generated_at_utc": "2026-12-27T04:48:41.727508+00:00",
+  "prefix_invariance_max_diff": 0.0,
+  "report_sha256": "310eb8d73724b9f6502acf9f8c328b405a9e4ce5308babc8892ef584d4a9199b",
+  "trained_on": "MacBook-AppleSilicon-Local"
+}

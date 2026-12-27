@@ -1,42 +1,51 @@
 {
   "uid": "neucast-multi-horizon-arena",
-  "title": "NeuCast Multi-Horizon Forecasting & Paper-Trading Arena (1m · 5m · 15m · 1h · 4h · 1d)",
-  "tags": ["neucast", "arena", "multi-horizon", "forecasts", "paper-trading", "v5"],
+  "title": "NeuCast Multi-Horizon Forecasting & Paper-Trading Arena (1m MM · 5m · 15m Perp ML · 1h Perp ML · 4h V5 · 4h 3.5x Turbo · 1d)",
+  "tags": ["neucast", "arena", "multi-horizon", "forecasts", "paper-trading", "v5", "futures", "hft-mm"],
   "timezone": "utc",
   "schemaVersion": 39,
-  "version": 1,
+  "version": 2,
   "refresh": "1m",
   "time": { "from": "now-7d", "to": "now" },
   "panels": [
     {
       "type": "row",
       "id": 100,
-      "title": "6 Independent $10,000 Virtual Paper-Trading Books Across Time Scales (SIM-ONLY)",
+      "title": "Independent $10,000 Virtual Paper-Trading Books + Institutional HFT Market-Maker & 3.5x Turbo Futures Showcases (SIM-ONLY)",
       "gridPos": { "h": 1, "w": 24, "x": 0, "y": 0 }
     },
     {
       "id": 1,
       "type": "stat",
-      "title": "1m HFT Book (L2 + TOX Veto)",
-      "gridPos": { "h": 4, "w": 4, "x": 0, "y": 1 },
+      "title": "1m HFT Market-Maker (-0.5bp Rebate)",
+      "gridPos": { "h": 4, "w": 3, "x": 0, "y": 1 },
       "datasource": { "type": "prometheus", "uid": "prom-tokyo" },
       "fieldConfig": { "defaults": { "unit": "currencyUSD", "decimals": 2 } },
-      "targets": [{ "expr": "neucast_arena_equity_usd{horizon=\"1m\",tier=\"vip_maker\"}", "refId": "A" }]
+      "targets": [{ "expr": "neucast_arena_equity_usd{horizon=\"1m\",tier=\"mm_rebate_05bp\"}", "refId": "A" }]
+    },
+    {
+      "id": 14,
+      "type": "stat",
+      "title": "1m HFT VIP9 Zero-Fee (0bp)",
+      "gridPos": { "h": 4, "w": 3, "x": 3, "y": 1 },
+      "datasource": { "type": "prometheus", "uid": "prom-tokyo" },
+      "fieldConfig": { "defaults": { "unit": "currencyUSD", "decimals": 2 } },
+      "targets": [{ "expr": "neucast_arena_equity_usd{horizon=\"1m\",tier=\"gross_0bp\"}", "refId": "A" }]
     },
     {
       "id": 2,
       "type": "stat",
-      "title": "5m Order-Flow Book",
-      "gridPos": { "h": 4, "w": 4, "x": 4, "y": 1 },
+      "title": "5m HFT Market-Maker (-0.5bp)",
+      "gridPos": { "h": 4, "w": 3, "x": 6, "y": 1 },
       "datasource": { "type": "prometheus", "uid": "prom-tokyo" },
       "fieldConfig": { "defaults": { "unit": "currencyUSD", "decimals": 2 } },
-      "targets": [{ "expr": "neucast_arena_equity_usd{horizon=\"5m\",tier=\"vip_maker\"}", "refId": "A" }]
+      "targets": [{ "expr": "neucast_arena_equity_usd{horizon=\"5m\",tier=\"mm_rebate_05bp\"}", "refId": "A" }]
     },
     {
       "id": 3,
       "type": "stat",
-      "title": "15m L2 + OI Squeeze Book",
-      "gridPos": { "h": 4, "w": 4, "x": 8, "y": 1 },
+      "title": "15m Perp+L2+OI ML (Maker)",
+      "gridPos": { "h": 4, "w": 3, "x": 9, "y": 1 },
       "datasource": { "type": "prometheus", "uid": "prom-tokyo" },
       "fieldConfig": { "defaults": { "unit": "currencyUSD", "decimals": 2 } },
       "targets": [{ "expr": "neucast_arena_equity_usd{horizon=\"15m\",tier=\"vip_maker\"}", "refId": "A" }]
@@ -44,8 +53,8 @@
     {
       "id": 4,
       "type": "stat",
-      "title": "1h Crypto Swing (15 Perps)",
-      "gridPos": { "h": 4, "w": 4, "x": 12, "y": 1 },
+      "title": "1h USDM Perp ML (15 Pairs)",
+      "gridPos": { "h": 4, "w": 3, "x": 12, "y": 1 },
       "datasource": { "type": "prometheus", "uid": "prom-tokyo" },
       "fieldConfig": { "defaults": { "unit": "currencyUSD", "decimals": 2 } },
       "targets": [{ "expr": "neucast_arena_equity_usd{horizon=\"1h\",tier=\"vip_maker\"}", "refId": "A" }]
@@ -53,17 +62,26 @@
     {
       "id": 5,
       "type": "stat",
-      "title": "4h Portfolio V5 (47 Pairs)",
-      "gridPos": { "h": 4, "w": 4, "x": 16, "y": 1 },
+      "title": "4h Portfolio V5 (1x Inst.)",
+      "gridPos": { "h": 4, "w": 3, "x": 15, "y": 1 },
       "datasource": { "type": "prometheus", "uid": "prom-tokyo" },
       "fieldConfig": { "defaults": { "unit": "currencyUSD", "decimals": 2 } },
       "targets": [{ "expr": "neucast_arena_equity_usd{horizon=\"4h\",tier=\"vip_maker\"}", "refId": "A" }]
     },
     {
+      "id": 15,
+      "type": "stat",
+      "title": "4h V5 TURBO FUTURES (3.5x)",
+      "gridPos": { "h": 4, "w": 3, "x": 18, "y": 1 },
+      "datasource": { "type": "prometheus", "uid": "prom-tokyo" },
+      "fieldConfig": { "defaults": { "unit": "currencyUSD", "decimals": 2 } },
+      "targets": [{ "expr": "neucast_arena_equity_usd{horizon=\"4h_35x\",tier=\"vip_maker\"}", "refId": "A" }]
+    },
+    {
       "id": 6,
       "type": "stat",
       "title": "1d Global Meta-Kelly (27 Assets)",
-      "gridPos": { "h": 4, "w": 4, "x": 20, "y": 1 },
+      "gridPos": { "h": 4, "w": 3, "x": 21, "y": 1 },
       "datasource": { "type": "prometheus", "uid": "prom-tokyo" },
       "fieldConfig": { "defaults": { "unit": "currencyUSD", "decimals": 2 } },
       "targets": [{ "expr": "neucast_arena_equity_usd{horizon=\"1d\",tier=\"vip_maker\"}", "refId": "A" }]
@@ -71,24 +89,26 @@
     {
       "id": 7,
       "type": "timeseries",
-      "title": "Multi-Horizon Forward Equity Comparison ($10,000 Starting Capital, Maker/Inst Net)",
+      "title": "Multi-Horizon & 3.5x Turbo Futures Forward Equity ($10,000 Starting Capital, Maker Net)",
       "gridPos": { "h": 9, "w": 12, "x": 0, "y": 5 },
       "datasource": { "type": "prometheus", "uid": "prom-tokyo" },
       "fieldConfig": { "defaults": { "unit": "currencyUSD", "decimals": 2 } },
       "targets": [
-        { "expr": "neucast_arena_equity_usd{tier=\"vip_maker\"}", "legendFormat": "{{horizon}} Net Equity", "refId": "A" }
+        { "expr": "neucast_arena_equity_usd{tier=\"vip_maker\"}", "legendFormat": "{{horizon}} Maker Net", "refId": "A" },
+        { "expr": "neucast_arena_equity_usd{horizon=\"4h_35x\",tier=\"retail_taker\"}", "legendFormat": "4h_35x Turbo (Retail 5bp)", "refId": "B" }
       ]
     },
     {
       "id": 8,
       "type": "timeseries",
-      "title": "Microstructure Friction Decomposition on 1m / 5m / 15m (Gross 0bp vs Maker 2bp)",
+      "title": "HFT Institutional Economics on 1m / 5m / 15m: MM Rebate (-0.5bp) vs VIP9 (0bp) vs Retail Maker (2bp)",
       "gridPos": { "h": 9, "w": 12, "x": 12, "y": 5 },
       "datasource": { "type": "prometheus", "uid": "prom-tokyo" },
       "fieldConfig": { "defaults": { "unit": "currencyUSD", "decimals": 2 } },
       "targets": [
-        { "expr": "neucast_arena_equity_usd{horizon=~\"1m|5m|15m\",tier=\"gross_0bp\"}", "legendFormat": "{{horizon}} Gross (0 bp)", "refId": "A" },
-        { "expr": "neucast_arena_equity_usd{horizon=~\"1m|5m|15m\",tier=\"vip_maker\"}", "legendFormat": "{{horizon}} Maker (2 bp)", "refId": "B" }
+        { "expr": "neucast_arena_equity_usd{horizon=~\"1m|5m|15m\",tier=\"mm_rebate_05bp\"}", "legendFormat": "{{horizon}} MM Rebate (-0.5 bp)", "refId": "A" },
+        { "expr": "neucast_arena_equity_usd{horizon=~\"1m|5m|15m\",tier=\"gross_0bp\"}", "legendFormat": "{{horizon}} VIP9 Zero-Fee (0 bp)", "refId": "B" },
+        { "expr": "neucast_arena_equity_usd{horizon=~\"1m|5m|15m\",tier=\"vip_maker\"}", "legendFormat": "{{horizon}} Retail Maker (2 bp)", "refId": "C" }
       ]
     },
     {
@@ -100,7 +120,7 @@
     {
       "id": 9,
       "type": "timeseries",
-      "title": "Live Intraday Expected Return Forecasts % (1m · 5m · 15m · 1h)",
+      "title": "Live Intraday Expected Return Forecasts % (1m · 5m · 15m Perp+L2 · 1h Perp ML)",
       "gridPos": { "h": 8, "w": 12, "x": 0, "y": 15 },
       "datasource": { "type": "prometheus", "uid": "prom-tokyo" },
       "fieldConfig": { "defaults": { "unit": "percent", "decimals": 3 } },

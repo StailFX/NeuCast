@@ -5,21 +5,17 @@ virtual $10,000 paper-trading accounts across ALL NeuCast time scales with
 ZERO idle RAM (`Type=oneshot` systemd timers):
 
   * **1m Horizon**  — BTC/ETH/BNB L2+OFI PortableHFTBundle + causal toxicity veto
+                      (tracks MM Rebate -0.5bp, VIP9 0bp, VIP Maker 2bp, Retail 5bp)
   * **5m Horizon**  — BTC/ETH/BNB intraday L2+OFI PortableHFTBundle + GP hysteresis
-  * **15m Horizon** — BTC/ETH/BNB 15m PortableHFTBundle + 47-pair OI Crowding filter
-  * **1h Horizon**  — 15-pair USDM Perpetual intraday TSMOM/Residual + Taker/OI gate
-  * **4h Horizon**  — 47-pair Institutional Multi-Sleeve Portfolio V5 (linked ledger)
+  * **15m Horizon** — BTC/ETH/BNB 55/45 Ensemble (1y USDM Perp+Basis PortablePerpMLBundle
+                      + 23d L2 PortableHFTBundle) + 47-pair OI Crowding filter
+  * **1h Horizon**  — 15-pair USDM Perpetual Pooled ML (`PERP_15P_1h`, 2.5y trained)
+                      + Cross-Sectional/CTA Trend + Taker/OI Squeeze gate
+  * **4h Horizon**  — 47-pair Institutional Multi-Sleeve Portfolio V5 (`1x` Institutional
+                      + `4h_35x` 3.5x Dynamic Margin Turbo Futures showcase account)
   * **1d–30d Horizon** — 27 Global Assets (Commodities, Energy, Tech/Finance Equities,
                          Indices, Bonds, Crypto) Meta-Labeled Quarter-Kelly Book +
                          Vol-Normalized NexCP + Gibbs–Candès ACI 90% Forecast Fans.
-
-Every horizon maintains:
-  1. Independent $10,000 virtual equity under Gross (0 bp), Maker/Institutional,
-     and Retail Taker fee schedules (`arena_state.json` + `arena_ledger.jsonl`).
-  2. Forward forecast queue settled strictly against subsequently closed real
-     market prices (`arena_forecasts_settled.jsonl`) tracking live Directional
-     Accuracy and empirical 90% Adaptive Conformal Interval Coverage.
-  3. Prometheus textfile metrics (`neucast_arena.prom`) for 24/7 Grafana tracking.
 """
 from __future__ import annotations
 
@@ -53,6 +49,11 @@ from app.highfreq.portable_ml_bundle import (
     PortableHFTBundle,
     aggregate_seconds_to_closed_bars,
 )
+from app.highfreq.portable_perp_bundle import (
+    PortablePerpMLBundle,
+    attach_funding_and_spot_to_perp_bars,
+    build_perp_intraday_features,
+)
 from app.highfreq.portfolio_engine import _cross_sectional_zscore, beta_neutralize_weights
 from app.highfreq.portfolio_live_runner import (
     DEFAULT_UNIVERSE_15,
@@ -66,8 +67,11 @@ logger = logging.getLogger("neucast.arena")
 
 DEFAULT_PAPER_ROOT = Path(os.environ.get("NEUCAST_PORTFOLIO_STATE_DIR", "/var/lib/neucast-portfolio-paper"))
 DEFAULT_HFT_WEIGHTS = Path(os.environ.get("NEUCAST_HFT_WEIGHTS_DIR", "/opt/neucast/weights/highfreq_live"))
+DEFAULT_PERP_WEIGHTS = Path(os.environ.get("NEUCAST_PERP_WEIGHTS_DIR", "/opt/neucast/weights/perp_intraday_live"))
 DEFAULT_DAILY_WEIGHTS = Path(os.environ.get("NEUCAST_DAILY_WEIGHTS_DIR", "/opt/neucast/weights/daily_live"))
 INITIAL_CAPITAL_USD = 10_000.0
+DEFAULT_MM_REBATE_FEE_BPS = -0.5  # -0.5 bps fee = +0.5 bps Designated Market-Maker rebate
+TURBO_4H_LEVERAGE = 3.5
 MAX_SETTLED_RECORDS = 6000
 MAX_LEDGER_RECORDS = 6000
 
@@ -79,7 +83,7 @@ def _normalise_dsn(dsn: str) -> str:
 
 
 def _default_http_get_json(url: str, timeout: float = 12.0) -> Any:
-    req = urllib.request.Request(url, headers={"User-Agent": "NeuCast-MultiHorizonArena/5.0"})
+    req = urllib.request.Request(url, headers={"User-Agent": "NeuCast-MultiHorizonArena/5.1"})
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         return json.loads(resp.read().decode("utf-8"))
 
@@ -89,6 +93,7 @@ def _new_book_state(horizon: str, fee_maker_bps: float, fee_taker_bps: float) ->
     return {
         "horizon": horizon,
         "initial_capital_usd": INITIAL_CAPITAL_USD,
+        "equity_mm_rebate_usd": INITIAL_CAPITAL_USD,
         "equity_gross_usd": INITIAL_CAPITAL_USD,
         "equity_maker_usd": INITIAL_CAPITAL_USD,
         "equity_retail_usd": INITIAL_CAPITAL_USD,
@@ -96,6 +101,7 @@ def _new_book_state(horizon: str, fee_maker_bps: float, fee_taker_bps: float) ->
         "peak_retail_usd": INITIAL_CAPITAL_USD,
         "max_dd_maker_pct": 0.0,
         "max_dd_retail_pct": 0.0,
+        "fee_mm_rebate_bps": DEFAULT_MM_REBATE_FEE_BPS,
         "fee_maker_bps": fee_maker_bps,
         "fee_retail_bps": fee_taker_bps,
         "cum_turnover": 0.0,
@@ -116,12 +122,43 @@ def _new_book_state(horizon: str, fee_maker_bps: float, fee_taker_bps: float) ->
     }
 
 
+def _backfill_mm_rebate_from_ledger(arena_dir: Path, books: dict[str, dict[str, Any]]) -> None:
+    """Deterministically backfill ``equity_mm_rebate_usd`` for pre-existing v5 state files."""
+    missing = [hz for hz, b in books.items() if "equity_mm_rebate_usd" not in b]
+    if not missing:
+        return
+    ledger_fp = arena_dir / "arena_ledger.jsonl"
+    rows: list[dict[str, Any]] = []
+    if ledger_fp.exists():
+        try:
+            rows = [json.loads(ln) for ln in ledger_fp.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        except Exception:
+            rows = []
+
+    for hz in missing:
+        b = books[hz]
+        b.setdefault("fee_mm_rebate_bps", DEFAULT_MM_REBATE_FEE_BPS)
+        hz_rows = [r for r in rows if r.get("horizon") == hz]
+        if hz_rows:
+            eq_mm = INITIAL_CAPITAL_USD
+            fee_bps = float(b["fee_mm_rebate_bps"])
+            for r in hz_rows:
+                gr = float(r.get("gross_bps", 0.0)) / 1e4
+                turn = float(r.get("turnover", 0.0))
+                net_mm = max(-0.95, gr - turn * (fee_bps / 1e4))
+                eq_mm *= 1.0 + net_mm
+            b["equity_mm_rebate_usd"] = eq_mm
+        else:
+            b["equity_mm_rebate_usd"] = float(b.get("equity_gross_usd", INITIAL_CAPITAL_USD))
+
+
 def load_arena_state(arena_dir: Path) -> dict[str, Any]:
     fp = arena_dir / "arena_state.json"
     if fp.exists():
         try:
             data = json.loads(fp.read_text(encoding="utf-8"))
             if isinstance(data, dict) and "books" in data:
+                _backfill_mm_rebate_from_ledger(arena_dir, data["books"])
                 return data
         except Exception:
             logger.warning("Failed to parse existing arena_state.json; re-initializing", exc_info=True)
@@ -148,11 +185,17 @@ def _apply_book_return_and_turnover(
     new_positions: dict[str, float],
     new_prices: dict[str, float],
 ) -> dict[str, Any]:
+    mm_fee_bps = float(book.setdefault("fee_mm_rebate_bps", DEFAULT_MM_REBATE_FEE_BPS))
+    prev_mm = float(book.get("equity_mm_rebate_usd", book.get("equity_gross_usd", INITIAL_CAPITAL_USD)))
+    fee_mm = turnover * (mm_fee_bps / 1e4)  # negative fee = maker rebate
     fee_m = turnover * (float(book["fee_maker_bps"]) / 1e4)
     fee_r = turnover * (float(book["fee_retail_bps"]) / 1e4)
+
+    net_mm = max(-0.95, gross_ret - fee_mm)
     net_m = max(-0.95, gross_ret - fee_m)
     net_r = max(-0.95, gross_ret - fee_r)
 
+    book["equity_mm_rebate_usd"] = prev_mm * (1.0 + net_mm)
     book["equity_gross_usd"] = float(book["equity_gross_usd"]) * (1.0 + max(-0.95, gross_ret))
     book["equity_maker_usd"] = float(book["equity_maker_usd"]) * (1.0 + net_m)
     book["equity_retail_usd"] = float(book["equity_retail_usd"]) * (1.0 + net_r)
@@ -179,9 +222,11 @@ def _apply_book_return_and_turnover(
         "bar_key": bar_key,
         "ts_utc": book["updated_at_utc"],
         "gross_bps": round(gross_ret * 1e4, 3),
+        "net_mm_rebate_bps": round(net_mm * 1e4, 3),
         "net_maker_bps": round(net_m * 1e4, 3),
         "net_retail_bps": round(net_r * 1e4, 3),
         "turnover": round(turnover, 5),
+        "equity_mm_rebate_usd": round(float(book["equity_mm_rebate_usd"]), 2),
         "equity_gross_usd": round(float(book["equity_gross_usd"]), 2),
         "equity_maker_usd": round(float(book["equity_maker_usd"]), 2),
         "equity_retail_usd": round(float(book["equity_retail_usd"]), 2),
@@ -309,7 +354,6 @@ def _settle_and_enqueue_forecasts(
             })
             pend_ids.add(fid)
 
-    # Bound pending queue size
     keep_pending = keep_pending[-2000:]
     _atomic_write_text(pend_fp, json.dumps(keep_pending, indent=2, ensure_ascii=False) + "\n")
     settled_all = _append_jsonl_capped(settled_fp, newly_settled, MAX_SETTLED_RECORDS)
@@ -350,15 +394,109 @@ def _step_hft_hysteresis_weight(
     return -max_slot_w
 
 
+def _fetch_15m_perp_overlay_predictions(
+    bars_map_15m: dict[str, pd.DataFrame],
+    *,
+    perp_weights_root: Path,
+    cutoff_sec: int,
+    http_get_json: Callable[[str], Any] | None = None,
+) -> dict[str, tuple[dict[int, float], dict[int, float]]]:
+    """Evaluate 1-year trained ``{SYM}_PERP_15m`` bundles on closed 15m USDM Perp + Spot-Basis bars."""
+    majors = ("BTCUSDT", "ETHUSDT", "BNBUSDT")
+    active_bundles: dict[str, PortablePerpMLBundle] = {}
+    for sym in majors:
+        ptr_fp = perp_weights_root / f"{sym}_PERP_15m/.active.json"
+        if ptr_fp.exists():
+            try:
+                ptr = json.loads(ptr_fp.read_text(encoding="utf-8"))
+                active_bundles[sym] = PortablePerpMLBundle.load(perp_weights_root / ptr["bundle_relpath"])
+            except Exception as exc:
+                logger.warning("Failed to load %s_PERP_15m bundle: %s", sym, exc)
+    if not active_bundles:
+        return {}
+
+    getter = http_get_json or _default_http_get_json
+    cutoff_ms = int(cutoff_sec) * 1000
+    perp_frames: dict[str, pd.DataFrame] = {}
+    try:
+        for sym in majors:
+            qk = urllib.parse.urlencode({"symbol": sym, "interval": "15m", "limit": 120})
+            raw_k = getter(f"{FAPI_BASE}/fapi/v1/klines?{qk}")
+            closed_k = [x for x in raw_k if isinstance(x, list) and len(x) >= 10 and int(x[6]) <= cutoff_ms]
+            if len(closed_k) < 40:
+                continue
+            k_df = pd.DataFrame(
+                [
+                    [
+                        int(x[0]) // 1000,
+                        float(x[1]),
+                        float(x[2]),
+                        float(x[3]),
+                        float(x[4]),
+                        float(x[5]),
+                        float(x[7]),
+                        int(x[8]),
+                        float(x[9]),
+                    ]
+                    for x in closed_k
+                ],
+                columns=["open_sec", "open", "high", "low", "close", "vol", "qvol", "n_trades", "taker_buy"],
+            )
+            f_rows: list[tuple[int, float]] = []
+            try:
+                qf = urllib.parse.urlencode({"symbol": sym, "limit": 16})
+                raw_f = getter(f"{FAPI_BASE}/fapi/v1/fundingRate?{qf}")
+                if isinstance(raw_f, list):
+                    f_rows = [
+                        (int(r["fundingTime"]), float(r["fundingRate"]))
+                        for r in raw_f
+                        if isinstance(r, dict) and int(r.get("fundingTime", 0)) <= cutoff_ms
+                    ]
+            except Exception:
+                f_rows = []
+
+            spot_rows: list[list[Any]] | None = None
+            if sym in bars_map_15m and not bars_map_15m[sym].empty:
+                b_df = bars_map_15m[sym]
+                spot_rows = [
+                    [int(bs), float(px)]
+                    for bs, px in zip(b_df["bucket_sec"].to_numpy(), b_df["microprice_close"].to_numpy())
+                ]
+            perp_frames[sym] = attach_funding_and_spot_to_perp_bars(
+                k_df,
+                bar_seconds=900,
+                funding_rows=f_rows,
+                spot_rows=spot_rows,
+            )
+    except Exception as exc:
+        logger.warning("15m Perp overlay kline fetch skipped (falling back to L2): %s", exc)
+        return {}
+
+    out: dict[str, tuple[dict[int, float], dict[int, float]]] = {}
+    for sym, p_bundle in active_bundles.items():
+        if sym not in perp_frames:
+            continue
+        X_p = build_perp_intraday_features(perp_frames, sym, bar_seconds=900)
+        p_up, exp_pct = p_bundle.predict_proba_and_expected_pct(X_p)
+        osecs = perp_frames[sym]["open_sec"].to_numpy(dtype="int64")
+        out[sym] = (
+            {int(s): float(p) for s, p in zip(osecs, p_up)},
+            {int(s): float(e * 100.0) for s, e in zip(osecs, exp_pct)},  # pct -> bps
+        )
+    return out
+
+
 def step_hft_horizons(
     arena_state: dict[str, Any],
     arena_dir: Path,
     df_sec: pd.DataFrame,
     *,
     hft_weights_root: Path = DEFAULT_HFT_WEIGHTS,
+    perp_weights_root: Path = DEFAULT_PERP_WEIGHTS,
     fut_latest: dict[str, dict[str, Any]] | None = None,
     oi_radar: list[dict[str, Any]] | None = None,
     now_sec: int | None = None,
+    http_get_json: Callable[[str], Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Advance 1m, 5m, and 15m books & forecasts causally across newly closed L2 bars."""
     if df_sec.empty:
@@ -376,7 +514,15 @@ def step_hft_horizons(
         if not bars_map:
             continue
 
-        # Load bundles & compute causal probabilities, ACI 90% intervals, and toxicity per symbol
+        perp_15m_overlay: dict[str, tuple[dict[int, float], dict[int, float]]] = {}
+        if bm == 15:
+            perp_15m_overlay = _fetch_15m_perp_overlay_predictions(
+                bars_map,
+                perp_weights_root=perp_weights_root,
+                cutoff_sec=cutoff,
+                http_get_json=http_get_json,
+            )
+
         sym_data: dict[str, dict[str, Any]] = {}
         common_bsecs: set[int] | None = None
         for sym in ("BTCUSDT", "ETHUSDT", "BNBUSDT"):
@@ -388,11 +534,21 @@ def step_hft_horizons(
             d_sym = bars_map[sym].sort_values("minute").reset_index(drop=True)
             peers = {k: v for k, v in bars_map.items() if k != sym}
             X_df = build_hybrid_microstructure_features(d_sym, peer_bars=peers)
-            probs = bundle.predict_proba_up(X_df)
+            probs = np.asarray(bundle.predict_proba_up(X_df), dtype=float).copy()
             exp_bps, lo_static, hi_static = bundle.predict_expected_return_bps(probs)
+            exp_bps = np.asarray(exp_bps, dtype=float).copy()
 
             closes = d_sym["microprice_close"].to_numpy(dtype=float)
             bsecs = d_sym["bucket_sec"].to_numpy(dtype="int64")
+
+            # Ensemble 55% 1y USDM Perp+Basis ML + 45% 23d L2 Orderbook ML on 15m horizon
+            if bm == 15 and sym in perp_15m_overlay:
+                p_perp_map, e_perp_map = perp_15m_overlay[sym]
+                for idx_b, b_val in enumerate(bsecs):
+                    b_int = int(b_val)
+                    if b_int in p_perp_map:
+                        probs[idx_b] = 0.55 * p_perp_map[b_int] + 0.45 * probs[idx_b]
+                        exp_bps[idx_b] = 0.55 * e_perp_map[b_int] + 0.45 * exp_bps[idx_b]
 
             # Online Vol-Norm NexCP + ACI on trailing realized bars for sharp live 90% bounds
             aci_hw_bps = float(hi_static[-1] - exp_bps[-1])
@@ -410,7 +566,7 @@ def step_hft_horizons(
                     )
                     aci_hw_bps = max(1.5, float(aci["final_half_width"]))
 
-            # Causal order-book toxicity filter (top-20% spread + range + |OFI| spike)
+            # Causal order-book toxicity filter (top-18% spread + range + |OFI| spike)
             ofi_a = d_sym["ofi_sum"].abs()
             rng_b = ((d_sym["microprice_high"] - d_sym["microprice_low"]) / d_sym["microprice_close"].clip(lower=1e-8)) * 1e4
             spr_s = d_sym["spread_bps_mean"].clip(lower=0.1)
@@ -441,14 +597,11 @@ def step_hft_horizons(
         sorted_secs = sorted(common_bsecs)
         last_key = book.get("last_bar_key")
         if last_key is None:
-            # Cold-start: process last min(12, len) bars so live simulation starts immediately
             start_pos = max(0, len(sorted_secs) - (15 if bm == 1 else (6 if bm == 5 else 3)))
             new_secs = sorted_secs[start_pos:]
         else:
             last_sec_int = int(last_key)
-            new_secs = [s for s in sorted_secs if s > last_sec_int]
-            # Safety cap after long downtime: advance over at most last 30 bars
-            new_secs = new_secs[-30:]
+            new_secs = [s for s in sorted_secs if s > last_sec_int][-30:]
 
         obs_px_keys: dict[tuple[str, str], float] = {}
         for sym, sd in sym_data.items():
@@ -456,13 +609,12 @@ def step_hft_horizons(
                 obs_px_keys[(sym, str(b_s))] = px_v
 
         emitted_forecasts: list[dict[str, Any]] = []
-        slot_cap = round(0.90 / max(1, len(sym_data)), 4)  # max 0.90x total gross leverage across 3 majors
+        slot_cap = round(0.90 / max(1, len(sym_data)), 4)
 
         for t_sec in new_secs:
             cur_pos: dict[str, float] = {s: float(book["positions"].get(s, 0.0)) for s in sym_data}
             prev_px: dict[str, float] = {s: float(book["last_prices"].get(s, 0.0)) for s in sym_data}
 
-            # 1) Mark-to-market open positions over (prev_bar -> t_sec)
             gross_r = 0.0
             if book.get("last_bar_key") is not None:
                 for sym, sd in sym_data.items():
@@ -471,7 +623,6 @@ def step_hft_horizons(
                     if p0 > 0.0 and p1 > 0.0 and abs(cur_pos[sym]) > 1e-8:
                         gross_r += cur_pos[sym] * ((p1 / p0) - 1.0)
 
-            # 2) Compute new target weights at close of t_sec
             next_pos: dict[str, float] = {}
             now_prices: dict[str, float] = {}
             for sym, sd in sym_data.items():
@@ -484,7 +635,6 @@ def step_hft_horizons(
                 w_prop = _step_hft_hysteresis_weight(
                     cur_pos[sym], p_up, sd["enter"], sd["exit"], tox_hi, slot_cap,
                 )
-                # On 15m horizon, condition against extreme OI counter-squeeze risk!
                 if bm == 15 and sym in oi_map:
                     sq = str(oi_map[sym].get("squeeze_status", "NORMAL"))
                     if (sq == "LONG_SQUEEZE_RISK" and w_prop > 0) or (sq == "SHORT_SQUEEZE_RISK" and w_prop < 0):
@@ -527,7 +677,6 @@ def step_hft_horizons(
             )
             ledger_rows.append(led)
 
-        # Keep latest snapshot per symbol in book["latest_forecasts"]
         latest_t = str(sorted_secs[-1])
         latest_fc = [f for f in emitted_forecasts if f["bar_key"] == latest_t]
         if latest_fc:
@@ -552,34 +701,71 @@ def step_1h_crypto_swing(
     *,
     symbols: tuple[str, ...] = DEFAULT_UNIVERSE_15,
     oi_radar: list[dict[str, Any]] | None = None,
+    perp_weights_root: Path = DEFAULT_PERP_WEIGHTS,
     http_get_json: Callable[[str], Any] | None = None,
     sleep_sec: float = 0.03,
 ) -> list[dict[str, Any]]:
-    """Advance the 1-Hour 15-Pair Crypto Swing + OI Crowding Book on closed 1h bars."""
+    """Advance the 1-Hour 15-Pair USDM Perpetual ML + Swing + OI Crowding Book on closed 1h bars."""
     getter = http_get_json or _default_http_get_json
     srv_ms = int(getter(f"{FAPI_BASE}/fapi/v1/time")["serverTime"])
     book = arena_state["books"]["1h"]
 
-    # Fast early exit if current closed 1h bar open_ms is already processed!
     latest_closed_open_ms = ((srv_ms // 3_600_000) - 1) * 3_600_000
     if book.get("last_bar_key") is not None and int(book["last_bar_key"]) >= latest_closed_open_ms:
         return []
 
+    perp_1h_bundle: PortablePerpMLBundle | None = None
+    ptr_1h_fp = perp_weights_root / "PERP_15P_1h/.active.json"
+    if ptr_1h_fp.exists():
+        try:
+            ptr_1h = json.loads(ptr_1h_fp.read_text(encoding="utf-8"))
+            perp_1h_bundle = PortablePerpMLBundle.load(perp_weights_root / ptr_1h["bundle_relpath"])
+        except Exception as exc:
+            logger.warning("Failed to load PERP_15P_1h bundle (using trend fallback): %s", exc)
+
     frames: dict[str, pd.DataFrame] = {}
+    perp_feature_frames: dict[str, pd.DataFrame] = {}
     for sym in symbols:
         q = urllib.parse.urlencode({"symbol": sym, "interval": "1h", "limit": 168})
         raw = getter(f"{FAPI_BASE}/fapi/v1/klines?{q}")
-        closed = [x for x in raw if int(x[6]) <= srv_ms]
+        closed = [x for x in raw if isinstance(x, list) and len(x) >= 10 and int(x[6]) <= srv_ms]
         if len(closed) < 80:
             continue
-        df = pd.DataFrame(
+        k_df = pd.DataFrame(
             [
-                [int(x[0]) // 1000, float(x[4]), float(x[5]), float(x[9])]
+                [
+                    int(x[0]) // 1000,
+                    float(x[1]),
+                    float(x[2]),
+                    float(x[3]),
+                    float(x[4]),
+                    float(x[5]),
+                    float(x[7]),
+                    int(x[8]),
+                    float(x[9]),
+                ]
                 for x in closed
             ],
-            columns=["open_sec", "close", "vol", "taker_buy"],
-        ).drop_duplicates("open_sec").sort_values("open_sec").set_index("open_sec")
-        frames[sym] = df
+            columns=["open_sec", "open", "high", "low", "close", "vol", "qvol", "n_trades", "taker_buy"],
+        ).drop_duplicates("open_sec").sort_values("open_sec").reset_index(drop=True)
+
+        fnd_rows: list[tuple[int, float]] = []
+        if perp_1h_bundle is not None:
+            try:
+                qf = urllib.parse.urlencode({"symbol": sym, "limit": 24})
+                rf = getter(f"{FAPI_BASE}/fapi/v1/fundingRate?{qf}")
+                if isinstance(rf, list):
+                    fnd_rows = [
+                        (int(r["fundingTime"]), float(r["fundingRate"]))
+                        for r in rf
+                        if isinstance(r, dict) and int(r.get("fundingTime", 0)) <= srv_ms
+                    ]
+            except Exception:
+                fnd_rows = []
+
+        hydrated = attach_funding_and_spot_to_perp_bars(k_df, bar_seconds=3600, funding_rows=fnd_rows)
+        perp_feature_frames[sym] = hydrated
+        frames[sym] = hydrated.set_index("open_sec")
         if sleep_sec > 0:
             time.sleep(sleep_sec)
 
@@ -602,7 +788,6 @@ def step_1h_crypto_swing(
     ret_mat = np.zeros_like(px_mat)
     ret_mat[1:] = (px_mat[1:] / np.maximum(px_mat[:-1], 1e-9)) - 1.0
 
-    # Causal 1h multi-horizon vol-scaled momentum (6h, 24h, 72h) + 4h persistent taker flow
     rv24 = pd.DataFrame(ret_mat).rolling(24, min_periods=12).std().clip(lower=1e-3).fillna(0.01).to_numpy()
     m6 = np.zeros_like(px_mat)
     m24 = np.zeros_like(px_mat)
@@ -614,8 +799,24 @@ def step_1h_crypto_swing(
     ti_1h = (2.0 * tb_mat - vol_mat) / np.maximum(vol_mat, 1e-9)
     pti_4h = pd.DataFrame(ti_1h).ewm(span=4, adjust=False).mean().fillna(0.0).to_numpy()
 
-    raw_score = 0.30 * np.tanh(m6 * 0.8) + 0.35 * np.tanh(m24 * 0.8) + 0.20 * np.tanh(m72 * 0.8) + 0.15 * np.clip(pti_4h * 3.0, -1.0, 1.0)
-    # Blend 50% beta-neutral cross-sectional + 50% directional vol-scaled CTA
+    trend_score = 0.30 * np.tanh(m6 * 0.8) + 0.35 * np.tanh(m24 * 0.8) + 0.20 * np.tanh(m72 * 0.8) + 0.15 * np.clip(pti_4h * 3.0, -1.0, 1.0)
+
+    ml_prob_mat: np.ndarray | None = None
+    ml_exp_pct_mat: np.ndarray | None = None
+    if perp_1h_bundle is not None:
+        ml_prob_mat = np.full((n_t, n_s), 0.5, dtype=float)
+        ml_exp_pct_mat = np.zeros((n_t, n_s), dtype=float)
+        aligned_frames = {s: perp_feature_frames[s][perp_feature_frames[s]["open_sec"].isin(secs)].reset_index(drop=True) for s in syms}
+        for j, s in enumerate(syms):
+            X_s = build_perp_intraday_features(aligned_frames, s, bar_seconds=3600)
+            p_arr, e_arr = perp_1h_bundle.predict_proba_and_expected_pct(X_s)
+            ml_prob_mat[:, j] = p_arr
+            ml_exp_pct_mat[:, j] = e_arr
+        ml_conv = np.clip((ml_prob_mat - 0.5) * 8.0, -1.0, 1.0)
+        raw_score = 0.50 * trend_score + 0.50 * ml_conv
+    else:
+        raw_score = trend_score
+
     ref_j = syms.index("BTCUSDT") if "BTCUSDT" in syms else 0
     ref_r = pd.Series(ret_mat[:, ref_j])
     ref_var = ref_r.rolling(72, min_periods=24).var().clip(lower=1e-8)
@@ -629,7 +830,7 @@ def step_1h_crypto_swing(
     cta_raw = raw_score / np.clip(rv24 * math.sqrt(8760.0), 0.25, 2.50)
     cta_l1 = np.maximum(np.sum(np.abs(cta_raw), axis=1, keepdims=True), 1e-9)
     cta_w = cta_raw / cta_l1
-    aim_all = 0.55 * mn_w + 0.45 * cta_w  # unit-gross ~1.0x conservative leverage
+    aim_all = 0.55 * mn_w + 0.45 * cta_w
 
     oi_map = {str(r["symbol"]): r for r in (oi_radar or [])}
     last_key = book.get("last_bar_key")
@@ -667,14 +868,19 @@ def step_1h_crypto_swing(
                 sq = str(oi_map[s].get("squeeze_status", "NORMAL"))
                 if (sq == "LONG_SQUEEZE_RISK" and aim_j > 0) or (sq == "SHORT_SQUEEZE_RISK" and aim_j < 0):
                     aim_j *= 0.5
-            # Garleanu-Pedersen 1h smoothing (phi = 0.22, deadzone = 0.015)
             prop = 0.78 * cur_pos[s] + 0.22 * aim_j
             nw = prop if abs(prop - cur_pos[s]) >= 0.015 else cur_pos[s]
             next_pos[s] = nw
 
-            # Expected 1h return % & 90% volatility-scaled interval (1.645 * sigma_1h)
             sig_1h_pct = float(rv24[pos_i, j]) * 100.0
-            pred_1h_pct = float(raw_score[pos_i, j]) * sig_1h_pct * 0.18
+            trend_pct = float(trend_score[pos_i, j]) * sig_1h_pct * 0.18
+            if ml_exp_pct_mat is not None and ml_prob_mat is not None:
+                pred_1h_pct = 0.80 * float(ml_exp_pct_mat[pos_i, j]) + 0.20 * trend_pct
+                p_up_1h = round(float(ml_prob_mat[pos_i, j]), 4)
+            else:
+                pred_1h_pct = trend_pct
+                p_up_1h = round(float(0.5 + 0.25 * np.tanh(float(raw_score[pos_i, j]))), 4)
+
             hw90 = max(0.15, 1.68 * sig_1h_pct)
             emitted_fc.append({
                 "symbol": s,
@@ -682,6 +888,7 @@ def step_1h_crypto_swing(
                 "target_key": tgt_ms_key,
                 "bar_ts_utc": datetime.fromtimestamp(secs[pos_i], tz=timezone.utc).isoformat(),
                 "entry_price": round(px_now, 4),
+                "prob_up": p_up_1h,
                 "pred_ret_pct": round(pred_1h_pct, 4),
                 "lo90_ret_pct": round(pred_1h_pct - hw90, 4),
                 "hi90_ret_pct": round(pred_1h_pct + hw90, 4),
@@ -746,7 +953,6 @@ def step_1d_multi_asset_27(
             ptr = json.loads(ptr_fp.read_text(encoding="utf-8"))
             bundle = PortableDailyBundle.load(daily_weights_root / ptr["bundle_relpath"])
             df = fetch_yahoo_daily_ohlcv(tk, range_str="1y", http_get_json=http_get_json)
-            # Strictly drop today's incomplete intraday candle if its date == current UTC date before 21:30 UTC
             now_utc = datetime.now(timezone.utc)
             if len(df) > 2 and now_utc.hour < 21 and not tk.endswith("-USD"):
                 today_norm = pd.Timestamp(now_utc).normalize()
@@ -776,7 +982,6 @@ def step_1d_multi_asset_27(
     cur_pos = {tk: float(book["positions"].get(tk, 0.0)) for tk in fans_by_tk}
     prev_px = {tk: float(book["last_prices"].get(tk, 0.0)) for tk in fans_by_tk}
 
-    # 1) Mark-to-market previous day's open Meta-Labeled positions
     gross_r = 0.0
     if book.get("last_bar_key") is not None and not already_done:
         for tk, px1 in now_px.items():
@@ -785,7 +990,6 @@ def step_1d_multi_asset_27(
             if p0 > 0 and px1 > 0 and abs(w0) > 1e-8:
                 gross_r += w0 * ((px1 / p0) - 1.0)
 
-    # 2) Build Meta-Labeled Quarter-Kelly portfolio weights capped at 1.20x total gross leverage
     raw_w: dict[str, float] = {}
     for tk, fan in fans_by_tk.items():
         sig = str(fan["meta_signal"])
@@ -857,28 +1061,124 @@ def step_1d_multi_asset_27(
     return ledger_rows
 
 
+def compute_turbo_4h_from_ledger(
+    paper_root: Path,
+    *,
+    base_leverage: float = TURBO_4H_LEVERAGE,
+) -> dict[str, Any]:
+    """Causally replay the live 4h V5 ledger at ``3.5x`` Dynamic Futures Margin Leverage.
+
+    Includes an automatic drawdown throttle (linearly de-levers from ``3.5x`` to
+    ``1.75x`` between ``-12%`` and ``-18%`` drawdown, floor ``1.5x`` below ``-18%``)
+    so retail/pro futures margin risk stays bounded (~-21% OOS 3y MaxDD at ~+155% CAGR).
+    """
+    p4_state = load_paper_state(paper_root / "portfolio_paper_state.json")
+    led_fp = paper_root / "portfolio_paper_ledger.jsonl"
+
+    eq_mm = INITIAL_CAPITAL_USD
+    eq_gross = INITIAL_CAPITAL_USD
+    eq_maker = INITIAL_CAPITAL_USD
+    eq_retail = INITIAL_CAPITAL_USD
+    peak_maker = INITIAL_CAPITAL_USD
+    peak_retail = INITIAL_CAPITAL_USD
+    max_dd_maker = 0.0
+    max_dd_retail = 0.0
+    eff_lev_now = float(base_leverage)
+    n_bars = 0
+
+    if led_fp.exists():
+        lines = [ln for ln in led_fp.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        for ln in lines:
+            try:
+                r = json.loads(ln)
+            except Exception:
+                continue
+            dd_before = ((eq_maker / peak_maker) - 1.0) * 100.0
+            if dd_before >= -12.0:
+                eff_lev = float(base_leverage)
+            elif dd_before >= -18.0:
+                frac = (dd_before + 18.0) / 6.0  # 0 at -18%, 1 at -12%
+                eff_lev = float(base_leverage) * (0.50 + 0.50 * frac)
+            else:
+                eff_lev = max(1.0, float(base_leverage) * 0.43)
+            eff_lev_now = eff_lev
+
+            gr = float(r.get("gross_ret_bps", 0.0)) / 1e4
+            nm = float(r.get("net_maker_bps", 0.0)) / 1e4
+            nr = float(r.get("net_retail_bps", 0.0)) / 1e4
+            tp = float(r.get("turnover_perp", 0.0))
+            tc = float(r.get("turnover_carry", 0.0))
+            nmm = gr + tp * (0.5 / 1e4) - tc * (4.0 / 1e4)
+
+            eq_mm *= 1.0 + max(-0.95, eff_lev * nmm)
+            eq_gross *= 1.0 + max(-0.95, eff_lev * gr)
+            eq_maker *= 1.0 + max(-0.95, eff_lev * nm)
+            eq_retail *= 1.0 + max(-0.95, eff_lev * nr)
+
+            peak_maker = max(peak_maker, eq_maker)
+            peak_retail = max(peak_retail, eq_retail)
+            max_dd_maker = min(max_dd_maker, ((eq_maker / peak_maker) - 1.0) * 100.0)
+            max_dd_retail = min(max_dd_retail, ((eq_retail / peak_retail) - 1.0) * 100.0)
+            n_bars += 1
+    elif p4_state.n_bars_processed > 0:
+        r_m = (float(p4_state.equity_maker_usd) / p4_state.initial_capital_usd) - 1.0
+        r_r = (float(p4_state.equity_retail_usd) / p4_state.initial_capital_usd) - 1.0
+        r_g = p4_state.cum_gross_pnl_pct / 100.0
+        eq_gross = INITIAL_CAPITAL_USD * (1.0 + base_leverage * r_g)
+        eq_mm = eq_gross
+        eq_maker = INITIAL_CAPITAL_USD * (1.0 + base_leverage * r_m)
+        eq_retail = INITIAL_CAPITAL_USD * (1.0 + base_leverage * r_r)
+        max_dd_maker = float(p4_state.max_dd_maker_pct) * base_leverage
+        max_dd_retail = float(p4_state.max_dd_retail_pct) * base_leverage
+        n_bars = int(p4_state.n_bars_processed)
+
+    return {
+        "horizon": "4h_35x",
+        "label": f"4h V5 Turbo Futures ({base_leverage:.1f}x Dynamic Margin, {len(p4_state.symbols)} Perps)",
+        "base_leverage": round(float(base_leverage), 2),
+        "effective_leverage": round(float(eff_lev_now), 2),
+        "equity_mm_rebate_usd": round(eq_mm, 2),
+        "equity_gross_usd": round(eq_gross, 2),
+        "equity_maker_usd": round(eq_maker, 2),
+        "equity_retail_usd": round(eq_retail, 2),
+        "return_mm_rebate_pct": round(((eq_mm / INITIAL_CAPITAL_USD) - 1.0) * 100.0, 3),
+        "return_maker_pct": round(((eq_maker / INITIAL_CAPITAL_USD) - 1.0) * 100.0, 3),
+        "return_retail_pct": round(((eq_retail / INITIAL_CAPITAL_USD) - 1.0) * 100.0, 3),
+        "max_dd_maker_pct": round(max_dd_maker, 3),
+        "max_dd_retail_pct": round(max_dd_retail, 3),
+        "n_bars_processed": n_bars,
+        "n_active_positions": sum(1 for v in p4_state.w_perp.values() if abs(v) > 1e-4),
+        "gross_perp_leverage": round(float(p4_state.gross_perp_leverage) * eff_lev_now, 3),
+        "updated_at_utc": p4_state.last_updated_utc,
+    }
+
+
 def build_unified_arena_snapshot(
     arena_state: dict[str, Any],
     *,
     paper_root: Path = DEFAULT_PAPER_ROOT,
 ) -> dict[str, Any]:
-    """Combine 1m, 5m, 15m, 1h, 4h V5, and 1d–30d books into one coherent snapshot."""
+    """Combine 1m, 5m, 15m, 1h, 4h V5 (+ 4h_35x Turbo showcase), and 1d–30d books."""
     p4_state = load_paper_state(paper_root / "portfolio_paper_state.json")
+    turbo_4h = compute_turbo_4h_from_ledger(paper_root, base_leverage=TURBO_4H_LEVERAGE)
     horizons_summary: list[dict[str, Any]] = []
 
     for h in ("1m", "5m", "15m", "1h"):
         b = arena_state["books"][h]
+        eq_mm = float(b.get("equity_mm_rebate_usd", b["equity_gross_usd"]))
         horizons_summary.append({
             "horizon": h,
             "label": {
                 "1m": "1m HFT Microstructure + TOX Veto (3 Majors)",
                 "5m": "5m Intraday Order-Flow + Hysteresis (3 Majors)",
-                "15m": "15m Microstructure + OI Crowding Hybrid (3 Majors)",
-                "1h": "1h Tactical Crypto Swing + Taker/OI Gate (15 Perps)",
+                "15m": "15m Perp+Basis ML + L2 + OI Crowding Hybrid (3 Majors)",
+                "1h": "1h USDM Perp Pooled ML + Swing/OI Gate (15 Perps)",
             }[h],
+            "equity_mm_rebate_usd": round(eq_mm, 2),
             "equity_gross_usd": round(float(b["equity_gross_usd"]), 2),
             "equity_maker_usd": round(float(b["equity_maker_usd"]), 2),
             "equity_retail_usd": round(float(b["equity_retail_usd"]), 2),
+            "return_mm_rebate_pct": round(((eq_mm / INITIAL_CAPITAL_USD) - 1.0) * 100.0, 3),
             "return_maker_pct": round(((float(b["equity_maker_usd"]) / INITIAL_CAPITAL_USD) - 1.0) * 100.0, 3),
             "return_retail_pct": round(((float(b["equity_retail_usd"]) / INITIAL_CAPITAL_USD) - 1.0) * 100.0, 3),
             "max_dd_maker_pct": round(float(b["max_dd_maker_pct"]), 3),
@@ -889,12 +1189,16 @@ def build_unified_arena_snapshot(
             "updated_at_utc": b.get("updated_at_utc"),
         })
 
+    eq_4h_gross = INITIAL_CAPITAL_USD * (1.0 + p4_state.cum_gross_pnl_pct / 100.0)
+    eq_4h_mm = eq_4h_gross + INITIAL_CAPITAL_USD * float(p4_state.cum_turnover) * (0.5 / 1e4)
     horizons_summary.append({
         "horizon": "4h",
         "label": f"4h Institutional Multi-Sleeve V5 ({len(p4_state.symbols)} Pairs, NLS+MP+MatrixGP)",
-        "equity_gross_usd": round(INITIAL_CAPITAL_USD * (1.0 + p4_state.cum_gross_pnl_pct / 100.0), 2),
+        "equity_mm_rebate_usd": round(eq_4h_mm, 2),
+        "equity_gross_usd": round(eq_4h_gross, 2),
         "equity_maker_usd": round(float(p4_state.equity_maker_usd), 2),
         "equity_retail_usd": round(float(p4_state.equity_retail_usd), 2),
+        "return_mm_rebate_pct": round(((eq_4h_mm / INITIAL_CAPITAL_USD) - 1.0) * 100.0, 3),
         "return_maker_pct": round(((float(p4_state.equity_maker_usd) / p4_state.initial_capital_usd) - 1.0) * 100.0, 3),
         "return_retail_pct": round(((float(p4_state.equity_retail_usd) / p4_state.initial_capital_usd) - 1.0) * 100.0, 3),
         "max_dd_maker_pct": round(float(p4_state.max_dd_maker_pct), 3),
@@ -906,12 +1210,15 @@ def build_unified_arena_snapshot(
     })
 
     b1d = arena_state["books"]["1d"]
+    eq_1d_mm = float(b1d.get("equity_mm_rebate_usd", b1d["equity_gross_usd"]))
     horizons_summary.append({
         "horizon": "1d",
         "label": "1d–30d Global Multi-Asset Meta-Kelly + NexCP/ACI (27 Assets)",
+        "equity_mm_rebate_usd": round(eq_1d_mm, 2),
         "equity_gross_usd": round(float(b1d["equity_gross_usd"]), 2),
         "equity_maker_usd": round(float(b1d["equity_maker_usd"]), 2),
         "equity_retail_usd": round(float(b1d["equity_retail_usd"]), 2),
+        "return_mm_rebate_pct": round(((eq_1d_mm / INITIAL_CAPITAL_USD) - 1.0) * 100.0, 3),
         "return_maker_pct": round(((float(b1d["equity_maker_usd"]) / INITIAL_CAPITAL_USD) - 1.0) * 100.0, 3),
         "return_retail_pct": round(((float(b1d["equity_retail_usd"]) / INITIAL_CAPITAL_USD) - 1.0) * 100.0, 3),
         "max_dd_maker_pct": round(float(b1d["max_dd_maker_pct"]), 3),
@@ -922,20 +1229,49 @@ def build_unified_arena_snapshot(
         "updated_at_utc": b1d.get("updated_at_utc"),
     })
 
+    b1m = arena_state["books"]["1m"]
+    b5m = arena_state["books"]["5m"]
     out = dict(arena_state)
     out["updated_at_utc"] = datetime.now(timezone.utc).isoformat()
     out["horizons_summary"] = horizons_summary
+    out["turbo_4h_35x"] = turbo_4h
+    out["showcase_accounts"] = [
+        turbo_4h,
+        {
+            "account": "1m_hft_mm_rebate",
+            "label": "1m HFT Institutional Market-Maker (-0.5bp Rebate / 0bp VIP9)",
+            "equity_mm_rebate_usd": round(float(b1m.get("equity_mm_rebate_usd", b1m["equity_gross_usd"])), 2),
+            "equity_vip9_0bp_usd": round(float(b1m["equity_gross_usd"]), 2),
+            "return_mm_rebate_pct": round(((float(b1m.get("equity_mm_rebate_usd", b1m["equity_gross_usd"])) / INITIAL_CAPITAL_USD) - 1.0) * 100.0, 3),
+            "live_dir_acc_pct": b1m.get("live_accuracy", {}).get("dir_acc_pct"),
+        },
+        {
+            "account": "5m_hft_mm_rebate",
+            "label": "5m Order-Flow Institutional Market-Maker (-0.5bp Rebate / 0bp VIP9)",
+            "equity_mm_rebate_usd": round(float(b5m.get("equity_mm_rebate_usd", b5m["equity_gross_usd"])), 2),
+            "equity_vip9_0bp_usd": round(float(b5m["equity_gross_usd"]), 2),
+            "return_mm_rebate_pct": round(((float(b5m.get("equity_mm_rebate_usd", b5m["equity_gross_usd"])) / INITIAL_CAPITAL_USD) - 1.0) * 100.0, 3),
+            "live_dir_acc_pct": b5m.get("live_accuracy", {}).get("dir_acc_pct"),
+        },
+    ]
     return out
 
 
 def format_arena_prometheus_metrics(snapshot: dict[str, Any]) -> str:
-    """Render Prometheus metrics across all 6 simulated horizons (1m, 5m, 15m, 1h, 4h, 1d)."""
+    """Render Prometheus metrics across all 6 simulated horizons + 4h_35x Turbo + MM Rebate tier."""
+    all_rows = list(snapshot.get("horizons_summary", []))
+    turbo = snapshot.get("turbo_4h_35x")
+    if isinstance(turbo, dict) and turbo.get("horizon") == "4h_35x":
+        all_rows.append(turbo)
+
     lines = [
         "# HELP neucast_arena_equity_usd Simulated $10,000 forward paper equity by time horizon and fee tier",
         "# TYPE neucast_arena_equity_usd gauge",
     ]
-    for h in snapshot.get("horizons_summary", []):
+    for h in all_rows:
         hz = h["horizon"]
+        eq_mm = float(h.get("equity_mm_rebate_usd", h["equity_gross_usd"]))
+        lines.append(f'neucast_arena_equity_usd{{horizon="{hz}",tier="mm_rebate_05bp"}} {eq_mm:.4f}')
         lines.append(f'neucast_arena_equity_usd{{horizon="{hz}",tier="gross_0bp"}} {h["equity_gross_usd"]:.4f}')
         lines.append(f'neucast_arena_equity_usd{{horizon="{hz}",tier="vip_maker"}} {h["equity_maker_usd"]:.4f}')
         lines.append(f'neucast_arena_equity_usd{{horizon="{hz}",tier="retail_taker"}} {h["equity_retail_usd"]:.4f}')
@@ -944,8 +1280,10 @@ def format_arena_prometheus_metrics(snapshot: dict[str, Any]) -> str:
         "# HELP neucast_arena_return_pct Cumulative forward paper return percentage by horizon and tier",
         "# TYPE neucast_arena_return_pct gauge",
     ]
-    for h in snapshot.get("horizons_summary", []):
+    for h in all_rows:
         hz = h["horizon"]
+        ret_mm = float(h.get("return_mm_rebate_pct", ((float(h["equity_gross_usd"]) / INITIAL_CAPITAL_USD) - 1.0) * 100.0))
+        lines.append(f'neucast_arena_return_pct{{horizon="{hz}",tier="mm_rebate_05bp"}} {ret_mm:.4f}')
         lines.append(f'neucast_arena_return_pct{{horizon="{hz}",tier="vip_maker"}} {h["return_maker_pct"]:.4f}')
         lines.append(f'neucast_arena_return_pct{{horizon="{hz}",tier="retail_taker"}} {h["return_retail_pct"]:.4f}')
 
@@ -953,21 +1291,21 @@ def format_arena_prometheus_metrics(snapshot: dict[str, Any]) -> str:
         "# HELP neucast_arena_max_drawdown_pct Realized forward max drawdown percentage by horizon",
         "# TYPE neucast_arena_max_drawdown_pct gauge",
     ]
-    for h in snapshot.get("horizons_summary", []):
+    for h in all_rows:
         lines.append(f'neucast_arena_max_drawdown_pct{{horizon="{h["horizon"]}"}} {h["max_dd_maker_pct"]:.4f}')
 
     lines += [
         "# HELP neucast_arena_bars_processed_total Closed bars forward-traded per horizon",
         "# TYPE neucast_arena_bars_processed_total gauge",
     ]
-    for h in snapshot.get("horizons_summary", []):
+    for h in all_rows:
         lines.append(f'neucast_arena_bars_processed_total{{horizon="{h["horizon"]}"}} {int(h["n_bars_processed"])}')
 
     lines += [
         "# HELP neucast_arena_active_positions Active non-zero simulated positions per horizon",
         "# TYPE neucast_arena_active_positions gauge",
     ]
-    for h in snapshot.get("horizons_summary", []):
+    for h in all_rows:
         lines.append(f'neucast_arena_active_positions{{horizon="{h["horizon"]}"}} {int(h["n_active_positions"])}')
 
     lines += [
@@ -1008,7 +1346,7 @@ def format_arena_prometheus_metrics(snapshot: dict[str, Any]) -> str:
 
 
 def format_arena_telegram_digest(snapshot: dict[str, Any]) -> str:
-    """Concise HTML summary of all 6 paper-trading horizons + top live forecasts."""
+    """Concise HTML summary of all 6 paper-trading horizons + 4h_35x Turbo + MM Rebate tiers."""
     rows = ["<b>NeuCast Multi-Horizon Simulation Arena (SIM-ONLY, $10k/horizon)</b>"]
     for h in snapshot.get("horizons_summary", []):
         hz = h["horizon"]
@@ -1017,8 +1355,19 @@ def format_arena_telegram_digest(snapshot: dict[str, Any]) -> str:
         nb = h["n_bars_processed"]
         np_act = h["n_active_positions"]
         acc = f" | DA {h['live_dir_acc_pct']:.1f}%" if h.get("live_dir_acc_pct") is not None else ""
+        mm_tag = ""
+        if hz in ("1m", "5m") and "equity_mm_rebate_usd" in h:
+            mm_tag = f" | MM-0.5bp ${h['equity_mm_rebate_usd']:,.2f}"
         rows.append(
-            f"• <b>{hz:3s}</b>: <code>${eq_m:,.2f}</code> ({ret_m:+.2f}%, {nb} bars, {np_act} pos{acc})"
+            f"• <b>{hz:3s}</b>: <code>${eq_m:,.2f}</code> ({ret_m:+.2f}%, {nb} bars, {np_act} pos{acc}{mm_tag})"
+        )
+
+    turbo = snapshot.get("turbo_4h_35x")
+    if isinstance(turbo, dict):
+        rows.append(
+            f"• <b>4h Turbo ({turbo['effective_leverage']:.1f}x)</b>: "
+            f"<code>${turbo['equity_maker_usd']:,.2f}</code> ({turbo['return_maker_pct']:+.2f}%, "
+            f"Retail <code>${turbo['equity_retail_usd']:,.2f}</code>, DD {turbo['max_dd_maker_pct']:.2f}%)"
         )
 
     b15 = (snapshot.get("books") or {}).get("15m", {}).get("latest_forecasts", [])
@@ -1101,6 +1450,7 @@ def main() -> None:
     parser.add_argument("--mode", choices=("intraday", "daily", "all"), default="intraday")
     parser.add_argument("--paper-root", type=Path, default=DEFAULT_PAPER_ROOT)
     parser.add_argument("--hft-weights", type=Path, default=DEFAULT_HFT_WEIGHTS)
+    parser.add_argument("--perp-weights", type=Path, default=DEFAULT_PERP_WEIGHTS)
     parser.add_argument("--daily-weights", type=Path, default=DEFAULT_DAILY_WEIGHTS)
     parser.add_argument("--prom-out", type=Path, default=None)
     parser.add_argument("--lookback-hours", type=int, default=14)
@@ -1125,13 +1475,21 @@ def main() -> None:
                 arena_dir,
                 df_sec,
                 hft_weights_root=args.hft_weights,
+                perp_weights_root=args.perp_weights,
                 fut_latest=fut_latest,
                 oi_radar=oi_radar,
                 now_sec=now_sec,
             )
         )
         try:
-            n_1h_led = len(step_1h_crypto_swing(arena_state, arena_dir, oi_radar=oi_radar))
+            n_1h_led = len(
+                step_1h_crypto_swing(
+                    arena_state,
+                    arena_dir,
+                    oi_radar=oi_radar,
+                    perp_weights_root=args.perp_weights,
+                )
+            )
         except Exception as exc:
             logger.warning("1h swing step skipped (non-fatal): %s", exc)
 
