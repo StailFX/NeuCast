@@ -13,6 +13,7 @@ Supported commands:
   /oi                — Top Open Interest & Long/Short / Taker crowding across 47 pairs
   /squeezes          — 7-day OI Z-Score & Long/Short Squeeze Risk alerts
   /forecast [TICKER] — Live 30-day Split-Conformal + Meta-Labeled forecast (27 global assets)
+  /futures, /leverage — High-Leverage Perpetual Futures League (SIM-ONLY)
   /status            — VPS services health, HFT ingestor frame/reconnect metrics & freshness
 """
 from __future__ import annotations
@@ -119,6 +120,7 @@ def build_command_reply(
             "/oi — 47-pair Open Interest & Long/Short crowding\n"
             "/squeezes — 7d OI Z-Score & Squeeze Risk alerts\n"
             "/forecast AAPL — 30d Conformal forecast (27 global assets)\n"
+            "/futures — High-Leverage Futures League (SIM-ONLY)\n"
             "/status — VPS services & HFT ingestor health\n\n"
             f"Quant Terminal: {DASHBOARD_URL}\n"
             f"Grafana: {GRAFANA_URL}"
@@ -134,6 +136,15 @@ def build_command_reply(
         ar_st = load_arena_state(state_dir / "arena")
         snap = build_unified_arena_snapshot(ar_st, paper_root=state_dir)
         return format_arena_telegram_digest(snap)
+
+    if cmd in ("/futures", "/leverage"):
+        from app.highfreq.high_leverage_futures import (
+            build_high_leverage_summary,
+            format_high_leverage_telegram_report,
+        )
+
+        summary = build_high_leverage_summary(state_dir / "arena", state_dir)
+        return format_high_leverage_telegram_report(summary)
 
     state = load_paper_state(state_dir / "portfolio_paper_state.json")
     ledger = _read_ledger_tail(state_dir, limit=6)

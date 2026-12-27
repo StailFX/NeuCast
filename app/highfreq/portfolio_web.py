@@ -200,6 +200,14 @@ _DASHBOARD_HTML = """<!doctype html>
         <tbody id="arena_fc_body"></tbody>
       </table>
     </div>
+    <div class="panel">
+      <h2>High-Leverage Perpetual Futures League (SIM-ONLY)</h2>
+      <div class="sub" style="margin-bottom:12px;">Independent $10,000 paper accounts with isolated-margin loss caps. No exchange orders are enabled.</div>
+      <table>
+        <thead><tr><th>Bot</th><th>Strategy</th><th class="num">Equity</th><th class="num">Return</th><th class="num">MaxDD</th><th class="num">Trades</th><th class="num">Open</th><th class="num">Liquidations</th></tr></thead>
+        <tbody id="arena_hl_body"></tbody>
+      </table>
+    </div>
   </div>
 
   <div id="tab-port" class="tab-pane active">
@@ -469,6 +477,17 @@ async function refresh() {
              `<td class="num">[${fmtPct(f.lo90_ret_pct)}, ${fmtPct(f.hi90_ret_pct)}]</td>` +
              `<td class="num">${tgt}</td>` +
              `<td class="num ${wCls}">${(Number(f.position_weight||0)*100).toFixed(1)}%</td></tr>`;
+    }).join('');
+    const hlRows = ar.high_leverage_league || [];
+    document.getElementById('arena_hl_body').innerHTML = hlRows.map(b => {
+      const rCls = Number(b.return_pct || 0) >= 0 ? 'pos' : 'neg';
+      return `<tr><td><b>${b.bot_id}</b></td><td>${b.label || ''}</td>` +
+             `<td class="num">${fmtUsd(b.equity_usd)}</td>` +
+             `<td class="num ${rCls}">${fmtPct(b.return_pct)}</td>` +
+             `<td class="num">${Number(b.max_dd_pct || 0).toFixed(2)}%</td>` +
+             `<td class="num">${b.n_trades_closed || 0}</td>` +
+             `<td class="num">${b.n_active_positions || 0}</td>` +
+             `<td class="num">${b.n_liquidations || 0}</td></tr>`;
     }).join('');
     const retP = ((st.equity_retail_usd / cap) - 1) * 100;
     const makP = ((st.equity_maker_usd / cap) - 1) * 100;
