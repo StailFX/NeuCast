@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from app.highfreq import multi_horizon_arena as arena
+from app.highfreq.futures_runner import fetch_rest_mark_prices
 from app.highfreq.stream.bridge import StreamBridge
 from app.highfreq.stream.bundle_cache import BundleCache
 from app.highfreq.stream.metrics import format_stream_metrics, write_prom_atomic
@@ -88,6 +89,24 @@ class StreamingDaemon:
             await asyncio.sleep(0.25)
             await bridge.send({"op": "watermark", "now_ms": int(time.time() * 1000)})
 
+    async def _mark_fallback(self, bridge: StreamBridge) -> None:
+        symbols = ("BTCUSDT", "ETHUSDT", "BNBUSDT")
+        while not self.stop.is_set():
+            try:
+                updates = await asyncio.to_thread(fetch_rest_mark_prices, symbols)
+                recv_ms = int(time.time() * 1000)
+                for update in updates:
+                    await bridge.send({
+                        "op": "mark", "symbol": update.symbol, "recv_ms": recv_ms,
+                        "mark_price": update.mark_price, "funding_rate": update.funding_rate,
+                        "next_funding_ms": update.next_funding_ms,
+                    })
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                LOG.warning("premiumIndex fallback failed: %s", exc)
+            await asyncio.sleep(5.0)
+
     async def run(self, stop_event: asyncio.Event | None = None) -> None:
         if stop_event is not None:
             self.stop = stop_event
@@ -101,11 +120,12 @@ class StreamingDaemon:
                 self.oi_radar = await fetch_oi_radar(self.dsn)
                 await seed_bridge(bridge, self.dsn)
                 watermark = asyncio.create_task(self._watermarks(bridge))
+                marks = asyncio.create_task(self._mark_fallback(bridge))
                 feeds = asyncio.create_task(run_feeds(bridge.send_raw_ws, self.stop))
                 await self.stop.wait()
-                for task in (feeds, reader, watermark):
+                for task in (feeds, reader, watermark, marks):
                     task.cancel()
-                await asyncio.gather(feeds, reader, watermark, return_exceptions=True)
+                await asyncio.gather(feeds, reader, watermark, marks, return_exceptions=True)
                 if self._bar_tasks:
                     await asyncio.gather(*tuple(self._bar_tasks), return_exceptions=True)
         finally:
