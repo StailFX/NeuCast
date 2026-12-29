@@ -59,3 +59,29 @@ def test_stale_spot_tail_and_malformed_perp_are_blocked():
     assert not arena._valid_forward_frame(df.assign(low=4.), 900, 39 * 900)
     assert not arena._valid_forward_frame(df.assign(high=np.inf), 900, 39 * 900)
     assert not arena._valid_forward_frame(df, 900, 40 * 900)
+
+
+def test_atr_warmup_never_uses_future():
+    from app.highfreq.high_leverage_futures import _compute_trailing_atr_pct
+    frame = pd.DataFrame(dict(high=[101., 102., 120.], low=99., close=100.))
+    assert np.array_equal(_compute_trailing_atr_pct(frame.iloc[:2]), _compute_trailing_atr_pct(frame)[:2])
+
+
+def test_control_writer_holds_lock_until_saved(monkeypatch, tmp_path):
+    import fcntl
+    import sys
+    import pytest
+    monkeypatch.setattr(sys, 'argv', ['arena', '--mode', 'daily', '--paper-root', str(tmp_path)])
+
+    def step(state, directory, **kw):
+        with (directory / 'arena.lock').open('a') as other:
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return []
+
+    monkeypatch.setattr(arena, 'step_1d_multi_asset_27', step)
+    arena.main()
+    directory = tmp_path / 'arena'
+    with (directory / 'arena.lock').open('a') as other:
+        fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    assert json.loads((directory / 'arena_state.json').read_text())['execution_mode'] == 'bar_close_replay'

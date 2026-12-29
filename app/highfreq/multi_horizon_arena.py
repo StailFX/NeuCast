@@ -1644,7 +1644,16 @@ def main() -> None:
 
     arena_dir = args.paper_root / "arena"
     arena_dir.mkdir(parents=True, exist_ok=True)
+    import fcntl
+
+    with (arena_dir / "arena.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        _run_control(args, arena_dir)
+
+
+def _run_control(args: argparse.Namespace, arena_dir: Path) -> None:
     arena_state = load_arena_state(arena_dir)
+    arena_state["execution_mode"] = "bar_close_replay"
 
     n_hft_led, n_1h_led, n_1d_led = 0, 0, 0
     hl_events: list[dict[str, Any]] = []

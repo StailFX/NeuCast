@@ -389,7 +389,7 @@ def _compute_trailing_atr_pct(df: pd.DataFrame) -> np.ndarray:
         prev_c[0] = c[0]
     tr = np.maximum(h - lo, np.maximum(np.abs(h - prev_c), np.abs(lo - prev_c)))
     tr_pct = np.where(np.isfinite(tr) & np.isfinite(c) & (c > 0), tr / np.maximum(c, 1e-9), np.nan)
-    atr_s = pd.Series(tr_pct).rolling(14, min_periods=3).mean().bfill().fillna(0.006)
+    atr_s = pd.Series(tr_pct).rolling(14, min_periods=3).mean().fillna(0.006)
     return atr_s.clip(lower=0.0015, upper=0.08).to_numpy(dtype=float)
 
 
