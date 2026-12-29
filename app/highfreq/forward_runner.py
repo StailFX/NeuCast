@@ -183,11 +183,11 @@ def metrics(state):
         lines.append(f'neucast_forward_quote_sec{{symbol="{sym}"}} {quote["ts_sec"]}')
     for stage, samples in state.get("latency_samples_ms", {}).items():
         if samples:
-            lines.append(f'neucast_forward_latency_ms{{stage="{stage}"}} {samples[-1]}')
+            lines.append(f'neucast_forward_latency_seconds{{stage="{stage}"}} {samples[-1] / 1000.0}')
     shadow = state.get("rust_shadow", {})
     if shadow:
         lines.append(f'neucast_forward_rust_shadow_mismatch{{status="{shadow.get("status", "unknown")}"}} {shadow.get("mismatch_count", 0)}')
-        lines.append(f'neucast_forward_rust_shadow_latency_ms {shadow.get("latency_ms", 0.0)}')
+        lines.append(f'neucast_forward_rust_shadow_latency_seconds {shadow.get("latency_ms", 0.0) / 1000.0}')
     for variant in ('books', 'gated'):
         for hz, b in state['hft'][variant].items():
             labels = f'bot="{variant}_{hz}"'
@@ -241,9 +241,12 @@ _HELP = {
     'n_liquidations': 'Simulated isolated liquidations.',
     'max_dd_pct': 'Worst marked drawdown in percent.',
     'rejected': 'Rejected Sniper signals by reason.',
-    'latency_ms': 'Latest stage-to-stage latency in milliseconds.',
+    'latency_ms': 'Latest stage-to-stage latency in seconds.',
+    'latency_seconds': 'Latest stage-to-stage latency in seconds.',
     'rust_shadow_mismatch': 'Rust replay shadow event mismatches.',
-    'rust_shadow_latency_ms': 'Rust replay shadow subprocess latency in milliseconds.',
+    'rust_shadow_latency_ms': 'Rust replay shadow subprocess latency in seconds.',
+    'rust_shadow_latency_milliseconds': 'Rust replay shadow subprocess latency in seconds.',
+    'rust_shadow_latency_seconds': 'Rust replay shadow subprocess latency in seconds.',
 }
 
 

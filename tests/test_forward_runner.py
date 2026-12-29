@@ -132,7 +132,7 @@ def test_metrics_document_all_exposed_units(tmp_path):
         for line in lines:
             if not line.startswith('#'):
                 name = line.split()[0].split('{')[0]
-                assert not name.endswith('_sec')
+                assert not name.endswith(('_sec', '_ms'))
                 assert any(x.startswith('# HELP ' + name + ' ') for x in lines)
 
 
