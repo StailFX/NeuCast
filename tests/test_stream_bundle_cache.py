@@ -14,7 +14,11 @@ import pytest
 from catboost import CatBoostClassifier
 
 from app.highfreq import multi_horizon_arena as arena
-from app.highfreq.feature_pipeline_hybrid import HYBRID_BASE_COLUMNS, _peer_columns
+from app.highfreq.feature_pipeline_hybrid import (
+    HYBRID_BASE_COLUMNS,
+    _peer_columns,
+    build_hybrid_microstructure_features,
+)
 from app.highfreq.portable_ml_bundle import PortableHFTBundle, aggregate_seconds_to_closed_bars
 from app.highfreq.portable_perp_bundle import PERP_INTRADAY_FEATURES, PortablePerpMLBundle
 from app.highfreq.stream.bundle_cache import BundleCache
@@ -270,7 +274,21 @@ def _build_mock_klines_and_funding(
     return klines_by_sym, funding_by_sym
 
 
-def test_exact_mathematical_parity_hft_1m_5m_15m(tmp_path: Path) -> None:
+def _with_rust_vectors(event: dict[str, Any]) -> dict[str, Any]:
+    frames = {}
+    for symbol, bars in event["bars"].items():
+        frame = pd.DataFrame(bars)
+        frames[symbol] = frame.assign(minute=pd.to_datetime(frame["bucket_sec"], unit="s", utc=True))
+    features = {
+        symbol: build_hybrid_microstructure_features(
+            frame, peer_bars={s: f for s, f in frames.items() if s != symbol}
+        ).iloc[-1].tolist()
+        for symbol, frame in frames.items()
+    }
+    return dict(event, features=features, feature_schema=1, feature_ns=10)
+
+
+def test_exact_mathematical_parity_hft_1m_5m_15m(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     hft_root = tmp_path / "hft_weights"
     perp_root = tmp_path / "perp_weights"
 
@@ -423,6 +441,23 @@ def test_exact_mathematical_parity_hft_1m_5m_15m(tmp_path: Path) -> None:
             )
         )
 
+    live_events = [_with_rust_vectors(event) for event in events.values()]
+
+    def forbidden(*args: Any, **kwargs: Any) -> None:
+        pytest.fail("pandas invoked on vector path")
+
+    monkeypatch.setattr(pd.DataFrame, "__init__", forbidden)
+    monkeypatch.setattr(pd.Series, "__init__", forbidden)
+    monkeypatch.setattr(arena, "_tox_flags", forbidden)
+    monkeypatch.setattr("app.highfreq.stream.bundle_cache.build_hybrid_microstructure_features", forbidden)
+    live_out = [
+        signal
+        for event in live_events
+        for signal in cache.evaluate_hft_bar_close(
+            event, hft_state, oi_radar=oi_with_stale, perp_15m_data=perp_15m
+        )
+    ]
+    assert live_out == stream_out
     assert len(stream_out) == 9
     for ref, got in zip(ref_out, stream_out):
         assert got["horizon"] == ref["horizon"]
@@ -689,7 +724,40 @@ def test_bar_close_validation_guards_and_1h_retry(tmp_path: Path) -> None:
         "close_sec": close_sec,
         "bars": {sym: list(valid_bars) for sym in MAJORS},
     }
-    assert len(cache.evaluate_hft_bar_close(valid_event, {})) == 3
+    reference = cache.evaluate_hft_bar_close(valid_event, {})
+    assert len(reference) == 3
+    live = _with_rust_vectors(valid_event)
+    assert cache.evaluate_hft_bar_close(live, {}) == reference
+    assert not any(signal["tox"] for signal in reference)
+    spiking = valid_bars[:-1] + [dict(valid_bars[-1], ofi_sum=100.0)]
+    bars = dict(live["bars"], BTCUSDT=spiking)
+    assert [s["tox"] for s in cache.evaluate_hft_bar_close(dict(live, bars=bars), {})] == [True, False, False]
+    for invalid in (None, 2, True, 1.0, "1"):
+        assert cache.evaluate_hft_bar_close(dict(live, feature_schema=invalid), {}) == []
+    for invalid in (None, -1, True, 1.5, "1"):
+        assert cache.evaluate_hft_bar_close(dict(live, feature_ns=invalid), {}) == []
+    for field in ("feature_schema", "features", "feature_ns"):
+        assert cache.evaluate_hft_bar_close({k: v for k, v in live.items() if k != field}, {}) == []
+    malformed = [[value] + [0.0] * 39 for value in (True, "0", np.nan, np.inf, [0.0])]
+    for bad_vector in (None, [0.0] * 39, [0.0] * 41, *malformed):
+        features = dict(live["features"], BTCUSDT=bad_vector)
+        assert cache.evaluate_hft_bar_close(dict(live, features=features), {}) == []
+    for bad_map in (None, {}, {"BNBUSDT": live["features"]["BNBUSDT"]}, dict(live["features"], NEW=[])):
+        assert cache.evaluate_hft_bar_close(dict(live, features=bad_map), {}) == []
+    for bad_bar in (dict(valid_bars[-1], n_sec=47), dict(valid_bars[-1], bucket_sec=last - 60),
+                    dict(valid_bars[-1], ofi_sum=np.nan), {}):
+        bars = dict(live["bars"], BTCUSDT=valid_bars[:-1] + [bad_bar])
+        assert cache.evaluate_hft_bar_close(dict(live, bars=bars), {}) == []
+
+    # A model trained in a different column order still sees its own order.
+    bundle = cache.get_hft_bundle("BTCUSDT", 1)
+    assert bundle is not None
+    bundle.spec["feature_columns"].reverse()
+    assert cache.evaluate_hft_bar_close(live, {}) == cache.evaluate_hft_bar_close(valid_event, {})
+    bundle.spec["feature_columns"][0] = "unknown"
+    assert cache.evaluate_hft_bar_close(live, {}) == []
+    bundle.spec["feature_columns"] = _hft_feature_cols("BTCUSDT")
+
 
     # Missing 3rd symbol
     assert (
