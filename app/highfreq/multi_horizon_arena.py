@@ -490,6 +490,15 @@ def _fetch_15m_perp_overlay_predictions(
     return out
 
 
+def _valid_forward_frame(df: pd.DataFrame, seconds: int, last: int) -> bool:
+    if len(df) < 25 or df.open_sec.iloc[-1] != last or not df.open_sec.diff().dropna().eq(seconds).all():
+        return False
+    prices = df[["open", "high", "low", "close"]].to_numpy(dtype=float)
+    op, hi, lo, close = prices.T
+    return bool(np.isfinite(prices).all() and (prices > 0).all()
+                and (hi >= np.maximum(op, close)).all() and (lo <= np.minimum(op, close)).all())
+
+
 def _tox_flags(tox: np.ndarray) -> np.ndarray:
     """Each threshold uses only observations before that bar."""
     cut = pd.Series(tox).shift(1).expanding(min_periods=15).quantile(0.82)
@@ -530,7 +539,10 @@ def step_hft_horizons(
         )
         if forward:
             last = cutoff - cutoff % step_sec - step_sec
-            if len(bars_map) != 3 or any(
+            end = last + step_sec
+            tail = df_sec[(df_sec.ts_sec >= end - 5) & (df_sec.ts_sec < end)
+                          & (df_sec.microprice > 0) & (df_sec.n_updates > 0)]
+            if set(tail.symbol) != set(bars_map) or len(bars_map) != 3 or any(
                 int(d.bucket_sec.iloc[-1]) != last or d.n_sec.iloc[-1] < step_sec * .8
                 or len(d) < 25 or not d.bucket_sec.tail(25).diff().dropna().eq(step_sec).all()
                 for d in bars_map.values()
@@ -624,7 +636,11 @@ def step_hft_horizons(
         if forward:
             if len(sym_data) != 3 or max(common_bsecs) != last:
                 continue
-            if bm == 15 and any(last not in perp_15m_overlay.get(sym, ({}, {}))[0] for sym in sym_data):
+            if bm == 15 and any(
+                last not in perp_15m_overlay.get(sym, ({}, {}))[0]
+                or sym not in perp_15m_frames or not _valid_forward_frame(perp_15m_frames[sym], 900, last)
+                for sym in sym_data
+            ):
                 continue
             for sym, sd in sym_data.items():
                 prob = sd["prob_by_sec"][last]
@@ -894,7 +910,8 @@ def step_1h_crypto_swing(
         from app.highfreq.high_leverage_futures import _compute_trailing_atr_pct
 
         if (ml_prob_mat is None or ml_exp_pct_mat is None or len(frames) != len(symbols)
-                or secs[-1] * 1000 != latest_closed_open_ms or secs[-1] - secs[-25] != 24 * 3600):
+                or secs[-1] * 1000 != latest_closed_open_ms
+                or any(not _valid_forward_frame(d, 3600, secs[-1]) for d in perp_feature_frames.values())):
             return []
         for j, sym in enumerate(syms):
             if sym in ("BTCUSDT", "ETHUSDT", "BNBUSDT"):

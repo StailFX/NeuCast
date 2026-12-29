@@ -47,6 +47,15 @@ def test_forward_emits_latest_only_without_replay_or_writes(tmp_path, monkeypatc
         assert json.dumps(state) == before
         assert not list(tmp_path.glob('arena_*'))
     out = []
-    arena.step_hft_horizons(state, tmp_path, pd.concat([x.iloc[:1760] for x in data]),
+    arena.step_hft_horizons(state, tmp_path, pd.concat([x.iloc[:1793] for x in data]),
                             hft_weights_root=tmp_path, now_sec=1808, forward_signals=out)
     assert not out
+
+
+def test_stale_spot_tail_and_malformed_perp_are_blocked():
+    df = pd.DataFrame(dict(open_sec=np.arange(0, 900*40, 900), open=2., high=3., low=1., close=2.))
+    assert arena._valid_forward_frame(df, 900, 39 * 900)
+    assert not arena._valid_forward_frame(df.drop(index=30), 900, 39 * 900)
+    assert not arena._valid_forward_frame(df.assign(low=4.), 900, 39 * 900)
+    assert not arena._valid_forward_frame(df.assign(high=np.inf), 900, 39 * 900)
+    assert not arena._valid_forward_frame(df, 900, 40 * 900)
