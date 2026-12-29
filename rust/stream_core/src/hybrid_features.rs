@@ -43,6 +43,25 @@ fn rolling_std<const W: usize>(values: impl Iterator<Item = f64>) -> f64 {
     (ss.max(0.0) / (W - 1) as f64).sqrt()
 }
 
+// A one-ULP shift in the mean is amplified by narrow Bollinger bands.
+// Mirror the reference rolling mean's two independent Kahan corrections.
+fn rolling_close_mean<const W: usize>(rows: &[ClosedBar]) -> f64 {
+    let (mut total, mut added, mut removed) = (0.0, 0.0, 0.0);
+    let mut accumulate = |value: f64, correction: &mut f64| {
+        let y = value - *correction;
+        let next = total + y;
+        *correction = (next - total) - y;
+        total = next;
+    };
+    for (i, row) in rows.iter().enumerate() {
+        if i >= W {
+            accumulate(-rows[i - W].microprice_close, &mut removed);
+        }
+        accumulate(row.microprice_close, &mut added);
+    }
+    total / W as f64
+}
+
 fn bps(price: f64, anchor: f64) -> f64 {
     (price / anchor - 1.0) * 1e4
 }
@@ -90,7 +109,7 @@ fn vector(rows: &[ClosedBar], peers: [&[ClosedBar]; 2]) -> Vec<f64> {
     let mean = if std == 0.0 && tail(20).iter().all(|b| b.microprice_close == c) {
         c
     } else {
-        sum(tail(20).iter().map(|b| b.microprice_close)) / 20.0
+        rolling_close_mean::<20>(rows)
     };
     let minute = last.bucket_sec.rem_euclid(86400) / 60;
     let hour = (minute / 60) as f64 + (minute % 60) as f64 / 60.0;

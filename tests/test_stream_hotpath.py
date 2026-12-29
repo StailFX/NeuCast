@@ -64,3 +64,16 @@ def test_stream_prefix_and_no_pandas_through_ledger(tmp_path, monkeypatch):
         assert 'neucast_stream_evaluation_seconds{horizon="1m",path="rust"}' in metrics
     finally:
         daemon.db.close()
+
+
+def test_tick_scale_bollinger_mean_after_evictions():
+    import numpy as np
+    from tests.test_stream_core_contract import _check_vectors
+
+    prices = 100_000 + np.random.default_rng(451).normal(0, 0.01, (3, 61))
+    ops = list(_seed())
+    for op in ops[:-2]:
+        minute = (op["ts_sec"] - CLOSE) // 60
+        op["microprice"] = prices[MAJORS.index(op["symbol"]), minute]
+    _, event = _run_ops(ops)
+    _check_vectors(event)
