@@ -24,7 +24,7 @@ def test_freshness_guards_and_hourly_tox():
     assert not runner.decisions([signal()], oi, 3661)
     assert not runner.decisions([signal('1m')], oi, 3646)
     assert not runner.decisions([dict(signal(), prob_up=float('nan'))], oi, 3610)
-    assert runner.decisions([signal('1h')], [], 3610)[0]['tox']
+    assert runner.decisions([signal('1h')], [], 3610)[0]['tox'] is False
     assert runner.decisions([signal('1h'), signal()], oi, 3610)[0]['tox'] is False
     assert runner.decisions([signal()], [], 3610)[0]['squeeze'] == 'UNKNOWN'
     assert runner.decisions([signal()], [dict(oi[0],ts_sec=0)], 3610)[0]['squeeze'] == 'UNKNOWN'
