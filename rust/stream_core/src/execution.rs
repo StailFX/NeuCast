@@ -1,0 +1,220 @@
+//! SIM-only, independent hypothetical taker sweeps. Each horizon observes
+//! the same public depth, with no synthetic price improvement or queue model.
+use crate::types::{parse_num, Symbol};
+use serde_json::{json, Value};
+
+const TTL_MS: i64 = 1500;
+const MAX_AGE_MS: i64 = 500;
+
+#[derive(Default)]
+pub struct Execution {
+    lanes: [[Lane; 3]; 3],
+    // Per symbol, even while flat. A reconnect must not replay old depth.
+    last: [(i64, i64); 3],
+}
+
+#[derive(Default)]
+struct Lane {
+    close: Option<i64>,
+    pending: Option<Target>,
+}
+
+struct Target {
+    decision: i64,
+    weight: f64,
+    old_units: f64,
+    result: Value,
+}
+
+impl Target {
+    fn parse(v: &Value) -> Option<(Symbol, usize, i64, Self)> {
+        if v.as_object()?.len() != 7 || v["op"] != "sim_target" {
+            return None;
+        }
+        let symbol = Symbol::from_exact(v["symbol"].as_str()?)?;
+        let (index, horizon_ms) = match v["horizon"].as_str()? {
+            "1m" => (0, 60_000),
+            "5m" => (1, 300_000),
+            "15m" => (2, 900_000),
+            _ => return None,
+        };
+        let close = v["close_sec"].as_i64().filter(|x| *x >= 0)?;
+        let decision = v["decision_ms"].as_i64().filter(|x| *x >= 0)?;
+        if !(0..horizon_ms).contains(&(decision - close.checked_mul(1000)?)) {
+            return None;
+        }
+        let weight = v["weight"].as_f64().filter(|w| w.abs() <= 0.3334)?;
+        let old_units = v["old_units"].as_f64().filter(|n| n.is_finite())?;
+        let mut result = v.clone();
+        result.as_object_mut()?.remove("op");
+        result["type"] = json!("sim_execution");
+        Some((
+            symbol,
+            index,
+            close,
+            Self {
+                decision,
+                weight,
+                old_units,
+                result,
+            },
+        ))
+    }
+
+    fn elapsed(&self, now: i64) -> bool {
+        now < self.decision || now - self.decision >= TTL_MS
+    }
+
+    fn finish(mut self, status: &str) -> Value {
+        self.result["status"] = json!(status);
+        self.result
+    }
+
+    fn sweep(mut self, book: &Book, recv_ms: i64) -> Value {
+        self.result["recv_ms"] = json!(recv_ms);
+        self.result["event_ms"] = json!(book.event);
+        self.result["update_id"] = json!(book.id);
+        let mid = book.bids[0].0 * 0.5 + book.asks[0].0 * 0.5;
+        let units = self.weight * 10_000.0 / mid;
+        let delta = units - self.old_units;
+        if delta == 0.0 {
+            return self.finish("noop");
+        }
+        let side = if delta > 0.0 { &book.asks } else { &book.bids };
+        let mut remaining = delta.abs();
+        let mut turnover = 0.0;
+        for &(price, qty) in side {
+            let taken = remaining.min(qty);
+            turnover += taken * price;
+            remaining -= taken;
+            if remaining == 0.0 {
+                let vwap = turnover / delta.abs();
+                if !vwap.is_finite() || vwap <= 0.0 {
+                    break;
+                }
+                self.result["new_units"] = json!(units);
+                self.result["delta_units"] = json!(delta);
+                self.result["turnover_usd"] = json!(turnover);
+                self.result["fill_price"] = json!(vwap);
+                return self.finish("filled");
+            }
+        }
+        self.finish("insufficient_depth")
+    }
+}
+
+struct Book {
+    event: i64,
+    id: i64,
+    bids: Vec<(f64, f64)>,
+    asks: Vec<(f64, f64)>,
+}
+
+fn levels(v: &Value, ascending: bool) -> Option<Vec<(f64, f64)>> {
+    let rows = v.as_array().filter(|rows| (1..=20).contains(&rows.len()))?;
+    let mut result = Vec::with_capacity(rows.len());
+    let mut prev = if ascending { 0.0 } else { f64::INFINITY };
+    for row in rows {
+        let [p, q] = row.as_array()?.as_slice() else {
+            return None;
+        };
+        let price = parse_num(p).filter(|x| *x > 0.0)?;
+        let qty = parse_num(q).filter(|x| *x > 0.0)?;
+        if (ascending && price <= prev) || (!ascending && price >= prev) {
+            return None;
+        }
+        prev = price;
+        result.push((price, qty));
+    }
+    Some(result)
+}
+
+impl Book {
+    fn parse(msg: &Value, recv: i64, now: i64) -> Option<(usize, Self)> {
+        let data = &msg["data"];
+        if data["e"] != "depthUpdate" {
+            return None;
+        }
+        let symbol = Symbol::from_exact(data["s"].as_str()?)?;
+        let stream = match symbol {
+            Symbol::Btc => "btcusdt@depth20@100ms",
+            Symbol::Eth => "ethusdt@depth20@100ms",
+            Symbol::Bnb => "bnbusdt@depth20@100ms",
+        };
+        let event = data["E"].as_i64().filter(|x| *x >= 0)?;
+        let id = data["u"].as_i64().filter(|x| *x > 0)?;
+        if msg["stream"] != stream || event > recv || recv > now || now - event > MAX_AGE_MS {
+            return None;
+        }
+        let bids = levels(&data["b"], false)?;
+        let asks = levels(&data["a"], true)?;
+        if bids[0].0 >= asks[0].0 {
+            return None;
+        }
+        Some((
+            symbol.index(),
+            Self {
+                event,
+                id,
+                bids,
+                asks,
+            },
+        ))
+    }
+}
+
+impl Execution {
+    pub fn submit(&mut self, intent: &Value, now_ms: i64) -> Vec<Value> {
+        let mut out = self.expire(now_ms);
+        let Some((symbol, hz, close, target)) = Target::parse(intent) else {
+            return out;
+        };
+        let lane = &mut self.lanes[symbol.index()][hz];
+        if lane.close.is_some_and(|last| last >= close) {
+            return out;
+        }
+        if let Some(previous) = lane.pending.take() {
+            out.push(previous.finish("expired"));
+        }
+        lane.close = Some(close);
+        if target.elapsed(now_ms) {
+            out.push(target.finish("expired"));
+        } else {
+            lane.pending = Some(target);
+        }
+        out
+    }
+
+    pub fn expire(&mut self, now_ms: i64) -> Vec<Value> {
+        let mut out = Vec::new();
+        for lane in self.lanes.iter_mut().flatten() {
+            if lane.pending.as_ref().is_some_and(|t| t.elapsed(now_ms)) {
+                out.push(lane.pending.take().unwrap().finish("expired"));
+            }
+        }
+        out
+    }
+
+    /// The caller routes only public USDM combined frames here.
+    pub fn depth(&mut self, msg: &Value, recv_ms: i64, now_ms: i64) -> Vec<Value> {
+        let mut out = self.expire(now_ms);
+        let Some((s, book)) = Book::parse(msg, recv_ms, now_ms) else {
+            return out;
+        };
+        let (id, event) = self.last[s];
+        if book.id <= id || book.event < event {
+            return out;
+        }
+        self.last[s] = (book.id, book.event);
+        for lane in &mut self.lanes[s] {
+            if lane
+                .pending
+                .as_ref()
+                .is_some_and(|t| book.event > t.decision && recv_ms > t.decision)
+            {
+                out.push(lane.pending.take().unwrap().sweep(&book, recv_ms));
+            }
+        }
+        out
+    }
+}
