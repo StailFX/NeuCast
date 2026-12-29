@@ -1,0 +1,202 @@
+"""One SIM-only minute. Persist decisions before observing subsequent USDM quotes."""
+import argparse
+import asyncio
+import fcntl
+import json
+import logging
+import math
+import os
+import sqlite3
+import time
+from pathlib import Path
+
+import asyncpg
+
+from app.highfreq import multi_horizon_arena as arena
+from app.highfreq.forward_hft import SYMBOLS, step_hft
+from app.highfreq.sniper_v2 import step_sniper
+
+LOG = logging.getLogger(__name__)
+SCHEMA = 'neucast.forward.v2'
+ROOT = Path('/var/lib/neucast-forward')
+
+
+def valid_quote(t, cutoff):
+    return (t['symbol'] in SYMBOLS and 0 < t['ts_sec'] <= cutoff
+            and all(isinstance(t[k], (float, int)) and math.isfinite(t[k]) and t[k] > 0
+                    for k in ('microprice', 'spread_bps', 'mark_price'))
+            and t['spread_bps'] < 10000
+            and (t['funding_rate'] is None or math.isfinite(t['funding_rate'])))
+
+
+async def quotes(dsn, since, cutoff):
+    conn = await asyncpg.connect(arena._normalise_dsn(dsn), command_timeout=5,
+                                 server_settings={'default_transaction_read_only': 'on'})
+    try:
+        rows = await conn.fetch("""
+            SELECT symbol, extract(epoch FROM ts)::bigint ts_sec, microprice::float8,
+                   spread_bps::float8, mark_price::float8, funding_rate::float8, next_funding_ms
+            FROM highfreq_futures_ofi_1s
+            WHERE ts >= to_timestamp($1) AND ts <= to_timestamp($2)
+              AND n_updates > 0 AND symbol = ANY($3::text[])
+            ORDER BY ts, symbol
+        """, float(since), float(cutoff), sorted(SYMBOLS))
+        return [dict(t) for t in rows if valid_quote(t, cutoff)]
+    finally:
+        await conn.close()
+
+
+def decisions(rows, radar, now):
+    """Freeze time after inference, without reading any post-decision fills."""
+    oi = {r['symbol']: r['squeeze_status'] for r in radar
+          if 0 <= now - r['ts_sec'] <= 1200
+          and r['squeeze_status'] in ('NORMAL', 'SHORT_SQUEEZE_RISK', 'LONG_SQUEEZE_RISK')}
+    tox = {(r['symbol'], r['close_sec']): r['tox'] for r in rows if r['horizon'] == '15m'}
+    output = []
+    for r in rows:
+        sym, close, hz = r['symbol'], r['close_sec'], r['horizon']
+        if sym not in SYMBOLS or not 0 <= now - close <= (45 if hz == '1m' else 60):
+            continue
+        if not (0 <= r['prob_up'] <= 1 and math.isfinite(r['pred_bps']) and abs(r['weight']) <= .3):
+            continue
+        if hz in ('1h', '15m') and not (0 < r['atr_pct'] < 1):
+            continue
+        output.append(dict(r, decision_sec=now, squeeze=oi.get(sym, 'UNKNOWN'),
+                           tox=tox.get((sym, close), True) if hz == '1h' else r['tox']))
+    return output
+
+
+def forecasts(hft, df, radar, now, hourly):
+    books = {hz: {'positions': b['positions']} for hz, b in hft.get('books', {}).items()}
+    books['1h'] = {'last_bar_key': None}
+    out = []
+    # In forward mode the Arena functions only emit predictions. No control
+    # state, historical simulated prices or forecast files are read or written.
+    try:
+        arena.step_hft_horizons({'books': books}, ROOT, df, oi_radar=radar,
+                                now_sec=now, forward_signals=out)
+    except Exception as exc:
+        LOG.warning('HFT forecast unavailable (%s)', type(exc).__name__)
+    if hourly:
+        try:
+            arena.step_1h_crypto_swing({'books': books}, ROOT, oi_radar=radar,
+                                       forward_signals=out)
+        except Exception as exc:
+            LOG.warning('Hourly forecast unavailable (%s)', type(exc).__name__)
+    return out
+
+
+def _check(state):
+    if state.get('schema') != SCHEMA or state.get('is_paper_only') is not True:
+        raise ValueError('Refusing incompatible forward state')
+
+
+def load(db):
+    db.execute('CREATE TABLE IF NOT EXISTS snapshot (id INTEGER PRIMARY KEY, payload TEXT NOT NULL)')
+    db.execute('CREATE TABLE IF NOT EXISTS signals (symbol TEXT, hz TEXT, close_sec INTEGER, '
+               'payload TEXT NOT NULL, PRIMARY KEY(symbol,hz,close_sec))')
+    db.execute('CREATE TABLE IF NOT EXISTS events (id INTEGER PRIMARY KEY, payload TEXT NOT NULL)')
+    row = db.execute('SELECT payload FROM snapshot WHERE id=1').fetchone()
+    if row:
+        state = json.loads(row[0])
+        _check(state)
+        return state
+    if db.execute('SELECT 1 FROM signals UNION ALL SELECT 1 FROM events LIMIT 1').fetchone():
+        raise ValueError('Missing snapshot with existing ledger')
+    return dict(schema=SCHEMA, is_paper_only=True, hft={}, sniper={}, n_signals=0, n_events=0)
+
+
+def encode(row):
+    return json.dumps(row, allow_nan=False, separators=(',', ':'))
+
+
+def advance(db, state, ticks, signals, now):
+    """Single transaction for pending decisions, fills and both accounts."""
+    _check(state)
+    new = []
+    for r in signals:
+        if db.execute('INSERT OR IGNORE INTO signals VALUES(?,?,?,?)',
+                      (r['symbol'], r['horizon'], r['close_sec'], encode(r))).rowcount:
+            new.append(r)
+    events = step_hft(state['hft'], new, ticks) + step_sniper(state['sniper'], new, ticks)
+    db.executemany('INSERT INTO events(payload) VALUES (?)', [(encode(e),) for e in events])
+    state['n_events'] += len(events)
+    state['n_signals'] += len(new)
+    state['updated_sec'] = now
+    if new:
+        state['last_decision_sec'] = now
+    db.execute('INSERT OR REPLACE INTO snapshot VALUES(1, ?)', (encode(state),))
+
+
+def metrics(state):
+    lines = [f'neucast_forward_{key} {state.get(key, 0)}'
+             for key in ('updated_sec', 'last_decision_sec', 'n_signals', 'n_events')]
+    for sym, quote in state['hft']['quotes'].items():
+        lines.append(f'neucast_forward_quote_sec{{symbol="{sym}"}} {quote["ts_sec"]}')
+    for variant in ('books', 'gated'):
+        for hz, b in state['hft'][variant].items():
+            labels = f'bot="{variant}_{hz}"'
+            for tier, eq in b['equity_usd'].items():
+                lines.append(f'neucast_forward_equity_usd{{{labels},tier="{tier}"}} {eq:.6f}')
+            for field in ('n_fills', 'n_blocked', 'n_expired', 'turnover_usd', 'gross_pnl_usd',
+                          'spread_usd', 'slippage_usd', 'funding_usd'):
+                lines.append(f'neucast_forward_{field}{{{labels}}} {b[field]}')
+    for bot, b in state['sniper']['bots'].items():
+        lines.append(f'neucast_forward_equity_usd{{bot="{bot}",tier="taker"}} {b["mtm_usd"]:.6f}')
+        lines.append(f'neucast_forward_open{{bot="{bot}"}} {len(b["open_positions"])}')
+        for field in ('n_trades', 'n_liquidations', 'max_dd_pct'):
+            lines.append(f'neucast_forward_{field}{{bot="{bot}"}} {b[field]}')
+        for reason, count in b['rejects'].items():
+            lines.append(f'neucast_forward_rejected{{bot="{bot}",reason="{reason}"}} {count}')
+    return '\n'.join(lines) + '\n'
+
+
+def run(db, dsn):
+    state = load(db)
+    now = int(time.time())
+    cutoff = now - 5
+    since = max(state.get('cursor', now - 90) - 5, now - 3600)
+    ticks = asyncio.run(quotes(dsn, since, cutoff))
+    with db:
+        if ticks:
+            state['cursor'] = ticks[-1]['ts_sec']
+        advance(db, state, ticks, [], now)
+    if any(now - state['hft']['quotes'].get(s, {}).get('ts_sec', 0) > 15 for s in SYMBOLS):
+        LOG.warning('Skipping entries due to stale USDM input')
+        return state
+    # Preserve the just-committed position updates even if inference fails.
+    hourly = now % 3600 < 45
+    lookback = 14 if now % 900 < 45 else (4 if now % 300 < 45 else 2)
+    df, _, radar, stamp = asyncio.run(arena._fetch_intraday_pg_inputs(dsn, lookback_hours=lookback))
+    rows = forecasts(state['hft'], df, radar, stamp, hourly)
+    decision_sec = int(time.time())
+    signals = decisions(rows, radar, decision_sec)
+    if not signals:
+        LOG.warning('No timely decisions')
+    with db:
+        advance(db, state, [], signals, decision_sec)
+    return state
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--root', type=Path, default=ROOT)
+    parser.add_argument('--prom-out', type=Path)
+    args = parser.parse_args()
+    args.root.mkdir(parents=True, exist_ok=True)
+    with (args.root / 'forward.lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        db = sqlite3.connect(args.root / 'forward.sqlite3', timeout=5)
+        try:
+            state = run(db, os.environ['DATABASE_URL'])
+        finally:
+            db.close()
+        if args.prom_out:
+            temp = args.prom_out.with_suffix('.tmp')
+            temp.write_text(metrics(state))
+            temp.replace(args.prom_out)
+        print('SIM-ONLY', state['updated_sec'], 'signals', state['n_signals'], 'events', state['n_events'])
+
+
+if __name__ == '__main__':
+    main()
