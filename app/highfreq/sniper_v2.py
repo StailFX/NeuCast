@@ -90,7 +90,11 @@ def _funding(t, pos):
     """Use last observed rate before the scheduled boundary and charge it once."""
     due = pos.get("next_funding_ms", 0)
     if due and pos["last_eval_sec"] * 1000 < due <= t["ts_sec"] * 1000:
-        pos["cum_funding_usd"] -= pos["side"] * pos["notional_usd"] * pos["funding_rate"]
+        mark = t.get("mark_price")
+        value = pos["notional_usd"]
+        if _finite(mark) and mark > 0:
+            value *= mark / pos["entry_price"]
+        pos["cum_funding_usd"] -= pos["side"] * value * pos["funding_rate"]
     next_ms, rate = t.get("next_funding_ms"), t.get("funding_rate")
     if _finite(next_ms) and next_ms > t["ts_sec"] * 1000 and _finite(rate):
         pos.update(next_funding_ms=next_ms, funding_rate=rate)
@@ -201,10 +205,9 @@ def step_sniper(state: dict, signals: list[dict], ticks: list[dict]) -> list[dic
     seen = state.setdefault("seen", {})
     pending = state.setdefault("pending", {})
     events = []
-    for s in signals:
+    timed = (s for s in signals if all(type(s.get(k)) is int for k in ("close_sec", "decision_sec")))
+    for s in sorted(timed, key=lambda row: row["close_sec"]):
         if s.get("symbol") not in _SYMBOLS or s.get("horizon") not in _HORIZONS:
-            continue
-        if not all(type(s.get(k)) is int for k in ("close_sec", "decision_sec")):
             continue
         key = s["symbol"] + ":" + s["horizon"]
         if seen.get(key, -1) >= s["close_sec"]:
@@ -220,6 +223,9 @@ def step_sniper(state: dict, signals: list[dict], ticks: list[dict]) -> list[dic
             else:
                 eligible.append(cfg.bot_id)
         if eligible:
+            # New signals may arrive in the same batch as the previous fill's ticks.
+            # Only consume or expire older decisions when that clock advances.
+            key = f"{key}:{s['close_sec']}"
             pending[key] = {
                 k: s[k]
                 for k in ("symbol", "horizon", "decision_sec", "close_sec", "pred_bps", "prob_up", "atr_pct")
@@ -239,7 +245,9 @@ def step_sniper(state: dict, signals: list[dict], ticks: list[dict]) -> list[dic
                     event = _mark(bot, pos, quotes[sym])
                     if event:
                         events.append(event)
-        for key in sorted(pending, key=lambda k: (-abs(pending[k]["prob_up"] - 0.5), k)):
+        for key in sorted(
+            pending, key=lambda k: (pending[k]["decision_sec"], -abs(pending[k]["prob_up"] - 0.5), k)
+        ):
             s = pending[key]
             age = ts - s["decision_sec"]
             if age <= 0 or (age <= 15 and s["symbol"] not in quotes):

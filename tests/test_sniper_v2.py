@@ -97,7 +97,7 @@ def test_funding_charged_once_short_and_exit_costs():
     events = step_sniper(
         s,
         [signal(prob_up=0.41, pred_bps=-25)],
-        [tick(11, next_funding_ms=(T + 12) * 1000), tick(12), tick(13), tick(14, 98)],
+        [tick(11, next_funding_ms=(T + 12) * 1000), tick(12, mark_price=None), tick(13), tick(14, 98)],
     )
     assert len(events) == 4
     for e in events[2:]:
@@ -162,3 +162,27 @@ def test_late_signal_cannot_trade_using_replayed_ticks():
     s = {}
     assert not step_sniper(s, [], [tick(13)])
     assert not step_sniper(s, [signal()], [tick(11), tick(13), tick(14)])
+
+
+def test_new_signal_does_not_replace_pending_fill_before_tick_replay():
+    s = {}
+    second = signal(close_sec=T + 900, decision_sec=T + 910)
+    ticks = [tick(11), tick(12, 101.5), tick(911)]
+    assert not step_sniper(s, [signal()], [])
+    replay = step_sniper(s, [second], ticks)
+    assert [e["entry_sec"] - T for e in replay if e["event"] == "OPEN"] == [11, 11, 911, 911]
+    assert [e["exit_sec"] - T for e in replay if e["event"] == "CLOSE"] == [12, 12]
+    assert not s["pending"]
+    assert step_sniper({}, [second, signal()], ticks) == replay
+    assert not step_sniper(s, [second], ticks)
+
+
+def test_funding_uses_units_times_mark_at_boundary():
+    events = step_sniper(
+        {},
+        [signal()],
+        [tick(11, next_funding_ms=(T + 12) * 1000), tick(12, mark_price=100.25), tick(13, 101.5)],
+    )
+    assert len(events) == 4
+    for e in events[2:]:
+        assert e["funding_usd"] == pytest.approx(-e["notional_usd"] / e["entry_price"] * 100.25 * 0.0001)
