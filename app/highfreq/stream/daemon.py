@@ -68,7 +68,7 @@ class StreamingDaemon:
             if not rows:
                 return
             async with self._state_lock:
-                decision_ms = time.time_ns() // 1_000_000
+                decision_ms = int(time.time() * 1000)
                 new = record_decisions(self.db, self.state, rows, [], decision_wall_ms=decision_ms,
                                        infer_ms=(time.perf_counter_ns() - started) / 1_000_000.0)
                 if self.journal is not None and self.bridge is not None:
@@ -91,7 +91,7 @@ class StreamingDaemon:
 
     async def _on_message(self, message: dict[str, Any]) -> None:
         if message.get("type") == "sim_execution" and self.journal is not None:
-            self.journal.record(message, time.time_ns() // 1_000_000)
+            self.journal.record(message, int(time.time() * 1000))
             self._metrics()
             return
         if message.get("type") == "bar_closed":

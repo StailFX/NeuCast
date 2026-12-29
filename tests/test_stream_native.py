@@ -42,8 +42,8 @@ def test_submit_once_after_accept_and_keep_primary_books_isolated(tmp_path, monk
     d.bridge = AsyncMock()
     d.journal = daemon.ExecutionJournal(tmp_path)
     close = int(time.time()) // 60 * 60
-    clock = close * 1000 + 100
-    monkeypatch.setattr(daemon.time, "time_ns", lambda: clock * 1_000_000)
+    clock = close * 1000 + 125
+    monkeypatch.setattr(daemon.time, "time", lambda: clock / 1000)
     signal = dict(symbol="ETHUSDT", horizon="1m", close_sec=close, weight=0.1,
                   gated_weight=0.0, prob_up=0.75, pred_bps=20.0, tox=False, atr_pct=None)
     d.cache.evaluate_hft_bar_close = lambda *a, **k: [signal, dict(signal, symbol="INVALID")]
