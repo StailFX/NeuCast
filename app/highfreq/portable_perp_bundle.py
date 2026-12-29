@@ -66,7 +66,7 @@ def attach_funding_and_spot_to_perp_bars(
     funding_rows: list[tuple[int, float]] | list[list[Any]] | None = None,
     spot_rows: list[tuple[int, float]] | list[list[Any]] | None = None,
 ) -> pd.DataFrame:
-    """Causally align funding prints (settled ``<= bar_close``) and Spot closes."""
+    """Use funding through the exact close millisecond and spot at most one bar old."""
     df = perp_df.drop_duplicates("open_sec").sort_values("open_sec").reset_index(drop=True).copy()
     if df.empty:
         df["funding_obs"] = pd.Series(dtype=float)
@@ -76,15 +76,13 @@ def attach_funding_and_spot_to_perp_bars(
     close_sec = df["open_sec"].astype("int64") + int(bar_seconds)
     if funding_rows:
         fdf = pd.DataFrame(funding_rows, columns=["f_ms", "rate"])
-        # Allow minor millisecond jitter (+5s) around exact funding settlement boundary
-        fdf["f_sec"] = (fdf["f_ms"].astype("int64") + 5_000) // 1000
-        fdf = fdf.drop_duplicates("f_sec").sort_values("f_sec").reset_index(drop=True)
-        left = pd.DataFrame({"close_sec": close_sec})
+        fdf["f_ms"] = fdf["f_ms"].astype("int64")
+        fdf = fdf.drop_duplicates("f_ms").sort_values("f_ms")
         merged = pd.merge_asof(
-            left,
-            fdf[["f_sec", "rate"]],
-            left_on="close_sec",
-            right_on="f_sec",
+            pd.DataFrame({"close_ms": close_sec * 1000}),
+            fdf,
+            left_on="close_ms",
+            right_on="f_ms",
             direction="backward",
         )
         df["funding_obs"] = merged["rate"].astype(float).fillna(0.0).to_numpy(dtype=float)
@@ -102,6 +100,7 @@ def attach_funding_and_spot_to_perp_bars(
             left_on="close_sec",
             right_on="s_close_sec",
             direction="backward",
+            tolerance=int(bar_seconds),
         )
         df["spot_close"] = merged_s["spot_close"].astype(float).to_numpy(dtype=float)
     return df
@@ -212,7 +211,9 @@ def build_perp_intraday_features(
     if "spot_close" in d.columns:
         sc = d["spot_close"].astype(float)
         valid_s = np.isfinite(sc) & (sc > 0.0)
-        basis = pd.Series(np.where(valid_s, ((c / sc.clip(lower=1e-9)) - 1.0) * 1e4, 0.0), index=d.index)
+        # Preserve gaps through lag and rolling features. A fabricated zero
+        # basis would create false changes both now and four bars later.
+        basis = ((c / sc.where(valid_s)) - 1.0) * 1e4
     else:
         basis = pd.Series(0.0, index=d.index)
     f["basis_bps"] = basis.clip(-150.0, 150.0)
