@@ -24,18 +24,22 @@ impl StreamEngine {
         let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(line) else {
             return Vec::new();
         };
+        self.command(&obj)
+    }
+
+    pub fn command(&mut self, obj: &Map<String, Value>) -> Vec<OutputEvent> {
         match obj.get("op").and_then(Value::as_str) {
             Some("seed_spot_1s") => {
-                self.handle_seed(&obj);
+                self.handle_seed(obj);
                 Vec::new()
             }
             Some("go_live") => vec![self.handle_go_live()],
             Some("mark") => {
-                self.handle_mark(&obj);
+                self.handle_mark(obj);
                 Vec::new()
             }
-            Some("ws") => self.handle_ws(&obj),
-            Some("watermark") => self.handle_watermark(&obj),
+            Some("ws") => self.handle_ws(obj),
+            Some("watermark") => self.handle_watermark(obj),
             _ => Vec::new(),
         }
     }
@@ -127,6 +131,10 @@ impl StreamEngine {
         let Some(msg) = obj.get("msg").and_then(Value::as_object) else {
             return Vec::new();
         };
+        self.frame(venue, recv_ms, msg)
+    }
+
+    pub fn frame(&mut self, venue: Venue, recv_ms: i64, msg: &Map<String, Value>) -> Vec<OutputEvent> {
         let stream = msg.get("stream").and_then(Value::as_str).unwrap_or("");
         let data = match msg.get("data") {
             Some(Value::Object(d)) => d,
