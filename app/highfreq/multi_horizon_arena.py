@@ -518,6 +518,7 @@ def step_hft_horizons(
     http_get_json: Callable[[str], Any] | None = None,
     high_leverage_inputs: dict[str, Any] | None = None,
     forward_signals: list[dict[str, Any]] | None = None,
+    horizons: tuple[int, ...] = (1, 5, 15),
 ) -> list[dict[str, Any]]:
     """Advance 1m, 5m, and 15m books & forecasts causally across newly closed L2 bars."""
     if df_sec.empty:
@@ -527,7 +528,7 @@ def step_hft_horizons(
     fut_map = fut_latest or {}
     ledger_rows: list[dict[str, Any]] = []
 
-    for bm in (1, 5, 15):
+    for bm in horizons:
         h_key = f"{bm}m"
         book = arena_state["books"][h_key]
         step_sec = bm * 60
@@ -535,7 +536,7 @@ def step_hft_horizons(
         if forward and cutoff % step_sec >= 45:
             continue
         bars_map = aggregate_seconds_to_closed_bars(
-            df_sec[df_sec.ts_sec >= cutoff - cutoff % step_sec - {1: 2, 5: 6, 15: 16}[bm] * 3600]
+            df_sec[df_sec.ts_sec >= cutoff - cutoff % step_sec - {1: 2, 5: 8, 15: 24}[bm] * 3600]
             if forward else df_sec, bar_minutes=bm, max_closed_ts_sec=cutoff - int(forward),
         )
         if forward:
@@ -544,8 +545,8 @@ def step_hft_horizons(
             tail = df_sec[(df_sec.ts_sec >= end - 5) & (df_sec.ts_sec < end)
                           & (df_sec.microprice > 0) & (df_sec.n_updates > 0)]
             if set(tail.symbol) != set(bars_map) or len(bars_map) != 3 or any(
-                int(d.bucket_sec.iloc[-1]) != last or d.n_sec.iloc[-1] < step_sec * .8
-                or len(d) < 25 or not d.bucket_sec.tail(25).diff().dropna().eq(step_sec).all()
+                int(d.bucket_sec.iloc[-1]) != last or d.n_sec.tail(61).min() < step_sec * .8
+                or len(d) < 61 or not d.bucket_sec.tail(61).diff().dropna().eq(step_sec).all()
                 for d in bars_map.values()
             ):
                 continue
@@ -615,6 +616,7 @@ def step_hft_horizons(
                 return ((s - s.rolling(60, min_periods=10).mean()) / s.rolling(60, min_periods=10).std().clip(lower=1e-6)).fillna(0.0).to_numpy()
 
             tox = _z_roll(ofi_a) + _z_roll(spr_s) + _z_roll(rng_b)
+            tox[:9] = np.nan  # rolling z-scores have no history yet
             tox_flags = _tox_flags(tox)
 
             sym_data[sym] = {
@@ -646,23 +648,28 @@ def step_hft_horizons(
             for sym, sd in sym_data.items():
                 prob = sd["prob_by_sec"][last]
                 toxic = sd["tox_by_sec"][last]
-                weight = _step_hft_hysteresis_weight(
-                    book["positions"].get(sym, 0.), prob, sd["enter"], sd["exit"], toxic, .3,
-                )
+                weights = [
+                    _step_hft_hysteresis_weight(
+                        book.get(key, {}).get(sym, 0.), prob, sd["enter"], sd["exit"], toxic, .3,
+                    )
+                    for key in ("positions", "gated_positions")
+                ]
                 if bm == 15:
                     from app.highfreq.high_leverage_futures import _compute_trailing_atr_pct
                     frame = perp_15m_frames[sym]
                     atr = float(_compute_trailing_atr_pct(frame[frame.open_sec <= last])[-1])
                     squeeze = oi_map.get(sym, {}).get("squeeze_status")
-                    if (squeeze == "LONG_SQUEEZE_RISK" and weight > 0) or (
-                        squeeze == "SHORT_SQUEEZE_RISK" and weight < 0
-                    ):
-                        weight *= .5
+                    for j, weight in enumerate(weights):
+                        if (squeeze == "LONG_SQUEEZE_RISK" and weight > 0) or (
+                            squeeze == "SHORT_SQUEEZE_RISK" and weight < 0
+                        ):
+                            weights[j] *= .5
                 else:
                     atr = None
                 forward_signals.append(dict(
                     horizon=h_key, symbol=sym, close_sec=last + step_sec,
-                    prob_up=prob, pred_bps=sd["exp_by_sec"][last], weight=weight,
+                    prob_up=prob, pred_bps=sd["exp_by_sec"][last], weight=weights[0],
+                    gated_weight=weights[1],
                     tox=toxic, atr_pct=atr,
                 ))
             continue

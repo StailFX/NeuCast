@@ -34,22 +34,34 @@ def test_forward_emits_latest_only_without_replay_or_writes(tmp_path, monkeypatc
         root = tmp_path / (s + '_1m')
         root.mkdir()
         (root/'.active.json').write_text(json.dumps({'bundle_relpath': 'dummy'}))
-        data.append(pd.DataFrame(dict(symbol=s, ts_sec=np.arange(1860), microprice=500.,
+        data.append(pd.DataFrame(dict(symbol=s, ts_sec=np.arange(7260), microprice=500.,
                                       n_updates=1, trade_imb=0., spread_bps=.1, ofi=1., depth_imb=.2)))
     state = arena.load_arena_state(tmp_path)
     before = json.dumps(state)
-    for now, expected in [(1808, 3), (1799, 0), (1830, 3)]:
+    for now, expected in [(7208, 3), (7199, 0), (7230, 3)]:
         out = []
         arena.step_hft_horizons(state, tmp_path, pd.concat(data), hft_weights_root=tmp_path,
                                 now_sec=now, forward_signals=out)
         assert len(out) == expected
-        assert all(r["close_sec"] == 1800 and r["weight"] == .3 for r in out)
+        assert all(r["close_sec"] == 7200 and r["weight"] == .3 for r in out)
         assert json.dumps(state) == before
         assert not list(tmp_path.glob('arena_*'))
     out = []
-    arena.step_hft_horizons(state, tmp_path, pd.concat([x.iloc[:1793] for x in data]),
-                            hft_weights_root=tmp_path, now_sec=1808, forward_signals=out)
+    arena.step_hft_horizons(state, tmp_path, pd.concat([x.iloc[:7193] for x in data]),
+                            hft_weights_root=tmp_path, now_sec=7208, forward_signals=out)
     assert not out
+    arena.step_hft_horizons(state, tmp_path, pd.concat([x.drop(range(4200, 4260)) for x in data]),
+                            hft_weights_root=tmp_path, now_sec=7208, forward_signals=out)
+    assert not out
+
+    # A rejected entry on the gated account cannot turn into a hold in the dead zone.
+    monkeypatch.setattr(Stub, 'predict_proba_up', staticmethod(lambda x: np.full(len(x), .53)))
+    state['books']['1m'].update(positions={'BTCUSDT': .3}, gated_positions={})
+    arena.step_hft_horizons(state, tmp_path, pd.concat(data), hft_weights_root=tmp_path,
+                            now_sec=7208, forward_signals=out, horizons=(1,))
+    btc = next(r for r in out if r['symbol'] == 'BTCUSDT')
+    assert btc['weight'] == .3
+    assert btc['gated_weight'] == 0.
 
 
 def test_stale_spot_tail_and_malformed_perp_are_blocked():
