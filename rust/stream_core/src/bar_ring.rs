@@ -1,5 +1,7 @@
 use std::collections::VecDeque;
+use std::time::Instant;
 
+use crate::hybrid_features;
 use crate::types::{ClosedBar, CompSum, OutputEvent, SecondRow, Symbol, SymbolBars};
 
 #[derive(Debug)]
@@ -207,16 +209,23 @@ impl HorizonRing {
         }
         self.last_emitted_close_sec = Some(close_sec);
         let clone_bars = |idx: usize| self.rings[idx].iter().map(|(b, _)| b.clone()).collect();
+        let bars = SymbolBars {
+            btcusdt: clone_bars(0),
+            ethusdt: clone_bars(1),
+            bnbusdt: clone_bars(2),
+        };
+        let started = Instant::now();
+        let features = hybrid_features::latest(&bars);
+        let feature_ns = started.elapsed().as_nanos() as u64;
         Some(OutputEvent::BarClosed {
             horizon: self.horizon,
             bar_minutes: self.bar_minutes,
             bucket_sec: last_bucket,
             close_sec,
-            bars: SymbolBars {
-                btcusdt: clone_bars(0),
-                ethusdt: clone_bars(1),
-                bnbusdt: clone_bars(2),
-            },
+            bars,
+            feature_schema: hybrid_features::SCHEMA,
+            feature_ns,
+            features,
         })
     }
 }

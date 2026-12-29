@@ -213,6 +213,7 @@ fn seed_handoff_partial_bar_continuation_ready_and_bar_closed_gates() {
             bucket_sec,
             close_sec: cs,
             bars,
+            ..
         } => {
             assert_eq!(*horizon, "1m");
             assert_eq!(*bar_minutes, 1);
@@ -234,6 +235,47 @@ fn seed_handoff_partial_bar_continuation_ready_and_bar_closed_gates() {
             close_sec * 1000 + 500
         ))
         .is_empty());
+}
+
+#[test]
+fn bar_closed_serializes_versioned_flat_vectors_and_retains_bars() {
+    use stream_core::bar_ring::SpotBarRings;
+    use stream_core::types::SecondRow;
+
+    let mut rings = SpotBarRings::new();
+    let close = 86_400 + 60;
+    for symbol in Symbol::ALL {
+        for ts_sec in (close - 61 * 60)..close {
+            let row = SecondRow {
+                symbol,
+                ts_sec,
+                microprice: 1.0,
+                ofi: 0.0,
+                depth_imb: 0.0,
+                spread_bps: 0.0,
+                trade_imb: 0.0,
+                n_updates: 1,
+                mark: None,
+            };
+            rings.ingest_second(symbol, row);
+        }
+        rings.advance_closed_sec(symbol, close - 1);
+    }
+    let events = rings.collect_ready_events(&[Some(close * 1000); 3]);
+    assert_eq!(events.len(), 1);
+    let wire = serde_json::to_value(&events[0]).unwrap();
+    assert_eq!(wire["type"], "bar_closed");
+    assert_eq!(wire["feature_schema"], 1);
+    assert!(wire["feature_ns"].is_u64());
+    assert_eq!(wire["features"].as_object().unwrap().len(), 3);
+    let mut flat = vec![0.0; 40];
+    flat[13] = 1.0; // n_upd_z
+    flat[29] = 1.0; // hr_cos at midnight UTC
+    for symbol in Symbol::ALL {
+        let key = symbol.as_str();
+        assert_eq!(wire["bars"][key].as_array().unwrap().len(), 61);
+        assert_eq!(wire["features"][key], serde_json::json!(flat));
+    }
 }
 
 #[test]

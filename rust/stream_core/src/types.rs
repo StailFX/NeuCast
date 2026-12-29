@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use serde::Serialize;
 use serde_json::Value;
 
@@ -146,6 +148,9 @@ pub enum OutputEvent {
         bucket_sec: i64,
         close_sec: i64,
         bars: SymbolBars,
+        feature_schema: u8,
+        feature_ns: u64,
+        features: BTreeMap<&'static str, Vec<f64>>,
     },
 }
 
