@@ -308,12 +308,12 @@
       },
       "targets": [
         {
-          "expr": "time() - neucast_forward_quote_sec",
+          "expr": "time() - neucast_forward_quote_seconds",
           "legendFormat": "{{symbol}} age",
           "refId": "A"
         },
         {
-          "expr": "neucast_forward_last_lag_sec",
+          "expr": "neucast_forward_last_lag_seconds",
           "legendFormat": "{{bot}} lag",
           "refId": "B"
         }
@@ -341,7 +341,7 @@
       },
       "targets": [
         {
-          "expr": "time() - neucast_forward_decision_sec",
+          "expr": "time() - neucast_forward_decision_seconds",
           "legendFormat": "{{horizon}}",
           "refId": "A"
         }

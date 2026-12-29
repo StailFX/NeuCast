@@ -155,7 +155,44 @@ def metrics(state):
             lines.append(f'neucast_forward_{field}{{bot="{bot}"}} {b[field]}')
         for reason, count in b['rejects'].items():
             lines.append(f'neucast_forward_rejected{{bot="{bot}",reason="{reason}"}} {count}')
-    return '\n'.join(lines) + '\n'
+    families = {}
+    for line in lines:
+        key = line.split('{')[0].split()[0].removeprefix('neucast_forward_')
+        families.setdefault(key, []).append(line)
+    output = []
+    for key, samples in families.items():
+        name = "neucast_forward_" + key
+        metric = name.removesuffix("_sec") + "_seconds" if name.endswith("_sec") else name
+        output.append(f"# HELP {metric} {_HELP[key]}")
+        output.append(f"# TYPE {metric} gauge")
+        output.extend(metric + sample[len(name):] for sample in samples)
+    return '\n'.join(output) + '\n'
+
+
+_HELP = {
+    'updated_sec': 'Last simulation update, Unix time.',
+    'last_decision_sec': 'Last accepted signal across all models, Unix time.',
+    'decision_sec': 'Latest decision by horizon, Unix time.',
+    'quote_sec': 'Latest USDM proxy quote processed, Unix time.',
+    'last_lag_sec': 'Elapsed seconds from decision to last HFT fill.',
+    'n_signals': 'Distinct model outputs persisted.',
+    'n_events': 'Simulation events persisted.',
+    'equity_usd': 'Marked simulation equity by fee scenario in USD.',
+    'n_fills': 'HFT simulated position changes.',
+    'n_blocked': 'HFT exposure increases rejected by estimated costs.',
+    'n_expired': 'HFT instructions expired before execution.',
+    'turnover_usd': 'Cumulative HFT turnover in USD.',
+    'gross_pnl_usd': 'Cumulative HFT price PnL before costs in USD.',
+    'spread_usd': 'Cumulative simulated spread cost in USD.',
+    'slippage_usd': 'Cumulative estimated slippage in USD.',
+    'funding_usd': 'Cumulative signed funding cash flow in USD.',
+    'open': 'Currently open simulated Sniper positions.',
+    'n_trades': 'Closed simulated Sniper positions.',
+    'n_liquidations': 'Simulated isolated liquidations.',
+    'max_dd_pct': 'Worst marked drawdown in percent.',
+    'rejected': 'Rejected Sniper signals by reason.',
+}
+
 
 
 def run(db, dsn):

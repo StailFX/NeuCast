@@ -93,7 +93,7 @@ def test_minute_run_snapshots_before_next_tick(tmp_path, monkeypatch):
     with sqlite3.connect(tmp_path/'db') as db:
         state = runner.run(db, 'test')
         assert state['n_events'] == 0
-        assert 'neucast_forward_decision_sec{horizon="15m"} 3612' in runner.metrics(state)
+        assert 'neucast_forward_decision_seconds{horizon="15m"} 3612' in runner.metrics(state)
         state = runner.run(db, 'test')
         assert state['n_events'] == 4
         assert state['n_signals'] == 1
@@ -122,3 +122,15 @@ def test_stale_oi_never_changes_hft_weight(monkeypatch):
     monkeypatch.setattr(runner.arena, 'step_hft_horizons', capture)
     runner.forecasts({}, None, oi + [dict(oi[0], ts_sec=0)], 3610, False)
     assert observed == oi
+
+
+def test_metrics_document_all_exposed_units(tmp_path):
+    with sqlite3.connect(tmp_path/'db') as db:
+        state = runner.load(db)
+        runner.advance(db, state, [tick(3600)], runner.decisions([signal()], oi, 3610), 3610)
+        lines = runner.metrics(state).splitlines()
+        for line in lines:
+            if not line.startswith('#'):
+                name = line.split()[0].split('{')[0]
+                assert not name.endswith('_sec')
+                assert any(x.startswith('# HELP ' + name + ' ') for x in lines)
