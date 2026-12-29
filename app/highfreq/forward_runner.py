@@ -67,6 +67,7 @@ def decisions(rows, radar, now):
 
 
 def forecasts(hft, df, radar, now, hourly):
+    radar = [r for r in radar if 0 <= now - r['ts_sec'] <= 1200]
     books = {hz: {'positions': b['positions']} for hz, b in hft.get('books', {}).items()}
     books['1h'] = {'last_bar_key': None}
     out = []

@@ -98,3 +98,27 @@ def test_minute_run_snapshots_before_next_tick(tmp_path, monkeypatch):
         assert state['n_events'] == 4
         assert state['n_signals'] == 1
         assert state['sniper']['bots']['sniper_v2_20x']['open_positions']['BTCUSDT']['entry_sec'] == 3613
+
+
+def test_both_postgres_connections_force_read_only(monkeypatch):
+    import asyncio
+    from unittest.mock import AsyncMock
+
+    conn = AsyncMock()
+    conn.fetch.return_value = []
+    connect = AsyncMock(return_value=conn)
+    monkeypatch.setattr(runner.asyncpg, 'connect', connect)
+    asyncio.run(runner.quotes('postgresql://test', 0, 60))
+    asyncio.run(runner.arena._fetch_intraday_pg_inputs('postgresql://test'))
+    assert connect.await_count == 2
+    for call in connect.await_args_list:
+        assert call.kwargs['server_settings']['default_transaction_read_only'] == 'on'
+
+
+def test_stale_oi_never_changes_hft_weight(monkeypatch):
+    observed = []
+    def capture(*args, **kwargs):
+        observed.extend(kwargs['oi_radar'])
+    monkeypatch.setattr(runner.arena, 'step_hft_horizons', capture)
+    runner.forecasts({}, None, oi + [dict(oi[0], ts_sec=0)], 3610, False)
+    assert observed == oi

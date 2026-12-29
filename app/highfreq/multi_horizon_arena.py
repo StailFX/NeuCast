@@ -1514,7 +1514,8 @@ def format_arena_telegram_digest(snapshot: dict[str, Any]) -> str:
 
 
 async def _fetch_intraday_pg_inputs(dsn: str, lookback_hours: int = 14) -> tuple[pd.DataFrame, dict[str, dict[str, Any]], list[dict[str, Any]], int]:
-    conn = await asyncpg.connect(_normalise_dsn(dsn), command_timeout=25)
+    conn = await asyncpg.connect(_normalise_dsn(dsn), command_timeout=25,
+                                 server_settings={"default_transaction_read_only": "on"})
     try:
         now_sec = int(time.time())
         since_sec = now_sec - int(lookback_hours * 3600)
