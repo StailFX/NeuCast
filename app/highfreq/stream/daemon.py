@@ -13,6 +13,7 @@ from app.highfreq import multi_horizon_arena as arena
 from app.highfreq.futures_runner import fetch_rest_mark_prices
 from app.highfreq.stream.bridge import StreamBridge
 from app.highfreq.stream.bundle_cache import BundleCache
+from app.highfreq.stream.execution import ExecutionJournal
 from app.highfreq.stream.metrics import format_stream_metrics, write_prom_atomic
 from app.highfreq.stream.perp_overlay import fetch_1h_perp_signals, fetch_15m_perp_overlay
 from app.highfreq.stream.seed import fetch_oi_radar, seed_bridge
@@ -24,8 +25,12 @@ LOG = logging.getLogger(__name__)
 
 class StreamingDaemon:
     def __init__(self, dsn: str, *, root: Path = DEFAULT_ROOT, prom_out: Path | None = None, binary: Path | str | None = None,
+                 native_ws: bool = False, sim_execution: bool = False,
                  hft_weights_root: Path = arena.DEFAULT_HFT_WEIGHTS, perp_weights_root: Path = arena.DEFAULT_PERP_WEIGHTS) -> None:
         self.dsn, self.root, self.prom_out, self.binary = dsn, Path(root), prom_out, binary
+        self.native_ws, self.sim_execution = native_ws, sim_execution
+        self.bridge: StreamBridge | None = None
+        self.journal: ExecutionJournal | None = None
         self.cache = BundleCache(hft_weights_root, perp_weights_root)
         self.stop = asyncio.Event()
         self._state_lock = asyncio.Lock()
@@ -36,7 +41,8 @@ class StreamingDaemon:
 
     def _metrics(self) -> None:
         if self.prom_out is not None and self.state is not None:
-            write_prom_atomic(self.prom_out, format_stream_metrics(self.state))
+            extra = self.journal.metrics() if self.journal is not None else ""
+            write_prom_atomic(self.prom_out, format_stream_metrics(self.state) + extra)
 
     async def _on_bar(self, event: dict[str, Any]) -> None:
         try:
@@ -62,8 +68,16 @@ class StreamingDaemon:
             if not rows:
                 return
             async with self._state_lock:
-                record_decisions(self.db, self.state, rows, [], decision_wall_ms=int(time.time() * 1000),
-                                 infer_ms=(time.perf_counter_ns() - started) / 1_000_000.0)
+                decision_ms = time.time_ns() // 1_000_000
+                new = record_decisions(self.db, self.state, rows, [], decision_wall_ms=decision_ms,
+                                       infer_ms=(time.perf_counter_ns() - started) / 1_000_000.0)
+                if self.journal is not None and self.bridge is not None:
+                    for target in self.journal.targets(new, decision_ms):
+                        try:
+                            await asyncio.wait_for(self.bridge.send(target), timeout=1)
+                        except Exception:
+                            self.stop.set()  # No replay of uncertain in-flight targets.
+                            raise
                 self._metrics()
         except asyncio.CancelledError:
             raise
@@ -76,6 +90,10 @@ class StreamingDaemon:
         task.add_done_callback(self._bar_tasks.discard)
 
     async def _on_message(self, message: dict[str, Any]) -> None:
+        if message.get("type") == "sim_execution" and self.journal is not None:
+            self.journal.record(message, time.time_ns() // 1_000_000)
+            self._metrics()
+            return
         if message.get("type") == "bar_closed":
             self._schedule_bar(message)
             return
@@ -89,8 +107,38 @@ class StreamingDaemon:
         while not self.stop.is_set():
             msg = await bridge.recv()
             if msg is None:
-                return
+                raise RuntimeError("stream-core closed stdout")
             await self._on_message(msg)
+
+    async def _start_native(self, bridge: StreamBridge) -> None:
+        # seed_bridge ends with go_live. There are no producers until ready.
+        commands = [(None, "ready")]
+        if self.sim_execution:
+            commands.append(("start_execution", "sim_ready"))
+        if self.native_ws:
+            commands.append(("start_feeds", "native_ready"))
+        for op, expected in commands:
+            if op:
+                await bridge.send({"op": op})
+            result = await asyncio.wait_for(bridge.recv(), timeout=10)
+            if not result or result.get("type") != expected:
+                raise RuntimeError(f"stream-core missing {expected}")
+
+    async def _serve(self, bridge: StreamBridge) -> None:
+        tasks = [asyncio.create_task(fn(bridge)) for fn in (self._reader, self._watermarks, self._mark_fallback)]
+        if not self.native_ws:
+            tasks.append(asyncio.create_task(run_feeds(bridge.send_raw_ws, self.stop)))
+        tasks.append(asyncio.create_task(self.stop.wait()))
+        try:
+            done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            for task in done:
+                task.result()
+            if not self.stop.is_set():
+                raise RuntimeError("stream-core task stopped unexpectedly")
+        finally:
+            for task in tasks + list(self._bar_tasks):
+                task.cancel()
+            await asyncio.gather(*tasks, *self._bar_tasks, return_exceptions=True)
 
     async def _watermarks(self, bridge: StreamBridge) -> None:
         while not self.stop.is_set():
@@ -121,25 +169,26 @@ class StreamingDaemon:
         self.root.mkdir(parents=True, exist_ok=True)
         self.cache.preload()
         self.db = open_db(self.root / "stream.sqlite3")
-        self.state = load_state(self.db)
         try:
+            self.state = load_state(self.db)
+            if self.sim_execution:
+                self.journal = ExecutionJournal(self.root)
             async with StreamBridge(self.binary) as bridge:
-                reader = asyncio.create_task(self._reader(bridge))
+                self.bridge = bridge
                 self.oi_radar = await fetch_oi_radar(self.dsn)
                 await seed_bridge(bridge, self.dsn)
-                watermark = asyncio.create_task(self._watermarks(bridge))
-                marks = asyncio.create_task(self._mark_fallback(bridge))
-                feeds = asyncio.create_task(run_feeds(bridge.send_raw_ws, self.stop))
-                await self.stop.wait()
-                for task in (feeds, reader, watermark, marks):
-                    task.cancel()
-                await asyncio.gather(feeds, reader, watermark, marks, return_exceptions=True)
-                if self._bar_tasks:
-                    await asyncio.gather(*tuple(self._bar_tasks), return_exceptions=True)
+                await self._start_native(bridge)
+                await self._serve(bridge)
         finally:
-            self._metrics()
-            self.db.close()
-            self.db = None
+            self.bridge = None
+            try:
+                self._metrics()
+            finally:
+                if self.journal is not None:
+                    self.journal.close()
+                    self.journal = None
+                self.db.close()
+                self.db = None
 
 
 def main() -> None:
@@ -153,7 +202,11 @@ def main() -> None:
     import os
     dsn = args.dsn or os.environ["DATABASE_URL"]
     try:
-        asyncio.run(StreamingDaemon(dsn, root=args.root, prom_out=args.prom_out, binary=args.binary).run())
+        asyncio.run(StreamingDaemon(
+            dsn, root=args.root, prom_out=args.prom_out, binary=args.binary,
+            native_ws=os.getenv("NEUCAST_NATIVE_WS") == "1",
+            sim_execution=os.getenv("NEUCAST_SIM_EXECUTION") == "1",
+        ).run())
     except KeyboardInterrupt:
         pass
 
