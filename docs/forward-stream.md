@@ -64,8 +64,12 @@ inference without pandas on the Spot vector path.
 
 ## Native public feeds and depth execution (SIM only)
 
-The two experiments default to off. Build the binary and install the matching
-Python package together. Linux builds require the OpenSSL headers and
+The daemon defaults both flags to off in Python, while
+`deploy/neucast-forward-stream.service` enables `NEUCAST_NATIVE_WS=1` and
+`NEUCAST_SIM_EXECUTION=1` for the permanent SIM-only service. On an existing
+host, enable them via `/etc/systemd/system/neucast-forward-stream.service.d/30-native.conf`
+so pre-existing unit overrides stay intact. Build the binary and install the
+matching Python package together. Linux builds require the OpenSSL headers and
 `pkg-config`. Use `cargo build --release --locked` in `rust/stream_core`.
 
 - `NEUCAST_NATIVE_WS=1` selects Rust for public Spot and USDM WebSockets.
@@ -109,5 +113,32 @@ The `neucast_stream_sim_` metrics include outcome counters and latest
 `close_to_observed_seconds` per symbol and horizon. Observation is Python
 receipt before journal fsync. Compare timings by unique close and symbol.
 These measurements describe a hypothetical taker fill on public data.
-Run `pytest -q tests/test_stream_native.py tests/test_stream_native_contract.py tests/test_stream_execution.py`
+
+Serialized `signals` payloads record `decision_ms` and `infer_ms`, and
+serialized `HFT_FILL` events record `observed_ms` in wall-clock milliseconds
+without altering in-memory strategy state or shadow parity. To summarize a
+full 24-hour half-open post-cutover UTC window `[start_sec, start_sec + 86400)`
+without being clipped by the 300-row rolling snapshot buffer, run:
+
+```bash
+python -m tools.stream_day_report \
+  --root /var/lib/neucast-forward-stream \
+  --start-sec <UTC_START_SEC> \
+  --end-sec <UTC_END_SEC> \
+  --out /var/lib/neucast-forward-stream/native_day_report.json
+```
+
+The report opens SQLite with `mode=ro`, counts complete, partial and missing
+3-symbol batches and `p50/p95/p99` once per distinct close, summarizes native
+outcomes, and pairs only ungated (`variant="books"`) fills with identical
+target weight and direction. On Tokyo, `neucast-native-day.timer` writes the
+first full UTC day report to `/var/lib/neucast-forward-stream/native_day_report.json`.
+To roll back on an existing host, remove
+`/etc/systemd/system/neucast-forward-stream.service.d/30-native.conf` (and
+restore the backed-up binary and Python files only if reverting code), reload
+systemd, and restart `neucast-forward-stream.service` alone. Keep
+`neucast-forward.timer` (V2) active and never rewind `stream.sqlite3` or
+`sim_execution.jsonl`.
+
+Run `pytest -q tests/test_stream_native.py tests/test_stream_native_contract.py tests/test_stream_execution.py tests/test_stream_day_report.py`
 and `cargo test --locked --manifest-path rust/stream_core/Cargo.toml` for offline verification.
