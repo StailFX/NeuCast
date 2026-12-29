@@ -7,7 +7,7 @@
   ],
   "timezone": "utc",
   "schemaVersion": 39,
-  "version": 1,
+  "version": 2,
   "refresh": "30s",
   "time": {
     "from": "now-24h",
@@ -379,6 +379,72 @@
           "refId": "B"
         }
       ]
+    },
+    {
+      "type": "timeseries",
+      "id": 13,
+      "title": "Streaming V3 · decision and fill lag",
+      "gridPos": {
+        "x": 0,
+        "y": 48,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "expr": "neucast_stream_decision_lag_p95_seconds",
+          "legendFormat": "decision p95"
+        },
+        {
+          "expr": "neucast_stream_candle_to_fill_lag_seconds",
+          "legendFormat": "candle to fill {{bot}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "decimals": 3
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table"
+        }
+      }
+    },
+    {
+      "type": "timeseries",
+      "id": 14,
+      "title": "Streaming V3 · Rust shadow mismatches",
+      "gridPos": {
+        "x": 12,
+        "y": 48,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "expr": "neucast_stream_n_shadow_mismatches",
+          "legendFormat": "cumulative mismatches"
+        },
+        {
+          "expr": "neucast_stream_rust_shadow_latency_seconds",
+          "legendFormat": "Rust latency"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "decimals": 3
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table"
+        }
+      }
     }
   ]
 }

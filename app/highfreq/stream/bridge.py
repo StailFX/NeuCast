@@ -20,6 +20,7 @@ class StreamBridge:
         self.binary = Path(binary or os.environ.get("NEUCAST_STREAM_CORE_BIN") or DEFAULT_STREAM_BINARY)
         self._proc: asyncio.subprocess.Process | None = None
         self._write_lock = asyncio.Lock()
+        self._stderr_task: asyncio.Task[None] | None = None
 
     async def __aenter__(self) -> "StreamBridge":
         await self.start()
@@ -35,6 +36,14 @@ class StreamBridge:
         self._proc = await asyncio.create_subprocess_exec(
             str(self.binary), stdin=pipe, stdout=pipe, stderr=pipe, limit=_PIPE_LIMIT,
         )
+        self._stderr_task = asyncio.create_task(self._drain_stderr(self._proc))
+
+    @staticmethod
+    async def _drain_stderr(proc: asyncio.subprocess.Process) -> None:
+        if proc.stderr is None:
+            return
+        while raw := await proc.stderr.readline():
+            LOG.warning("stream-core stderr: %s", raw.decode("utf-8", errors="replace").rstrip()[:500])
 
     async def _write(self, data: bytes) -> None:
         async with self._write_lock:
@@ -81,6 +90,7 @@ class StreamBridge:
         proc, self._proc = self._proc, None
         if proc is None:
             return
+        stderr_task, self._stderr_task = self._stderr_task, None
         if proc.stdin is not None:
             with contextlib.suppress(OSError, RuntimeError, asyncio.TimeoutError):
                 async with self._write_lock:
@@ -98,3 +108,7 @@ class StreamBridge:
                     with contextlib.suppress(ProcessLookupError):
                         proc.kill()
                     await proc.wait()
+        if stderr_task is not None:
+            stderr_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await stderr_task
