@@ -10,6 +10,7 @@ Group=stailfx
 WorkingDirectory=/opt/neucast
 EnvironmentFile=/etc/neucast/forward.env
 Environment=OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1
+Environment=NEUCAST_STREAM_CORE_BIN=/opt/neucast/rust/stream_core/target/release/stream-core
 ExecStart=/opt/neucast/venv/bin/python -B -m app.highfreq.stream.daemon --prom-out /var/lib/node_exporter/textfile_collector/neucast_forward_stream.prom
 Restart=always
 RestartSec=2s
@@ -23,3 +24,6 @@ PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=true
 ReadWritePaths=/var/lib/node_exporter/textfile_collector /var/lib/neucast-forward-stream
+
+[Install]
+WantedBy=multi-user.target
