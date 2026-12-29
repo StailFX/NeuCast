@@ -202,8 +202,8 @@ def fetch_live_universe_4h(
         fk = fk.drop_duplicates("ts").sort_values("ts").set_index("ts")
 
         sk = pd.DataFrame(
-            [[int(x[0]), float(x[4])] for x in sk_closed],
-            columns=["open_ms", "spot_close"],
+            [[int(x[0]), *(float(v) for v in x[1:5])] for x in sk_closed],
+            columns=["open_ms", "spot_open", "spot_high", "spot_low", "spot_close"],
         )
         sk["ts"] = pd.to_datetime(sk["open_ms"], unit="ms", utc=True)
         sk = sk.drop_duplicates("ts").sort_values("ts").set_index("ts")
@@ -219,7 +219,7 @@ def fetch_live_universe_4h(
         else:
             fund_s = pd.Series(dtype=float)
 
-        df = fk.join(sk[["spot_close"]], how="inner")
+        df = fk.join(sk.drop(columns="open_ms"), how="inner")
         # Funding settled at the close of bar t (timestamp t + 4h) is KNOWN once bar t closes!
         df["funding_at_close"] = fund_s.reindex(df.index + pd.Timedelta(hours=4)).fillna(0.0).to_numpy()
         df["funding_obs"] = fund_s.reindex(df.index).fillna(0.0).to_numpy()
@@ -437,6 +437,53 @@ def _compute_target_signals_at_bar(
     )
 
 
+def _cross_stress_bounds(
+    state: PortfolioPaperState, aligned: dict[str, pd.DataFrame], idx: pd.DatetimeIndex, pos: int,
+) -> tuple[float | None, float | None]:
+    """Upper bounds on loss (bp) and gross perp notional / initial NAV.
+
+    Stress the PRE-rebalance net perp and carry spot legs against independent
+    adverse OHLC extremes. Extremes need not be simultaneous. This is a stress
+    scenario on traded prices, not a reconstruction of exchange mark prices.
+    A hole in the held interval makes coverage unknown.
+    """
+    if not state.last_bar_ts or pos == 0:
+        return None, None
+    previous = pd.Timestamp(state.last_bar_ts)
+    if previous.tzinfo is None:
+        previous = previous.tz_localize("UTC")
+    if idx[pos - 1] != previous or idx[pos] - previous != pd.Timedelta(hours=4):
+        return None, None
+    loss = gross = 0.0
+    for sym in state.w_perp.keys() | state.w_carry.keys():
+        carry = state.w_carry.get(sym, 0.0)
+        perp = state.w_perp.get(sym, 0.0) - carry
+        if not (carry or perp):
+            continue
+        if sym not in aligned:
+            return None, None
+        df = aligned[sym]
+        row, prev = df.iloc[pos], df.iloc[pos - 1]
+        funding = float(row["funding_at_close"])
+        if not all(math.isfinite(x) for x in (carry, perp, funding)):
+            return None, None
+        loss += max(0.0, perp * funding)
+        for prefix, weight in (("", perp), ("spot_", carry)):
+            if not weight:
+                continue
+            prices = [prev.get(prefix + "close"), *(row.get(prefix + k) for k in ("open", "high", "low", "close"))]
+            if any(pd.isna(v) or not math.isfinite(v) or v <= 0 for v in prices):
+                return None, None
+            start, op, high, low, close = prices
+            if low > min(op, close) or high < max(op, close):
+                return None, None
+            adverse = low if weight > 0 else high
+            loss += max(0.0, weight * (1.0 - adverse / start))
+            if not prefix:
+                gross += abs(weight) * max(1.0, high / start)
+    return float(loss * 1e4), float(gross)
+
+
 def step_paper_portfolio(
     state: PortfolioPaperState,
     aligned: dict[str, pd.DataFrame],
@@ -498,6 +545,7 @@ def step_paper_portfolio(
                 funding_r += (-cur_p[s] + cur_c[s]) * fnd
 
         gross_r = gross_perp_r + gross_carry_r
+        stress_loss, stress_gross = _cross_stress_bounds(state, aligned, idx, pos_i)
 
         # 2) Compute new target signals at close of bar_ts (strictly causal <= pos_i)
         w_mn_now, w_cta_now, ann_fund_now, basis_now, beta_now = _compute_target_signals_at_bar(
@@ -631,6 +679,8 @@ def step_paper_portfolio(
             "bar_ts": bar_ts.isoformat(),
             "processed_at_utc": state.last_updated_utc,
             "gross_ret_bps": round(gross_r * 1e4, 4),
+            "cross_stress_loss_bps": stress_loss,
+            "cross_stress_gross": stress_gross,
             "funding_ret_bps": round(funding_r * 1e4, 4),
             "fee_retail_bps": round(fee_retail_r * 1e4, 4),
             "fee_maker_bps": round(fee_maker_r * 1e4, 4),

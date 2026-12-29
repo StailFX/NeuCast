@@ -301,7 +301,9 @@ def compute_v5_cross_10x_from_ledger(
     max_dd_retail = 0.0
     eff_lev_now = float(base_leverage)
     n_bars = 0
-    n_liquidations = 0
+    stress_covered = stress_unknown = 0
+    stress_max_dd = 0.0
+    stress_liquidated = False
 
     if led_fp.exists():
         for ln in led_fp.read_text(encoding="utf-8").splitlines():
@@ -323,16 +325,26 @@ def compute_v5_cross_10x_from_ledger(
 
             nm = float(r.get("net_maker_bps", 0.0)) / 1e4
             nr = float(r.get("net_retail_bps", 0.0)) / 1e4
-            g_lev = max(1.0, float(r.get("gross_perp_leverage", 1.0))) * eff_lev
-
-            # Cross maintenance check: if single-bar loss wipes equity below MMR * notional
-            if (1.0 + eff_lev * nm) <= mmr_cross * g_lev:
-                n_liquidations += 1
-                eq_maker = max(100.0, eq_maker * 0.05)
-                eq_retail = max(100.0, eq_retail * 0.05)
+            # Keep the close-based control. Stress is a parallel maker path
+            # with identical sizing until its first breach, then terminal $0.
+            loss = r.get("cross_stress_loss_bps")
+            gross = r.get("cross_stress_gross")
+            if all(isinstance(v, (int, float)) and math.isfinite(v) and v >= 0 for v in (loss, gross)):
+                stress_covered += 1
+                trough = 1.0 - eff_lev * loss / 1e4
+                stress_max_dd = min(stress_max_dd, (eq_maker * trough / peak_maker - 1.0) * 100.0)
+                if trough <= mmr_cross * eff_lev * gross:
+                    stress_liquidated = True
             else:
-                eq_maker *= 1.0 + max(-0.95, eff_lev * nm)
-                eq_retail *= 1.0 + max(-0.95, eff_lev * nr)
+                # Legacy rows lack the prior holdings' intrabar ranges.
+                stress_unknown += 1
+
+            close_mmr = mmr_cross * eff_lev * abs(float(r.get("gross_perp_leverage", 1.0)))
+            maker_factor = 1.0 + eff_lev * nm
+            retail_factor = 1.0 + eff_lev * nr
+            eq_maker *= maker_factor if maker_factor > close_mmr else 0.0
+            eq_retail *= retail_factor if retail_factor > close_mmr else 0.0
+            stress_liquidated |= eq_maker == 0.0
 
             peak_maker = max(peak_maker, eq_maker)
             peak_retail = max(peak_retail, eq_retail)
@@ -345,7 +357,7 @@ def compute_v5_cross_10x_from_ledger(
         "label": f"4h V5 Cross-Margin Pro ({base_leverage:.0f}x Half-Kelly + CPPI, {len(p4.symbols) or 47} Perps)",
         "mode": "CROSS_CPPI",
         "base_leverage": round(float(base_leverage), 2),
-        "effective_leverage": round(float(eff_lev_now), 2),
+        "effective_leverage": round(float(eff_lev_now), 2) if eq_maker else 0.0,
         "equity_usd": round(eq_maker, 2),
         "equity_maker_usd": round(eq_maker, 2),
         "equity_retail_usd": round(eq_retail, 2),
@@ -354,9 +366,14 @@ def compute_v5_cross_10x_from_ledger(
         "max_dd_pct": round(max_dd_maker, 3),
         "max_dd_retail_pct": round(max_dd_retail, 3),
         "n_bars_processed": n_bars,
-        "n_trades_closed": n_bars,
-        "n_active_positions": sum(1 for v in p4.w_perp.values() if abs(v) > 1e-4),
-        "n_liquidations": n_liquidations,
+        "n_trades_closed": 0,  # the aggregate ledger has bars, no trade fills
+        "n_active_positions": sum(1 for v in p4.w_perp.values() if abs(v) > 1e-4) if eq_maker else 0,
+        "n_liquidations": int(eq_maker == 0.0),
+        "stress_equity_usd": 0.0 if stress_liquidated else round(eq_maker, 2),
+        "stress_max_dd_pct": -100.0 if stress_liquidated else round(min(stress_max_dd, max_dd_maker), 3),
+        "stress_liquidated": stress_liquidated,
+        "stress_covered_bars": stress_covered,
+        "stress_unknown_bars": stress_unknown,
         "win_rate_pct": None,
         "profit_factor": None,
         "updated_at_utc": p4.last_updated_utc,
@@ -877,7 +894,7 @@ def format_high_leverage_prometheus_metrics(league_summary: list[dict[str, Any]]
         lines.append(f'neucast_hl_max_dd_pct{{bot="{b["bot_id"]}"}} {float(b["max_dd_pct"]):.4f}')
 
     lines += [
-        "# HELP neucast_hl_trades_total Closed high-leverage trades or rebalanced bars",
+        "# HELP neucast_hl_trades_total Closed simulated trades (cross only records bars)",
         "# TYPE neucast_hl_trades_total gauge",
     ]
     for b in league_summary:
@@ -891,11 +908,21 @@ def format_high_leverage_prometheus_metrics(league_summary: list[dict[str, Any]]
         lines.append(f'neucast_hl_active_positions{{bot="{b["bot_id"]}"}} {int(b["n_active_positions"])}')
 
     lines += [
-        "# HELP neucast_hl_liquidations_total Realized simulated Binance USDM exchange liquidations",
+        "# HELP neucast_hl_liquidations_total Simulated liquidations (cross control at bar close)",
         "# TYPE neucast_hl_liquidations_total gauge",
     ]
     for b in league_summary:
         lines.append(f'neucast_hl_liquidations_total{{bot="{b["bot_id"]}"}} {int(b["n_liquidations"])}')
+
+    for b in league_summary:
+        if b.get("bot_id") == "v5_cross_10x" and "stress_equity_usd" in b:
+            lines += [
+                f'neucast_hl_cross_stress_equity_usd {b["stress_equity_usd"]:.2f}',
+                f'neucast_hl_cross_stress_max_dd_pct {b["stress_max_dd_pct"]:.3f}',
+                f'neucast_hl_cross_stress_liquidated {int(b["stress_liquidated"])}',
+                f'neucast_hl_cross_stress_covered_bars {b["stress_covered_bars"]}',
+                f'neucast_hl_cross_stress_unknown_bars {b["stress_unknown_bars"]}',
+            ]
 
     lines += [
         "# HELP neucast_hl_win_rate_pct Closed sniper trade win-rate percentage",
@@ -912,12 +939,20 @@ def format_high_leverage_telegram_report(league_summary: list[dict[str, Any]]) -
     lines = ["<b>NeuCast High-Leverage Futures League (SIM-ONLY, $10k/bot)</b>"]
     for b in league_summary:
         wr = f" | WR {b['win_rate_pct']:.1f}%" if b.get("win_rate_pct") is not None else ""
+        activity = f"trades={b['n_trades_closed']}"
+        if b.get("bot_id") == "v5_cross_10x":
+            activity = f"close-only bars={b['n_bars_processed']}"
         lines.append(
             f"\n• <b>{b['bot_id']}</b> ({b['effective_leverage']:.1f}x): "
             f"<code>${b['equity_usd']:,.2f}</code> (<b>{b['return_pct']:+.2f}%</b>, "
-            f"DD {b['max_dd_pct']:.2f}%, trades={b['n_trades_closed']}, "
+            f"DD {b['max_dd_pct']:.2f}%, {activity}, "
             f"open={b['n_active_positions']}, liq={b['n_liquidations']}{wr})"
         )
+        if "stress_equity_usd" in b:
+            lines.append(
+                f"  ↳ OHLC stress ${b['stress_equity_usd']:,.2f}, DD {b['stress_max_dd_pct']:.2f}%, "
+                f"unknown bars={b['stress_unknown_bars']}"
+            )
         for p in b.get("open_positions") or []:
             lines.append(
                 f"  ↳ <code>{p['symbol']} {p['horizon']} {p['side_label']} {p['leverage']:.0f}x "
