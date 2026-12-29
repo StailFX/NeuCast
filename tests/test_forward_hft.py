@@ -92,3 +92,34 @@ def test_delayed_batch_settles_pending_signal_before_new_decision():
     fills = step_hft(state, [signal(180, 0)], [tick(131), tick(191)])
     assert [f["fill_sec"] for f in fills] == [131, 131, 191, 191]
     assert state["books"]["1m"]["positions"] == {}
+
+
+def test_blocked_gated_entry_stays_flat_in_hysteresis_dead_zone_after_restart():
+    state = {}
+    step_hft(state, [dict(signal(pred=3), gated_weight=0.3)], [tick(131)])
+    assert state["gated"]["1m"]["n_blocked"] == 1
+    # Baseline holds. Gated has no previous exposure to hold, even if costs fell.
+    step_hft(state, [dict(signal(180), gated_weight=0.0)], [])
+    state = json.loads(json.dumps(state))
+    assert step_hft(state, [], [tick(191)]) == []
+    assert state["books"]["1m"]["positions"] == {"BTCUSDT": 0.3}
+    assert state["gated"]["1m"]["positions"] == {}
+    fills = step_hft(state, [dict(signal(240, 0), gated_weight=0.2)], [tick(251)])
+    assert [(f["variant"], f["weight"]) for f in fills] == [("books", 0), ("gated", 0.2)]
+
+
+def test_pending_legacy_decision_uses_original_target_for_both_books():
+    state = {}
+    step_hft(state, [signal()], [])
+    state["pending"]["BTCUSDT"][0].pop("gated_weight", None)
+    fills = step_hft(state, [], [tick(131)])
+    assert [f["weight"] for f in fills] == [0.3, 0.3]
+
+
+@pytest.mark.parametrize("weight", [float("nan"), float("inf"), -0.5])
+def test_malformed_gated_weight_does_not_enter_queue(weight):
+    state = {}
+    step_hft(state, [dict(signal(), gated_weight=weight)], [])
+    assert not state["pending"]
+    assert not state["seen"]
+    json.dumps(state, allow_nan=False)

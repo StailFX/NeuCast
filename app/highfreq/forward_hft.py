@@ -42,7 +42,8 @@ def _fill(book, s, tick, variant):
     symbol = s["symbol"]
     mid, spread = tick["microprice"], tick["spread_bps"]
     old = book["positions"].get(symbol, 0.0)
-    target = s["weight"]
+    # Pending decisions persisted before separate hysteresis used a shared target.
+    target = s.get("gated_weight", s["weight"]) if variant == "gated" else s["weight"]
     if variant == "gated" and (old * target < 0 or abs(target) > abs(old)):
         # Price the round trip, including the cost of closing a new position.
         cost = spread + 2 * (SLIP_BPS + FEES["maker"])
@@ -83,15 +84,20 @@ def _queue(state, signals):
         if hz not in HORIZONS or symbol not in SYMBOLS:
             continue
         close, decision = s["close_sec"], s["decision_sec"]
+        gated_weight = s.get("gated_weight", s["weight"])
         if not (close <= decision < close + HORIZONS[hz] and math.isfinite(s["pred_bps"])
-                and abs(s["weight"]) <= 0.3334):
+                and abs(s["weight"]) <= 0.3334 and math.isfinite(gated_weight)
+                and abs(gated_weight) <= 0.3334):
             continue
         key = hz + "/" + symbol
         if close <= state["seen"].get(key, -1):
             continue
         state["seen"][key] = close
         pending = state["pending"].setdefault(symbol, [])
-        pending.append({k: s[k] for k in ("symbol", "horizon", "weight", "pred_bps", "close_sec", "decision_sec")})
+        pending.append({
+            "symbol": symbol, "horizon": hz, "close_sec": close, "decision_sec": decision,
+            "weight": s["weight"], "gated_weight": gated_weight, "pred_bps": s["pred_bps"],
+        })
 
 
 def _advance(state, t, events):
