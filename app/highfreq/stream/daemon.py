@@ -14,7 +14,7 @@ from app.highfreq.stream.bridge import StreamBridge
 from app.highfreq.stream.bundle_cache import BundleCache
 from app.highfreq.stream.metrics import format_stream_metrics, write_prom_atomic
 from app.highfreq.stream.perp_overlay import fetch_15m_perp_overlay
-from app.highfreq.stream.seed import seed_bridge
+from app.highfreq.stream.seed import fetch_oi_radar, seed_bridge
 from app.highfreq.stream.store import DEFAULT_ROOT, load_state, open_db, record_decisions, record_quotes
 from app.highfreq.stream.ws_feeds import run_feeds
 
@@ -31,6 +31,7 @@ class StreamingDaemon:
         self._bar_tasks: set[asyncio.Task[None]] = set()
         self.db: sqlite3.Connection | None = None
         self.state: dict[str, Any] | None = None
+        self.oi_radar: list[dict[str, Any]] = []
 
     def _metrics(self) -> None:
         if self.prom_out is not None and self.state is not None:
@@ -43,7 +44,7 @@ class StreamingDaemon:
             overlay = None
             if event.get("horizon") == "15m":
                 overlay = await fetch_15m_perp_overlay(self.cache, event.get("bars", {}), int(event["close_sec"]))
-            rows = self.cache.evaluate_hft_bar_close(event, self.state["hft"], perp_15m_data=overlay)
+            rows = self.cache.evaluate_hft_bar_close(event, self.state["hft"], self.oi_radar, perp_15m_data=overlay)
             if not rows:
                 return
             async with self._state_lock:
@@ -93,6 +94,7 @@ class StreamingDaemon:
             async with StreamBridge(self.binary) as bridge:
                 reader = asyncio.create_task(self._reader(bridge))
                 watermark = asyncio.create_task(self._watermarks(bridge))
+                self.oi_radar = await fetch_oi_radar(self.dsn)
                 await seed_bridge(bridge, self.dsn)
                 feeds = asyncio.create_task(run_feeds(bridge.send_raw_ws, self.stop))
                 await self.stop.wait()

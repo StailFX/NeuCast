@@ -64,7 +64,7 @@ def test_daemon_processes_quote_and_bar_without_postgres_on_hot_path(tmp_path: P
     daemon.db = open_db(tmp_path / "stream.sqlite3")
     daemon.state = load_state(daemon.db)
     close = int(time.time())
-    daemon.cache.evaluate_hft_bar_close = lambda event, state, **kwargs: [{
+    daemon.cache.evaluate_hft_bar_close = lambda event, state, *args, **kwargs: [{
         "symbol": "BTCUSDT", "horizon": "1m", "close_sec": close,
         "prob_up": 0.6, "pred_bps": 20.0, "weight": 0.3,
         "gated_weight": 0.3, "tox": False, "atr_pct": None,

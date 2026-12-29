@@ -7,6 +7,7 @@ from typing import Any
 import asyncpg
 
 from app.highfreq import multi_horizon_arena as arena
+from app.highfreq.oi_crowding_collector import query_squeeze_radar_from_pg
 
 MAJORS = ("BTCUSDT", "ETHUSDT", "BNBUSDT")
 
@@ -50,3 +51,17 @@ async def seed_bridge(bridge: Any, dsn: str, *, lookback_hours: int = 25) -> int
         await bridge.send(row)
     await bridge.send({"op": "go_live"})
     return len(rows)
+
+
+async def fetch_oi_radar(dsn: str) -> list[dict[str, Any]]:
+    """Fetch the latest crowding radar once without granting write access."""
+    conn = await asyncpg.connect(
+        arena._normalise_dsn(dsn), command_timeout=15,
+        server_settings={"default_transaction_read_only": "on"},
+    )
+    try:
+        return await query_squeeze_radar_from_pg(conn)
+    except Exception:
+        return []
+    finally:
+        await conn.close()
