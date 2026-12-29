@@ -82,6 +82,22 @@ def _valid_tick(t):
     )
 
 
+def _entry_ready(t):
+    return (
+        not t.get("stale_mark", False)
+        and _finite(t.get("funding_rate"))
+        and _finite(t.get("next_funding_ms"))
+        and t["next_funding_ms"] > t["ts_sec"] * 1000
+    )
+
+
+def _adjust_liquidation(pos):
+    """Deduct booked costs from the initial isolated buffer once, including legacy positions."""
+    initial = pos.setdefault("initial_liq_price", pos["liq_price"])
+    consumed = pos["entry_fee_usd"] + max(0.0, -pos["cum_funding_usd"])
+    pos["liq_price"] = initial + pos["side"] * pos["entry_price"] * consumed / pos["notional_usd"]
+
+
 def _impact(t):
     return (_SLIP_BPS + 0.5 * t["spread_bps"]) / 10000
 
@@ -105,12 +121,6 @@ def _enter(bot, cfg, s, t):
     side = 1 if s["prob_up"] > 0.5 else -1
     costs = 2 * (_FEE_BPS + _SLIP_BPS) + t["spread_bps"]
     hold = cfg.max_hold_bars * _HORIZONS[s["horizon"]]
-    if (
-        not _finite(t.get("funding_rate"))
-        or not _finite(t.get("next_funding_ms"))
-        or t["next_funding_ms"] <= ts * 1000
-    ):
-        return "funding"
     if t["next_funding_ms"] <= (ts + hold) * 1000:
         costs += max(0.0, side * t["funding_rate"]) * 10000
     if s["pred_bps"] * side <= costs:
@@ -143,6 +153,7 @@ def _enter(bot, cfg, s, t):
         deadline_sec=ts + hold,
         cost_bps=costs,
     )
+    _adjust_liquidation(pos)
     bot["open_positions"][s["symbol"]] = pos
     return None
 
@@ -151,9 +162,12 @@ def _mark(bot, pos, t):
     ts, side = t["ts_sec"], pos["side"]
     gap = ts - pos["last_eval_sec"] > 15
     _funding(t, pos)
+    _adjust_liquidation(pos)
     px, mark = t["microprice"], t.get("mark_price")
     if not _finite(mark) or mark <= 0:
         mark = px
+    if t.get("stale_mark"):
+        px = mark = min(px, mark) if side > 0 else max(px, mark)
     pos.update(last_eval_sec=ts, mark_price=mark, bars_held=(ts - pos["entry_sec"]) // pos["bar_seconds"])
     reason = None
     if side * (mark - pos["liq_price"]) <= 0:
@@ -250,7 +264,8 @@ def step_sniper(state: dict, signals: list[dict], ticks: list[dict]) -> list[dic
         ):
             s = pending[key]
             age = ts - s["decision_sec"]
-            if age <= 0 or (age <= 15 and s["symbol"] not in quotes):
+            quote = quotes.get(s["symbol"])
+            if age <= 0 or (age <= 15 and (quote is None or not _entry_ready(quote))):
                 continue
             del pending[key]
             for cfg in _CONFIGS:
@@ -260,14 +275,13 @@ def step_sniper(state: dict, signals: list[dict], ticks: list[dict]) -> list[dic
                 if age > 15:
                     _reject(bot, "expired")
                     continue
-                t = quotes[s["symbol"]]
-                reason = _enter(bot, cfg, s, t)
+                reason = _enter(bot, cfg, s, quote)
                 if reason:
                     _reject(bot, reason)
                     continue
                 pos = bot["open_positions"][s["symbol"]]
                 events.append(dict(pos, event="OPEN"))
-                event = _mark(bot, pos, t)
+                event = _mark(bot, pos, quote)
                 if event:
                     events.append(event)
     return events

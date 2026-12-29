@@ -186,3 +186,52 @@ def test_funding_uses_units_times_mark_at_boundary():
     assert len(events) == 4
     for e in events[2:]:
         assert e["funding_usd"] == pytest.approx(-e["notional_usd"] / e["entry_price"] * 100.25 * 0.0001)
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {"next_funding_ms": (T + 11) * 1000},
+        {"funding_rate": None},
+        {"next_funding_ms": None},
+        {"stale_mark": True},
+    ],
+)
+def test_wait_for_usable_entry_tick_with_original_ttl(bad):
+    s = {}
+    assert not step_sniper(s, [signal()], [tick(11, **bad)])
+    assert len(s["pending"]) == 1
+    assert [e["entry_sec"] for e in step_sniper(s, [], [tick(25)])] == [T + 25] * 2
+    s = {}
+    assert not step_sniper(s, [signal()], [tick(11, **bad), tick(26)])
+    assert not s["pending"]
+    assert all(b["rejects"] == {"expired": 1} for b in s["bots"].values())
+
+
+@pytest.mark.parametrize("side", [1, -1])
+def test_fees_and_funding_shrink_liquidation_distance_once(side):
+    s = {}
+    events = step_sniper(
+        s,
+        [signal(prob_up=0.5 + side * 0.1, pred_bps=side * 30)],
+        [tick(11, next_funding_ms=(T + 12) * 1000, funding_rate=side * 0.001)],
+    )
+    assert len(events) == 2
+    for e in events:
+        expected = 1 / e["leverage"] - 0.004 - 0.005 - 0.0005
+        assert e["liq_price"] == pytest.approx(e["entry_price"] * (1 - side * expected))
+    assert not step_sniper(s, [], [tick(12), tick(13)])
+    for e in events:
+        pos = s["bots"][e["bot_id"]]["open_positions"][BTC]
+        assert pos["liq_price"] == pytest.approx(e["liq_price"] + side * 0.1)
+    events = step_sniper(s, [], [tick(14, mark_price=100 - side)])
+    assert [(e["leverage"], e["exit_reason"]) for e in events] == [(50, "LIQUIDATED")]
+
+
+@pytest.mark.parametrize("side", [1, -1])
+@pytest.mark.parametrize("adverse_mark", [True, False])
+def test_stale_mark_still_checks_adverse_quote_for_liquidation(side, adverse_mark):
+    bad = 100 - 2 * side
+    q = tick(12, 100 if adverse_mark else bad, mark_price=bad if adverse_mark else 100, stale_mark=True)
+    events = step_sniper({}, [signal(prob_up=0.5 + side * 0.1, pred_bps=side * 20)], [tick(11), q])
+    assert [(e["leverage"], e["exit_reason"]) for e in events[2:]] == [(20, "STOP_LOSS"), (50, "LIQUIDATED")]
