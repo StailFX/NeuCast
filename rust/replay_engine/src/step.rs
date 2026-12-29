@@ -61,6 +61,7 @@ fn valid_quote(quote: &Quote) -> bool {
     SYMBOLS.contains(&quote.symbol.as_str())
         && matches!(quote.horizon.as_deref(), None | Some("1m" | "5m" | "15m"))
         && quote.ts_sec >= 0
+        && (!quote.seed || quote.ts_sec == 0)
         && quote.microprice.is_finite()
         && quote.microprice > 0.0
         && quote.spread_bps.is_finite()

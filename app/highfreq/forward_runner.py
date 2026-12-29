@@ -192,7 +192,13 @@ def _record_shadow(state, seed_quotes, python_events):
              microprice=e["fill_price"], spread_bps=e["spread_bps"], weight=e["new_weight"])
         for e in source
     ]
-    report = run_shadow(shadow_quotes, source)
+    expected = [
+        dict(symbol=e["symbol"], horizon=e["horizon"], ts_sec=e["fill_sec"],
+             old_weight=e["old_weight"], new_weight=e["new_weight"],
+             turnover_usd=abs(e["new_weight"] - e["old_weight"]) * 10_000.0)
+        for e in source
+    ]
+    report = run_shadow(shadow_quotes, expected)
     state["rust_shadow"] = report
     state["n_shadow_mismatches"] = state.get("n_shadow_mismatches", 0) + int(report.get("mismatch_count", 0))
 

@@ -1,3 +1,4 @@
+import functools
 import json
 import os
 import shutil
@@ -10,11 +11,12 @@ ROOT = Path(__file__).resolve().parents[1]
 MANIFEST = ROOT / "rust" / "replay_engine" / "Cargo.toml"
 
 
+@functools.lru_cache(maxsize=1)
 def _binary():
     cargo = shutil.which("cargo")
     if cargo is None:
         pytest.skip("cargo is not installed")
-    subprocess.run([cargo, "build", "--manifest-path", str(MANIFEST)], cwd=ROOT, check=True)
+    subprocess.run([cargo, "build", "--locked", "--manifest-path", str(MANIFEST)], cwd=ROOT, check=True)
     target = ROOT / "rust" / "replay_engine" / "target" / "debug" / "replay-engine"
     if os.name == "nt":
         target = target.with_suffix(".exe")

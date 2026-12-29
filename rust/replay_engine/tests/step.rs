@@ -56,4 +56,12 @@ fn hydrates_seeded_positions_and_isolates_horizons() {
     assert_eq!((ev_5m.old_weight, ev_5m.new_weight, ev_5m.turnover_usd), (0.3, 0.0, 3_000.0));
     let ev_15m = engine.step(open_15m).unwrap();
     assert_eq!((ev_15m.old_weight, ev_15m.new_weight, ev_15m.turnover_usd), (0.0, 0.3, 3_000.0));
+
+    let mut mid_stream_seed = quote(20, 0.2);
+    mid_stream_seed.horizon = Some("5m".to_owned());
+    mid_stream_seed.seed = true;
+    assert!(engine.step(mid_stream_seed).is_none());
+    let mut reopen_5m = quote(25, 0.2);
+    reopen_5m.horizon = Some("5m".to_owned());
+    assert_eq!(engine.step(reopen_5m).unwrap().old_weight, 0.0);
 }

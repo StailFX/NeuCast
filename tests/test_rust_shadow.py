@@ -109,3 +109,35 @@ def test_bounded_truncation_slices_expected_non_seed_events(monkeypatch):
     report = rust_shadow.run_shadow(quotes, py_events)
     assert report["status"] == "ok"
     assert report["mismatch_count"] == 0
+
+
+def test_wrong_or_missing_rust_turnover_is_flagged(monkeypatch):
+    monkeypatch.setenv("NEUCAST_RUST_SHADOW", "1")
+    wrong = json.dumps({**event(1, 0.0, 0.1), "turnover_usd": 9999.0, "engine": "rust"}) + "\n"
+    monkeypatch.setattr(rust_shadow.subprocess, "run", lambda *a, **k: type(
+        "Completed", (), {"returncode": 0, "stdout": wrong, "stderr": ""}
+    )())
+    mismatch = rust_shadow.run_shadow([quote()], [event()])
+    assert mismatch["status"] == "mismatch"
+    assert mismatch["mismatch_count"] == 1
+
+    missing = json.dumps({"symbol": "BTCUSDT", "ts_sec": 1, "old_weight": 0.0, "new_weight": 0.1}) + "\n"
+    monkeypatch.setattr(rust_shadow.subprocess, "run", lambda *a, **k: type(
+        "Completed", (), {"returncode": 0, "stdout": missing, "stderr": ""}
+    )())
+    errored = rust_shadow.run_shadow([quote()], [event()])
+    assert errored["status"] == "error"
+    assert errored["mismatch_count"] == 1
+
+
+def test_non_utf8_output_and_nan_input_are_nonfatal(monkeypatch):
+    monkeypatch.setenv("NEUCAST_RUST_SHADOW", "1")
+    monkeypatch.setattr(rust_shadow.subprocess, "run", lambda *a, **k: (_ for _ in ()).throw(
+        UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")
+    ))
+    bad_utf8 = rust_shadow.run_shadow([quote()], [event()])
+    assert bad_utf8["status"] == "error"
+    assert bad_utf8["mismatch_count"] == 1
+
+    nan_report = rust_shadow.run_shadow([dict(quote(), microprice=float("nan"))], [])
+    assert nan_report["status"] == "error"
