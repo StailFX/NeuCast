@@ -490,6 +490,12 @@ def _fetch_15m_perp_overlay_predictions(
     return out
 
 
+def _tox_flags(tox: np.ndarray) -> np.ndarray:
+    """Each threshold uses only observations before that bar."""
+    cut = pd.Series(tox).shift(1).expanding(min_periods=15).quantile(0.82)
+    return tox > cut.fillna(2.5).to_numpy()
+
+
 def step_hft_horizons(
     arena_state: dict[str, Any],
     arena_dir: Path,
@@ -502,6 +508,7 @@ def step_hft_horizons(
     now_sec: int | None = None,
     http_get_json: Callable[[str], Any] | None = None,
     high_leverage_inputs: dict[str, Any] | None = None,
+    forward_signals: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """Advance 1m, 5m, and 15m books & forecasts causally across newly closed L2 bars."""
     if df_sec.empty:
@@ -515,7 +522,20 @@ def step_hft_horizons(
         h_key = f"{bm}m"
         book = arena_state["books"][h_key]
         step_sec = bm * 60
-        bars_map = aggregate_seconds_to_closed_bars(df_sec, bar_minutes=bm, max_closed_ts_sec=cutoff)
+        forward = forward_signals is not None
+        if forward and cutoff % step_sec >= 45:
+            continue
+        bars_map = aggregate_seconds_to_closed_bars(
+            df_sec, bar_minutes=bm, max_closed_ts_sec=cutoff - int(forward),
+        )
+        if forward:
+            last = cutoff - cutoff % step_sec - step_sec
+            if len(bars_map) != 3 or any(
+                int(d.bucket_sec.iloc[-1]) != last or d.n_sec.iloc[-1] < step_sec * .8
+                or len(d) < 25 or not d.bucket_sec.tail(25).diff().dropna().eq(step_sec).all()
+                for d in bars_map.values()
+            ):
+                continue
         if not bars_map:
             continue
 
@@ -582,7 +602,7 @@ def step_hft_horizons(
                 return ((s - s.rolling(60, min_periods=10).mean()) / s.rolling(60, min_periods=10).std().clip(lower=1e-6)).fillna(0.0).to_numpy()
 
             tox = _z_roll(ofi_a) + _z_roll(spr_s) + _z_roll(rng_b)
-            tox_cut = float(np.quantile(tox[:-1], 0.82)) if len(tox) > 15 else 2.5
+            tox_flags = _tox_flags(tox)
 
             sym_data[sym] = {
                 "bundle": bundle,
@@ -590,7 +610,7 @@ def step_hft_horizons(
                 "px_by_sec": {int(b): float(c) for b, c in zip(bsecs, closes)},
                 "prob_by_sec": {int(b): float(p) for b, p in zip(bsecs, probs)},
                 "exp_by_sec": {int(b): float(e) for b, e in zip(bsecs, exp_bps)},
-                "tox_by_sec": {int(b): bool(tx >= tox_cut) for b, tx in zip(bsecs, tox)},
+                "tox_by_sec": {int(b): bool(flag) for b, flag in zip(bsecs, tox_flags)},
                 "aci_hw_bps": aci_hw_bps,
                 "enter": float(bundle.spec["hysteresis_enter"]),
                 "exit": float(bundle.spec["hysteresis_exit"]),
@@ -599,6 +619,35 @@ def step_hft_horizons(
             common_bsecs = s_bsecs if common_bsecs is None else (common_bsecs & s_bsecs)
 
         if not sym_data or not common_bsecs:
+            continue
+
+        if forward:
+            if len(sym_data) != 3 or max(common_bsecs) != last:
+                continue
+            if bm == 15 and any(last not in perp_15m_overlay.get(sym, ({}, {}))[0] for sym in sym_data):
+                continue
+            for sym, sd in sym_data.items():
+                prob = sd["prob_by_sec"][last]
+                toxic = sd["tox_by_sec"][last]
+                weight = _step_hft_hysteresis_weight(
+                    book["positions"].get(sym, 0.), prob, sd["enter"], sd["exit"], toxic, .3,
+                )
+                if bm == 15:
+                    from app.highfreq.high_leverage_futures import _compute_trailing_atr_pct
+                    frame = perp_15m_frames[sym]
+                    atr = float(_compute_trailing_atr_pct(frame[frame.open_sec <= last])[-1])
+                    squeeze = oi_map.get(sym, {}).get("squeeze_status")
+                    if (squeeze == "LONG_SQUEEZE_RISK" and weight > 0) or (
+                        squeeze == "SHORT_SQUEEZE_RISK" and weight < 0
+                    ):
+                        weight *= .5
+                else:
+                    atr = None
+                forward_signals.append(dict(
+                    horizon=h_key, symbol=sym, close_sec=last + step_sec,
+                    prob_up=prob, pred_bps=sd["exp_by_sec"][last], weight=weight,
+                    tox=toxic, atr_pct=atr,
+                ))
             continue
 
         if bm == 15 and high_leverage_inputs is not None:
@@ -727,6 +776,7 @@ def step_1h_crypto_swing(
     http_get_json: Callable[[str], Any] | None = None,
     sleep_sec: float = 0.03,
     high_leverage_inputs: dict[str, Any] | None = None,
+    forward_signals: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """Advance the 1-Hour 15-Pair USDM Perpetual ML + Swing + OI Crowding Book on closed 1h bars."""
     getter = http_get_json or _default_http_get_json
@@ -839,6 +889,21 @@ def step_1h_crypto_swing(
         raw_score = 0.50 * trend_score + 0.50 * ml_conv
     else:
         raw_score = trend_score
+
+    if forward_signals is not None:
+        from app.highfreq.high_leverage_futures import _compute_trailing_atr_pct
+
+        if (ml_prob_mat is None or ml_exp_pct_mat is None or len(frames) != len(symbols)
+                or secs[-1] * 1000 != latest_closed_open_ms or secs[-1] - secs[-25] != 24 * 3600):
+            return []
+        for j, sym in enumerate(syms):
+            if sym in ("BTCUSDT", "ETHUSDT", "BNBUSDT"):
+                forward_signals.append(dict(
+                    horizon="1h", symbol=sym, close_sec=secs[-1] + 3600,
+                    prob_up=float(ml_prob_mat[-1, j]), pred_bps=float(ml_exp_pct_mat[-1, j]) * 100,
+                    weight=0., atr_pct=float(_compute_trailing_atr_pct(aligned_frames[sym])[-1]),
+                ))
+        return []
 
     ref_j = syms.index("BTCUSDT") if "BTCUSDT" in syms else 0
     ref_r = pd.Series(ret_mat[:, ref_j])

@@ -1,0 +1,52 @@
+import json
+
+import numpy as np
+import pandas as pd
+
+from app.highfreq import multi_horizon_arena as arena
+
+
+def test_toxicity_prefix_and_current_not_in_quantile():
+    x = np.arange(20, dtype=float)
+    x[-1] = 15
+    a = arena._tox_flags(x)
+    assert a[-1]
+    assert np.array_equal(a, arena._tox_flags(np.r_[x, np.full(100, 100.)])[:20])
+    assert not arena._tox_flags(np.array([1.0, 2.0])).any()
+
+
+def test_forward_emits_latest_only_without_replay_or_writes(tmp_path, monkeypatch):
+    class Stub:
+        spec = {"hysteresis_enter": .55, "hysteresis_exit": .52}
+
+        @staticmethod
+        def predict_proba_up(x):
+            return np.full(len(x), .61)
+
+        @staticmethod
+        def predict_expected_return_bps(p):
+            return p, p-1, p+1
+
+    monkeypatch.setattr(arena.PortableHFTBundle, 'load', lambda path: Stub())
+    monkeypatch.setattr(arena, 'build_hybrid_microstructure_features', lambda d, **kw: d)
+    data = []
+    for s in ('BTCUSDT', 'ETHUSDT', 'BNBUSDT'):
+        root = tmp_path / (s + '_1m')
+        root.mkdir()
+        (root/'.active.json').write_text(json.dumps({'bundle_relpath': 'dummy'}))
+        data.append(pd.DataFrame(dict(symbol=s, ts_sec=np.arange(1860), microprice=500.,
+                                      n_updates=1, trade_imb=0., spread_bps=.1, ofi=1., depth_imb=.2)))
+    state = arena.load_arena_state(tmp_path)
+    before = json.dumps(state)
+    for now, expected in [(1808, 3), (1799, 0), (1830, 3)]:
+        out = []
+        arena.step_hft_horizons(state, tmp_path, pd.concat(data), hft_weights_root=tmp_path,
+                                now_sec=now, forward_signals=out)
+        assert len(out) == expected
+        assert all(r["close_sec"] == 1800 and r["weight"] == .3 for r in out)
+        assert json.dumps(state) == before
+        assert not list(tmp_path.glob('arena_*'))
+    out = []
+    arena.step_hft_horizons(state, tmp_path, pd.concat([x.iloc[:1760] for x in data]),
+                            hft_weights_root=tmp_path, now_sec=1808, forward_signals=out)
+    assert not out
