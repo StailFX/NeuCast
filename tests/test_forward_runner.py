@@ -173,3 +173,10 @@ def test_fast_decisions_durable_on_slow_failure(monkeypatch, tmp_path):
             runner.run(db, 'test')
     with sqlite3.connect(tmp_path/'db') as db:
         assert runner.load(db)['decisions']['1m'] == 3612
+
+
+def test_oi_freshness_allows_30m_collector_latency_and_1h_missing_l2_is_not_auto_toxic():
+    row = signal('1h')
+    row['decision_sec'] = 3610
+    assert runner.decisions([row], [dict(oi[0], ts_sec=1811, squeeze_status='BULL_FLOW')], 3610)[0]['squeeze'] == 'BULL_FLOW'
+    assert runner.decisions([row], [], 3610)[0]['tox'] is False

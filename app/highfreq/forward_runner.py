@@ -63,7 +63,7 @@ def flag_stale_marks(state, ticks):
 def decisions(rows, radar, now):
     """Freeze time after inference, without reading any post-decision fills."""
     oi = {r['symbol']: r['squeeze_status'] for r in radar
-          if 0 <= now - r['ts_sec'] <= 1200
+          if 0 <= now - r['ts_sec'] <= 1800
           and r['squeeze_status'] in ('NORMAL', 'SHORT_SQUEEZE_RISK', 'LONG_SQUEEZE_RISK',
                                       'BULL_FLOW', 'BEAR_FLOW', 'OI_SURGE')}
     tox = {(r['symbol'], r['close_sec']): r['tox'] for r in rows if r['horizon'] == '15m'}
@@ -77,12 +77,12 @@ def decisions(rows, radar, now):
         if hz in ('1h', '15m') and not (0 < r['atr_pct'] < 1):
             continue
         output.append(dict(r, decision_sec=now, squeeze=oi.get(sym, 'UNKNOWN'),
-                           tox=tox.get((sym, close), True) if hz == '1h' else r['tox']))
+                           tox=tox.get((sym, close), False) if hz == '1h' else r['tox']))
     return output
 
 
 def forecasts(hft, df, radar, now, hourly, horizons=(1, 5, 15)):
-    radar = [r for r in radar if 0 <= now - r['ts_sec'] <= 1200]
+    radar = [r for r in radar if 0 <= now - r['ts_sec'] <= 1800]
     books = {hz: {'positions': b['positions'], 'gated_positions': hft['gated'][hz]['positions']}
              for hz, b in hft.get('books', {}).items()}
 
