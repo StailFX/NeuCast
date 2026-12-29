@@ -840,3 +840,19 @@ def test_array_prediction_uses_bundle_order_and_matches_frames(tmp_path: Path) -
     np.testing.assert_allclose(bundle.predict_proba_up_array(values[0]), expected[:1], atol=1e-14)
     with pytest.raises(ValueError, match="shape"):
         bundle.predict_proba_up_array(values[:, :-1])
+
+
+def test_legacy_dataframe_keeps_catboost_thread_default(tmp_path, monkeypatch):
+    bundle = PortableHFTBundle.load(_write_hft_bundle(tmp_path, "BTCUSDT", 1))
+    frame = pd.DataFrame([np.zeros(len(bundle.feature_columns))], columns=bundle.feature_columns)
+    threads = []
+    predict = bundle.cb_model.predict_proba
+
+    def track(x, **kwargs):
+        threads.append(kwargs.get("thread_count", -1))
+        return predict(x, **kwargs)
+
+    monkeypatch.setattr(bundle.cb_model, "predict_proba", track)
+    bundle.predict_proba_up(frame)
+    bundle.predict_proba_up_array(frame.to_numpy()[0])
+    assert threads == [-1, 1]

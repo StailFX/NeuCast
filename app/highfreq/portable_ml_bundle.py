@@ -198,7 +198,10 @@ class PortableHFTBundle:
     def predict_proba_up_array(self, values: np.ndarray) -> np.ndarray:
         """Score one row or a batch in the exact order of feature_columns."""
         X = np.asarray(values, dtype=float)
-        if X.ndim == 1:
+        # Only V3 supplies a 1D vector. Preserve CatBoost defaults for
+        # DataFrame callers and 2D batches, even those containing one row.
+        single_vector = X.ndim == 1
+        if single_vector:
             X = X[None, :]
         width = len(self.spec["feature_columns"])
         if X.ndim != 2 or X.shape[1] != width:
@@ -215,7 +218,7 @@ class PortableHFTBundle:
         logits = np.clip(X_z @ coef + intercept, -30.0, 30.0)
         p_lr = 1.0 / (1.0 + np.exp(-logits))
 
-        p_cb = np.asarray(self.cb_model.predict_proba(X, thread_count=1 if len(X) == 1 else -1)[:, 1], dtype=float)
+        p_cb = np.asarray(self.cb_model.predict_proba(X, thread_count=1 if single_vector else -1)[:, 1], dtype=float)
         w_cb = float(self.spec["blend_w_cb"])
         p_raw = w_cb * p_cb + (1.0 - w_cb) * p_lr
 
