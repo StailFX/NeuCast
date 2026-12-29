@@ -189,3 +189,73 @@ def test_forward_run_records_latency_and_disabled_shadow(tmp_path, monkeypatch):
     assert state['rust_shadow']['status'] == 'disabled'
     assert state['latency_trace']['stages'][0]['name'] == 'pg_fetch'
     assert state['latency_samples_ms']
+
+
+def test_forward_run_rust_shadow_matches_across_minutes_and_horizons(tmp_path, monkeypatch):
+    from tests.test_rust_replay_contract import _binary
+
+    binary = _binary()
+    monkeypatch.setenv('NEUCAST_RUST_SHADOW', '1')
+    monkeypatch.setenv('NEUCAST_RUST_SHADOW_BIN', str(binary))
+
+    stamps = iter([3610, 3611, 3670, 3671, 3910, 3911, 3970, 3971])
+    monkeypatch.setattr(runner, 'time', type("Clock", (), {"time": lambda: next(stamps)}))
+
+    current = {'now': 3610}
+
+    async def data(dsn, lookback_hours):
+        return None, {}, [dict(oi[0], ts_sec=current['now'] - 10)], current['now']
+
+    async def quotes(dsn, since, cutoff):
+        return [dict(tick(t), symbol=sym) for t in range(since, cutoff + 1)
+                for sym in sorted(runner.SYMBOLS) if t > 0]
+
+    def fake_forecasts(hft, df, radar, stamp, hourly, horizons):
+        if stamp == 3610:
+            if horizons == (1, 5):
+                return [dict(signal('5m'), symbol='BNBUSDT', close_sec=3600, weight=0.3),
+                        dict(signal('5m'), symbol='BTCUSDT', close_sec=3600, weight=0.3)]
+            if horizons == (15,):
+                return [dict(signal('15m'), symbol='BTCUSDT', close_sec=3600, weight=0.3)]
+        if stamp == 3910 and horizons == (1, 5):
+            return [dict(signal('5m'), symbol='BNBUSDT', close_sec=3900, weight=0.0),
+                    dict(signal('5m'), symbol='BTCUSDT', close_sec=3900, weight=-0.2)]
+        return []
+
+    monkeypatch.setattr(runner.arena, '_fetch_intraday_pg_inputs', data)
+    monkeypatch.setattr(runner, 'quotes', quotes)
+    monkeypatch.setattr(runner, 'forecasts', fake_forecasts)
+
+    with sqlite3.connect(tmp_path / 'db') as db:
+        runner.run(db, 'test')
+        state = runner.run(db, 'test')
+        assert state['rust_shadow']['status'] == 'ok'
+        assert state['rust_shadow']['mismatch_count'] == 0
+        assert state['hft']['books']['5m']['positions']['BNBUSDT'] == 0.3
+        assert state['hft']['books']['15m']['positions']['BTCUSDT'] == 0.3
+
+        current['now'] = 3910
+        runner.run(db, 'test')
+        state = runner.run(db, 'test')
+        assert 'BNBUSDT' not in state['hft']['books']['5m']['positions']
+        assert state['hft']['books']['5m']['positions']['BTCUSDT'] == -0.2
+        assert state['rust_shadow']['status'] == 'ok'
+        assert state['rust_shadow']['mismatch_count'] == 0
+        assert state['n_shadow_mismatches'] == 0
+        assert 'neucast_forward_n_shadow_mismatches 0' in runner.metrics(state)
+
+
+def test_shadow_mismatch_counter_persists_across_idle_minutes(tmp_path, monkeypatch):
+    monkeypatch.setattr(runner, 'quotes', lambda *args: __import__('asyncio').sleep(0, result=[]))
+    counts = iter([2, 0])
+    monkeypatch.setattr(runner, 'run_shadow', lambda *a, **k: {
+        'status': 'mismatch', 'enabled': True, 'mismatch_count': next(counts),
+        'sample_count': 1, 'latency_ms': 1.0,
+    })
+    with sqlite3.connect(tmp_path / 'db') as db:
+        runner.run(db, 'test')
+        state = runner.run(db, 'test')
+        persisted = runner.load(db)
+    assert state['rust_shadow']['mismatch_count'] == 0
+    assert persisted['n_shadow_mismatches'] == 2
+    assert 'neucast_forward_n_shadow_mismatches 2' in runner.metrics(persisted)

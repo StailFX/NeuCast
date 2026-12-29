@@ -70,3 +70,42 @@ def test_invalid_rust_output_is_nonfatal(monkeypatch):
     report = rust_shadow.run_shadow([quote()], [event()])
     assert report["status"] == "error"
     assert report["mismatch_count"] == 1
+
+
+def test_multi_horizon_normalization_distinguishes_horizon_labels(monkeypatch):
+    monkeypatch.setenv("NEUCAST_RUST_SHADOW", "1")
+    rust_out = json.dumps({**event(10, 0.0, 0.3), "horizon": "15m", "turnover_usd": 3000.0, "engine": "rust"}) + "\n"
+    monkeypatch.setattr(rust_shadow.subprocess, "run", lambda *a, **k: type(
+        "Completed", (), {"returncode": 0, "stdout": rust_out, "stderr": ""}
+    )())
+    py_events = [{**event(10, 0.0, 0.3), "horizon": "5m", "turnover_usd": 3000.0}]
+    report = rust_shadow.run_shadow([{**quote(10), "horizon": "5m", "weight": 0.3}], py_events)
+    assert report["status"] == "mismatch"
+    assert report["mismatch_count"] == 1
+
+
+def test_bounded_truncation_slices_expected_non_seed_events(monkeypatch):
+    monkeypatch.setenv("NEUCAST_RUST_SHADOW", "1")
+    seed = {"symbol": "BTCUSDT", "horizon": "5m", "ts_sec": 0, "microprice": 1.0,
+            "spread_bps": 0.0, "weight": 0.3, "seed": True}
+    quotes = [seed] + [
+        {"symbol": "BTCUSDT", "horizon": "5m", "ts_sec": i, "microprice": 100.0,
+         "spread_bps": 1.0, "weight": 0.0 if i % 2 else 0.3}
+        for i in range(1, 140)
+    ]
+    py_events = [
+        {"symbol": "BTCUSDT", "horizon": "5m", "ts_sec": i,
+         "old_weight": 0.3 if i % 2 else 0.0, "new_weight": 0.0 if i % 2 else 0.3,
+         "turnover_usd": 3000.0}
+        for i in range(1, 140)
+    ]
+    rust_lines = "".join(
+        json.dumps({**e, "engine": "rust"}) + "\n"
+        for e in py_events[: rust_shadow.MAX_ROWS - 1]
+    )
+    monkeypatch.setattr(rust_shadow.subprocess, "run", lambda *a, **k: type(
+        "Completed", (), {"returncode": 0, "stdout": rust_lines, "stderr": ""}
+    )())
+    report = rust_shadow.run_shadow(quotes, py_events)
+    assert report["status"] == "ok"
+    assert report["mismatch_count"] == 0

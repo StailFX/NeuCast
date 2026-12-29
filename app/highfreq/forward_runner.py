@@ -129,7 +129,8 @@ def load(db):
         return state
     if db.execute('SELECT 1 FROM signals UNION ALL SELECT 1 FROM events LIMIT 1').fetchone():
         raise ValueError('Missing snapshot with existing ledger')
-    return dict(schema=SCHEMA, is_paper_only=True, hft={}, sniper={}, n_signals=0, n_events=0)
+    return dict(schema=SCHEMA, is_paper_only=True, hft={}, sniper={},
+                n_signals=0, n_events=0, n_shadow_mismatches=0)
 
 
 def encode(row):
@@ -174,9 +175,31 @@ def advance(db, state, ticks, signals, now):
     return events
 
 
+def _seed_quotes(state):
+    return [
+        dict(symbol=sym, horizon=hz, ts_sec=0, microprice=1.0,
+             spread_bps=0.0, weight=weight, seed=True)
+        for hz, book in sorted(state.get("hft", {}).get("books", {}).items())
+        for sym, weight in sorted(book.get("positions", {}).items())
+        if weight
+    ]
+
+
+def _record_shadow(state, seed_quotes, python_events):
+    source = [e for e in python_events if e.get("event") == "HFT_FILL" and e.get("variant") == "books"]
+    shadow_quotes = seed_quotes + [
+        dict(symbol=e["symbol"], horizon=e["horizon"], ts_sec=e["fill_sec"],
+             microprice=e["fill_price"], spread_bps=e["spread_bps"], weight=e["new_weight"])
+        for e in source
+    ]
+    report = run_shadow(shadow_quotes, source)
+    state["rust_shadow"] = report
+    state["n_shadow_mismatches"] = state.get("n_shadow_mismatches", 0) + int(report.get("mismatch_count", 0))
+
+
 def metrics(state):
     lines = [f'neucast_forward_{key} {state.get(key, 0)}'
-             for key in ('updated_sec', 'last_decision_sec', 'n_signals', 'n_events')]
+             for key in ('updated_sec', 'last_decision_sec', 'n_signals', 'n_events', 'n_shadow_mismatches')]
     for hz, sec in state.get('decisions', {}).items():
         lines.append(f'neucast_forward_decision_sec{{horizon="{hz}"}} {sec}')
     for sym, quote in state['hft']['quotes'].items():
@@ -241,11 +264,9 @@ _HELP = {
     'n_liquidations': 'Simulated isolated liquidations.',
     'max_dd_pct': 'Worst marked drawdown in percent.',
     'rejected': 'Rejected Sniper signals by reason.',
-    'latency_ms': 'Latest stage-to-stage latency in seconds.',
+    'n_shadow_mismatches': 'Cumulative Rust replay shadow event mismatches.',
     'latency_seconds': 'Latest stage-to-stage latency in seconds.',
     'rust_shadow_mismatch': 'Rust replay shadow event mismatches.',
-    'rust_shadow_latency_ms': 'Rust replay shadow subprocess latency in seconds.',
-    'rust_shadow_latency_milliseconds': 'Rust replay shadow subprocess latency in seconds.',
     'rust_shadow_latency_seconds': 'Rust replay shadow subprocess latency in seconds.',
 }
 
@@ -253,6 +274,7 @@ _HELP = {
 
 def run(db, dsn):
     state = load(db)
+    seed_quotes = _seed_quotes(state)
     trace = LatencyTrace()
     now = int(time.time())
     cutoff = now - 5
@@ -268,7 +290,7 @@ def run(db, dsn):
         python_events.extend(advance(db, state, ticks, [], now))
     if any(now - state['hft']['quotes'].get(s, {}).get('ts_sec', 0) > 15 for s in SYMBOLS):
         LOG.warning('Skipping entries due to stale USDM input')
-        state['rust_shadow'] = run_shadow([], [])
+        _record_shadow(state, seed_quotes, python_events)
         _save_trace(state, trace)
         with db:
             advance(db, state, [], [], now)
@@ -290,10 +312,7 @@ def run(db, dsn):
             python_events.extend(advance(db, state, [], signals, decision_sec))
     trace.mark('decision_persist', _mono_ns(), _wall_utc())
     trace.mark('python_replay', _mono_ns(), _wall_utc())
-    source_events = [e for e in python_events if e.get('event') == 'HFT_FILL' and e.get('variant') == 'books']
-    shadow_quotes = [dict(symbol=e['symbol'], ts_sec=e['fill_sec'], microprice=e['fill_price'],
-                          spread_bps=e['spread_bps'], weight=e['new_weight']) for e in source_events]
-    state['rust_shadow'] = run_shadow(shadow_quotes, source_events)
+    _record_shadow(state, seed_quotes, python_events)
     trace.mark('rust_replay', _mono_ns(), _wall_utc())
     _save_trace(state, trace)
     with db:

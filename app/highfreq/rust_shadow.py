@@ -12,13 +12,13 @@ DEFAULT_BINARY = Path(__file__).resolve().parents[2] / "rust/replay_engine/targe
 
 
 def _normalise(events):
-    keys = ("symbol", "ts_sec", "old_weight", "new_weight", "turnover_usd")
+    keys = ("horizon", "symbol", "ts_sec", "old_weight", "new_weight", "turnover_usd")
     rows = []
     for event in events:
         row = []
         for key in keys:
             value = event.get(key)
-            if key == "symbol":
+            if key in ("horizon", "symbol"):
                 row.append(value)
             elif key == "ts_sec":
                 try:
@@ -37,9 +37,11 @@ def _normalise(events):
 
 
 def _bounded_jsonl(rows):
+    items = list(rows)
     lines = []
     size = 0
-    for index, row in enumerate(rows):
+    non_seed = 0
+    for index, row in enumerate(items):
         if index >= MAX_ROWS:
             break
         line = json.dumps(row, allow_nan=False, separators=(",", ":")) + "\n"
@@ -48,7 +50,9 @@ def _bounded_jsonl(rows):
             break
         lines.append(line)
         size += encoded
-    return "".join(lines)
+        if not isinstance(row, dict) or not row.get("seed"):
+            non_seed += 1
+    return "".join(lines), len(lines) < len(items), non_seed
 
 
 def run_shadow(quotes, python_events, *, binary=None, timeout_seconds=2.0):
@@ -56,7 +60,8 @@ def run_shadow(quotes, python_events, *, binary=None, timeout_seconds=2.0):
     if os.environ.get("NEUCAST_RUST_SHADOW") != "1":
         return {"status": "disabled", "enabled": False, "mismatch_count": 0,
                 "sample_count": 0, "latency_ms": 0.0}
-    payload = _bounded_jsonl(quotes)
+    payload, truncated, sample_count = _bounded_jsonl(quotes)
+    expected_events = list(python_events)[:sample_count] if truncated else python_events
     command = [str(binary or os.environ.get("NEUCAST_RUST_SHADOW_BIN") or DEFAULT_BINARY)]
     started = time.perf_counter_ns()
     try:
@@ -64,33 +69,34 @@ def run_shadow(quotes, python_events, *, binary=None, timeout_seconds=2.0):
                                 check=False, timeout=timeout_seconds)
     except (subprocess.TimeoutExpired, TimeoutError):
         LOG.warning("Rust shadow timed out")
-        return _failure("timeout", started, payload.count("\n"), "timeout")
+        return _failure("timeout", started, sample_count, "timeout")
     except OSError as exc:
         LOG.warning("Rust shadow unavailable: %s", type(exc).__name__)
-        return _failure("unavailable", started, payload.count("\n"), type(exc).__name__)
+        return _failure("unavailable", started, sample_count, type(exc).__name__)
     latency = (time.perf_counter_ns() - started) / 1_000_000
     if result.returncode:
         LOG.warning("Rust shadow exited %s", result.returncode)
         return {"status": "error", "enabled": True, "mismatch_count": 0,
-                "sample_count": payload.count("\n"), "latency_ms": latency}
+                "sample_count": sample_count, "latency_ms": latency}
     try:
         rust_events = [json.loads(line) for line in result.stdout.splitlines() if line.strip()]
     except (AttributeError, TypeError, ValueError):
         LOG.warning("Rust shadow emitted invalid JSONL")
         return {"status": "error", "enabled": True, "mismatch_count": 1,
-                "sample_count": payload.count("\n"), "latency_ms": latency}
+                "sample_count": sample_count, "latency_ms": latency}
     try:
-        left, right = _normalise(python_events), _normalise(rust_events)
+        left, right = _normalise(expected_events), _normalise(rust_events)
     except (AttributeError, TypeError, ValueError):
         LOG.warning("Rust shadow emitted an invalid event")
         return {"status": "error", "enabled": True, "mismatch_count": 1,
-                "sample_count": payload.count("\n"), "latency_ms": latency}
+                "sample_count": sample_count, "latency_ms": latency}
     mismatches = sum(a != b for a, b in zip(left, right)) + abs(len(left) - len(right))
     status = "ok" if mismatches == 0 else "mismatch"
     if mismatches:
         LOG.warning("Rust shadow mismatch count=%s", mismatches)
     return {"status": status, "enabled": True, "mismatch_count": mismatches,
-            "sample_count": payload.count("\n"), "latency_ms": latency}
+            "sample_count": sample_count, "latency_ms": latency}
+
 
 
 def _failure(status, started, sample_count, error):

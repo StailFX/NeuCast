@@ -65,3 +65,19 @@ def test_malformed_json_does_not_abort_stream():
     payload = '{"symbol":"BTCUSDT","ts_sec":1,"microprice":100,"spread_bps":1,"weight":0.1}\nnot-json\n'
     proc = subprocess.run([str(binary)], input=payload, text=True, capture_output=True, cwd=ROOT, check=True)
     assert json.loads(proc.stdout) == {"symbol": "BTCUSDT", "ts_sec": 1, "old_weight": 0.0, "new_weight": 0.1, "turnover_usd": 1000.0, "engine": "rust"}
+
+
+def test_seeded_prior_state_and_multi_horizon_isolation():
+    rows = [
+        {"symbol": "BNBUSDT", "horizon": "5m", "ts_sec": 0, "microprice": 1.0, "spread_bps": 0.0, "weight": 0.3, "seed": True},
+        {"symbol": "BTCUSDT", "horizon": "15m", "ts_sec": 0, "microprice": 1.0, "spread_bps": 0.0, "weight": 0.3, "seed": True},
+        {"symbol": "BTCUSDT", "horizon": "99m", "ts_sec": 10, "microprice": 50000.0, "spread_bps": 0.2, "weight": 0.3},
+        {"symbol": "BNBUSDT", "horizon": "5m", "ts_sec": 10, "microprice": 460.0, "spread_bps": 0.2, "weight": 0.0},
+        {"symbol": "BTCUSDT", "horizon": "5m", "ts_sec": 10, "microprice": 50000.0, "spread_bps": 0.2, "weight": 0.3},
+        {"symbol": "BTCUSDT", "horizon": "15m", "ts_sec": 10, "microprice": 50000.0, "spread_bps": 0.2, "weight": -0.2},
+    ]
+    assert _run(rows) == [
+        {"symbol": "BNBUSDT", "horizon": "5m", "ts_sec": 10, "old_weight": 0.3, "new_weight": 0.0, "turnover_usd": 3000.0, "engine": "rust"},
+        {"symbol": "BTCUSDT", "horizon": "5m", "ts_sec": 10, "old_weight": 0.0, "new_weight": 0.3, "turnover_usd": 3000.0, "engine": "rust"},
+        {"symbol": "BTCUSDT", "horizon": "15m", "ts_sec": 10, "old_weight": 0.3, "new_weight": -0.2, "turnover_usd": 5000.0, "engine": "rust"},
+    ]
