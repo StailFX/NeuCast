@@ -88,7 +88,7 @@ impl Target {
         for &(price, qty) in side {
             let taken = (delta.abs() - available.value()).min(qty);
             cost.add(taken * price);
-            available.add(taken);
+            available.add(qty);
             if available.value() >= delta.abs() {
                 let turnover = cost.value();
                 let vwap = turnover / delta.abs();

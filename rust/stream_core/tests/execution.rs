@@ -47,6 +47,21 @@ fn fractional_depth_handles_exact_capacity_and_true_shortage() {
 }
 
 #[test]
+fn last_level_with_excess_liquidity_finishes_the_sweep() {
+    let mut sim = Execution::default();
+    let mut order = target();
+    order["weight"] = json!(0.3);
+    sim.submit(&order, DECISION);
+    let mut book = depth();
+    book["data"]["b"] = json!([["7400", "1"]]);
+    book["data"]["a"] = json!([["7402", "0.001"], ["7403", "0.086"], ["7404", "1"]]);
+    let events = sim.depth(&book, RECV, RECV);
+    assert_eq!(events[0]["status"], "filled");
+    let expected = 0.001 * 7402.0 + 0.086 * 7403.0 + (3000.0 / 7401.0 - 0.087) * 7404.0;
+    assert!((events[0]["turnover_usd"].as_f64().unwrap() - expected).abs() < 1e-10);
+}
+
+#[test]
 fn first_eligible_frame_fills_exactly_once() {
     let mut sim = pending();
     let msg = depth();
