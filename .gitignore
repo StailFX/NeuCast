@@ -198,4 +198,4 @@ AGENTS.md
 _results/
 
 # Rust build artifacts
-rust/replay_engine/target/
+rust/*/target/
