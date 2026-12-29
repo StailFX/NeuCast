@@ -193,9 +193,18 @@ class PortableHFTBundle:
 
     def predict_proba_up(self, X_df: pd.DataFrame) -> np.ndarray:
         """Return calibrated P(up) in [0, 1] using CatBoost + L2 LogReg + Isotonic knots."""
-        cols = self.feature_columns
-        X = X_df[cols].to_numpy(dtype=float)
-        X = np.nan_to_num(X, nan=0.0, posinf=0.0, neginf=0.0)
+        return self.predict_proba_up_array(X_df[self.feature_columns].to_numpy(dtype=float))
+
+    def predict_proba_up_array(self, values: np.ndarray) -> np.ndarray:
+        """Score one row or a batch in the exact order of feature_columns."""
+        X = np.asarray(values, dtype=float)
+        if X.ndim == 1:
+            X = X[None, :]
+        width = len(self.spec["feature_columns"])
+        if X.ndim != 2 or X.shape[1] != width:
+            raise ValueError(f"Expected shape (n, {width}), got {X.shape}")
+        if not np.isfinite(X).all():
+            X = np.nan_to_num(X, nan=0.0, posinf=0.0, neginf=0.0)
 
         mean = np.asarray(self.spec["scaler_mean"], dtype=float)
         std = np.asarray(self.spec["scaler_std"], dtype=float)
@@ -206,7 +215,7 @@ class PortableHFTBundle:
         logits = np.clip(X_z @ coef + intercept, -30.0, 30.0)
         p_lr = 1.0 / (1.0 + np.exp(-logits))
 
-        p_cb = np.asarray(self.cb_model.predict_proba(X)[:, 1], dtype=float)
+        p_cb = np.asarray(self.cb_model.predict_proba(X, thread_count=1 if len(X) == 1 else -1)[:, 1], dtype=float)
         w_cb = float(self.spec["blend_w_cb"])
         p_raw = w_cb * p_cb + (1.0 - w_cb) * p_lr
 

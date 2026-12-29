@@ -759,3 +759,16 @@ def test_bar_close_validation_guards_and_1h_retry(tmp_path: Path) -> None:
     )
     assert sol_calls == 2
     assert [r["symbol"] for r in got_1h] == ["BNBUSDT", "BTCUSDT", "ETHUSDT"]
+
+
+def test_array_prediction_uses_bundle_order_and_matches_frames(tmp_path: Path) -> None:
+    bundle = PortableHFTBundle.load(_write_hft_bundle(tmp_path, "BTCUSDT", 1))
+    columns = bundle.feature_columns
+    values = np.random.default_rng(42).normal(size=(3, len(columns)))
+    values[1, 0] = np.nan
+    frame = pd.DataFrame(values, columns=columns)
+    expected = bundle.predict_proba_up(frame[columns[::-1]])
+    np.testing.assert_allclose(bundle.predict_proba_up_array(values), expected, atol=1e-14)
+    np.testing.assert_allclose(bundle.predict_proba_up_array(values[0]), expected[:1], atol=1e-14)
+    with pytest.raises(ValueError, match="shape"):
+        bundle.predict_proba_up_array(values[:, :-1])
