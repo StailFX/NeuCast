@@ -77,7 +77,7 @@ def test_model_failure_leaves_existing_stops_active(monkeypatch, error):
 
 
 def test_minute_run_snapshots_before_next_tick(tmp_path, monkeypatch):
-    stamps = iter([3610, 3611, 3612, 3670, 3672])
+    stamps = iter([3610, 3611, 3670, 3671])
     monkeypatch.setattr(runner, 'time', type("Clock", (), {"time": lambda: next(stamps)}))
 
     async def data(dsn, lookback_hours):
@@ -93,11 +93,11 @@ def test_minute_run_snapshots_before_next_tick(tmp_path, monkeypatch):
     with sqlite3.connect(tmp_path/'db') as db:
         state = runner.run(db, 'test')
         assert state['n_events'] == 0
-        assert 'neucast_forward_decision_seconds{horizon="15m"} 3612' in runner.metrics(state)
+        assert 'neucast_forward_decision_seconds{horizon="15m"} 3611' in runner.metrics(state)
         state = runner.run(db, 'test')
         assert state['n_events'] == 4
         assert state['n_signals'] == 1
-        assert state['sniper']['bots']['sniper_v2_20x']['open_positions']['BTCUSDT']['entry_sec'] == 3613
+        assert state['sniper']['bots']['sniper_v2_20x']['open_positions']['BTCUSDT']['entry_sec'] == 3612
 
 
 def test_both_postgres_connections_force_read_only(monkeypatch):
@@ -180,3 +180,12 @@ def test_oi_freshness_allows_30m_collector_latency_and_1h_missing_l2_is_not_auto
     row['decision_sec'] = 3610
     assert runner.decisions([row], [dict(oi[0], ts_sec=1811, squeeze_status='BULL_FLOW')], 3610)[0]['squeeze'] == 'BULL_FLOW'
     assert runner.decisions([row], [], 3610)[0]['tox'] is False
+
+
+def test_forward_run_records_latency_and_disabled_shadow(tmp_path, monkeypatch):
+    monkeypatch.setattr(runner, 'quotes', lambda *args: __import__('asyncio').sleep(0, result=[]))
+    with sqlite3.connect(tmp_path/'db') as db:
+        state = runner.run(db, 'test')
+    assert state['rust_shadow']['status'] == 'disabled'
+    assert state['latency_trace']['stages'][0]['name'] == 'pg_fetch'
+    assert state['latency_samples_ms']

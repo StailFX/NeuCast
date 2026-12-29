@@ -8,6 +8,8 @@ import math
 import os
 import sqlite3
 import time
+import time as _clock
+from datetime import datetime, timezone
 from pathlib import Path
 
 import asyncpg
@@ -15,6 +17,8 @@ import asyncpg
 from app.highfreq import multi_horizon_arena as arena
 from app.highfreq.forward_hft import SYMBOLS, step_hft
 from app.highfreq.sniper_v2 import step_sniper
+from app.highfreq.latency_trace import LatencyTrace
+from app.highfreq.rust_shadow import run_shadow
 
 LOG = logging.getLogger(__name__)
 SCHEMA = 'neucast.forward.v2'
@@ -132,6 +136,23 @@ def encode(row):
     return json.dumps(row, allow_nan=False, separators=(',', ':'))
 
 
+def _mono_ns():
+    return _clock.monotonic_ns()
+
+
+def _wall_utc():
+    return datetime.now(timezone.utc).isoformat(timespec="microseconds").replace("+00:00", "Z")
+
+
+def _save_trace(state, trace):
+    state["latency_trace"] = trace.to_dict()
+    samples = state.setdefault("latency_samples_ms", {})
+    for key, value in trace.durations().items():
+        if value is not None:
+            samples.setdefault(key, []).append(round(value / 1_000_000, 6))
+            samples[key] = samples[key][-300:]
+
+
 def advance(db, state, ticks, signals, now):
     """Single transaction for pending decisions, fills and both accounts."""
     _check(state)
@@ -150,6 +171,7 @@ def advance(db, state, ticks, signals, now):
         for row in new:
             state.setdefault('decisions', {})[row['horizon']] = row['decision_sec']
     db.execute('INSERT OR REPLACE INTO snapshot VALUES(1, ?)', (encode(state),))
+    return events
 
 
 def metrics(state):
@@ -159,6 +181,13 @@ def metrics(state):
         lines.append(f'neucast_forward_decision_sec{{horizon="{hz}"}} {sec}')
     for sym, quote in state['hft']['quotes'].items():
         lines.append(f'neucast_forward_quote_sec{{symbol="{sym}"}} {quote["ts_sec"]}')
+    for stage, samples in state.get("latency_samples_ms", {}).items():
+        if samples:
+            lines.append(f'neucast_forward_latency_ms{{stage="{stage}"}} {samples[-1]}')
+    shadow = state.get("rust_shadow", {})
+    if shadow:
+        lines.append(f'neucast_forward_rust_shadow_mismatch{{status="{shadow.get("status", "unknown")}"}} {shadow.get("mismatch_count", 0)}')
+        lines.append(f'neucast_forward_rust_shadow_latency_ms {shadow.get("latency_ms", 0.0)}')
     for variant in ('books', 'gated'):
         for hz, b in state['hft'][variant].items():
             labels = f'bot="{variant}_{hz}"'
@@ -212,38 +241,60 @@ _HELP = {
     'n_liquidations': 'Simulated isolated liquidations.',
     'max_dd_pct': 'Worst marked drawdown in percent.',
     'rejected': 'Rejected Sniper signals by reason.',
+    'latency_ms': 'Latest stage-to-stage latency in milliseconds.',
+    'rust_shadow_mismatch': 'Rust replay shadow event mismatches.',
+    'rust_shadow_latency_ms': 'Rust replay shadow subprocess latency in milliseconds.',
 }
 
 
 
 def run(db, dsn):
     state = load(db)
+    trace = LatencyTrace()
     now = int(time.time())
     cutoff = now - 5
     since = max(state.get('cursor', now - 90) - 5, now - 3600)
+    trace.mark('pg_fetch', _mono_ns(), _wall_utc())
     ticks = asyncio.run(quotes(dsn, since, cutoff))
+    trace.mark('quote_fetch', _mono_ns(), _wall_utc())
     flag_stale_marks(state, ticks)
+    python_events = []
     with db:
         if ticks:
             state['cursor'] = ticks[-1]['ts_sec']
-        advance(db, state, ticks, [], now)
+        python_events.extend(advance(db, state, ticks, [], now))
     if any(now - state['hft']['quotes'].get(s, {}).get('ts_sec', 0) > 15 for s in SYMBOLS):
         LOG.warning('Skipping entries due to stale USDM input')
+        state['rust_shadow'] = run_shadow([], [])
+        _save_trace(state, trace)
+        with db:
+            advance(db, state, [], [], now)
         return state
-    # Preserve the just-committed position updates even if inference fails.
     slow = now % 900 < 45
     lookback = 25 if slow else (9 if now % 300 < 45 else 3)
     df, _, radar, stamp = asyncio.run(arena._fetch_intraday_pg_inputs(dsn, lookback_hours=lookback))
-    # Persist the short horizons before calling any public REST endpoint.
+    trace.mark('feature_build', _mono_ns(), _wall_utc())
+    decision_sec = int(time.time())
     for horizons in ([(1, 5), (15,)] if slow else [(1, 5)]):
         hourly = horizons == (15,) and now % 3600 < 45
         rows = forecasts(state['hft'], df, radar, stamp, hourly, horizons)
-        decision_sec = int(time.time())
+        if 'model_infer' not in trace.stages:
+            trace.mark('model_infer', _mono_ns(), _wall_utc())
         signals = decisions(rows, radar, decision_sec)
         if not signals:
             LOG.warning('No timely decisions for %s', horizons)
         with db:
-            advance(db, state, [], signals, decision_sec)
+            python_events.extend(advance(db, state, [], signals, decision_sec))
+    trace.mark('decision_persist', _mono_ns(), _wall_utc())
+    trace.mark('python_replay', _mono_ns(), _wall_utc())
+    source_events = [e for e in python_events if e.get('event') == 'HFT_FILL' and e.get('variant') == 'books']
+    shadow_quotes = [dict(symbol=e['symbol'], ts_sec=e['fill_sec'], microprice=e['fill_price'],
+                          spread_bps=e['spread_bps'], weight=e['new_weight']) for e in source_events]
+    state['rust_shadow'] = run_shadow(shadow_quotes, source_events)
+    trace.mark('rust_replay', _mono_ns(), _wall_utc())
+    _save_trace(state, trace)
+    with db:
+        advance(db, state, [], [], decision_sec)
     return state
 
 

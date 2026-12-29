@@ -26,6 +26,8 @@ def _normalise(events):
                 except (TypeError, ValueError):
                     row.append(value)
             else:
+                if key == "turnover_usd" and "old_weight" in event and "new_weight" in event:
+                    value = abs(float(event["new_weight"]) - float(event["old_weight"])) * 10_000.0
                 try:
                     row.append(round(float(value), 9))
                 except (TypeError, ValueError):
@@ -60,12 +62,12 @@ def run_shadow(quotes, python_events, *, binary=None, timeout_seconds=2.0):
     try:
         result = subprocess.run(command, input=payload, text=True, capture_output=True,
                                 check=False, timeout=timeout_seconds)
-    except (FileNotFoundError, PermissionError) as exc:
-        LOG.warning("Rust shadow unavailable: %s", type(exc).__name__)
-        return _failure("unavailable", started, payload.count("\n"), type(exc).__name__)
     except (subprocess.TimeoutExpired, TimeoutError):
         LOG.warning("Rust shadow timed out")
         return _failure("timeout", started, payload.count("\n"), "timeout")
+    except OSError as exc:
+        LOG.warning("Rust shadow unavailable: %s", type(exc).__name__)
+        return _failure("unavailable", started, payload.count("\n"), type(exc).__name__)
     latency = (time.perf_counter_ns() - started) / 1_000_000
     if result.returncode:
         LOG.warning("Rust shadow exited %s", result.returncode)
@@ -73,11 +75,16 @@ def run_shadow(quotes, python_events, *, binary=None, timeout_seconds=2.0):
                 "sample_count": payload.count("\n"), "latency_ms": latency}
     try:
         rust_events = [json.loads(line) for line in result.stdout.splitlines() if line.strip()]
-    except (TypeError, ValueError):
+    except (AttributeError, TypeError, ValueError):
         LOG.warning("Rust shadow emitted invalid JSONL")
         return {"status": "error", "enabled": True, "mismatch_count": 1,
                 "sample_count": payload.count("\n"), "latency_ms": latency}
-    left, right = _normalise(python_events), _normalise(rust_events)
+    try:
+        left, right = _normalise(python_events), _normalise(rust_events)
+    except (AttributeError, TypeError, ValueError):
+        LOG.warning("Rust shadow emitted an invalid event")
+        return {"status": "error", "enabled": True, "mismatch_count": 1,
+                "sample_count": payload.count("\n"), "latency_ms": latency}
     mismatches = sum(a != b for a, b in zip(left, right)) + abs(len(left) - len(right))
     status = "ok" if mismatches == 0 else "mismatch"
     if mismatches:

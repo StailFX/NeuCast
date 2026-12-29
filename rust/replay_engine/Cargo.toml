@@ -3,6 +3,7 @@ name = "replay-engine"
 version = "0.1.0"
 edition = "2021"
 publish = false
+autolib = false
 
 [[bin]]
 name = "replay-engine"

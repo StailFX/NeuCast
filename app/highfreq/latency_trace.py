@@ -5,8 +5,8 @@ from datetime import datetime, timezone
 import json
 import math
 
-STAGES = ("pg_fetch", "feature_build", "model_infer", "decision_persist",
-          "quote_fetch", "rust_replay", "python_replay", "metrics_write")
+STAGES = ("pg_fetch", "quote_fetch", "feature_build", "model_infer",
+          "decision_persist", "python_replay", "rust_replay", "metrics_write")
 _ORDER = {name: index for index, name in enumerate(STAGES)}
 
 

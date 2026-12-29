@@ -73,7 +73,8 @@ def _fill(book, s, tick, variant):
     return {
         "event": "HFT_FILL", "variant": variant, "symbol": symbol, "horizon": s["horizon"],
         "close_sec": s["close_sec"], "decision_sec": s["decision_sec"],
-        "fill_sec": tick["ts_sec"], "fill_price": price, "weight": target,
+        "fill_sec": tick["ts_sec"], "ts_sec": tick["ts_sec"], "fill_price": price,
+        "old_weight": old, "new_weight": target, "weight": target,
         "delta_units": delta, "turnover_usd": turnover, "spread_bps": spread,
     }
 

@@ -60,3 +60,13 @@ def test_timeout_is_nonfatal_and_does_not_mutate_inputs(monkeypatch):
     assert report["status"] == "timeout"
     assert quotes == [quote()]
     assert expected == [event()]
+
+
+def test_invalid_rust_output_is_nonfatal(monkeypatch):
+    monkeypatch.setenv("NEUCAST_RUST_SHADOW", "1")
+    monkeypatch.setattr(rust_shadow.subprocess, "run", lambda *a, **k: type(
+        "Completed", (), {"returncode": 0, "stdout": "42\n", "stderr": ""}
+    )())
+    report = rust_shadow.run_shadow([quote()], [event()])
+    assert report["status"] == "error"
+    assert report["mismatch_count"] == 1
