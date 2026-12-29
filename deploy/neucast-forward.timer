@@ -1,0 +1,11 @@
+[Unit]
+Description=NeuCast independent SIM-ONLY minute clock
+
+[Timer]
+OnCalendar=*-*-* *:*:08 UTC
+AccuracySec=1s
+Persistent=false
+Unit=neucast-forward.service
+
+[Install]
+WantedBy=timers.target
