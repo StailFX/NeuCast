@@ -89,7 +89,9 @@ impl Target {
             let taken = (delta.abs() - available.value()).min(qty);
             cost.add(taken * price);
             available.add(qty);
-            if available.value() >= delta.abs() {
+            // Decimal quantities such as 0.7 + 0.1 may sum one ULP below
+            // 0.8 even with compensation. Bound the allowance by target size.
+            if delta.abs() - available.value() <= delta.abs() * (2.0 * f64::EPSILON) {
                 let turnover = cost.value();
                 let vwap = turnover / delta.abs();
                 if !vwap.is_finite() || vwap <= 0.0 {

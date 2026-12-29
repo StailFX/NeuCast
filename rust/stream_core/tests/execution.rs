@@ -47,6 +47,24 @@ fn fractional_depth_handles_exact_capacity_and_true_shortage() {
 }
 
 #[test]
+fn sub_ulp_decimal_residual_is_not_a_shortage() {
+    for sign in [1.0, -1.0] {
+        let mut sim = Execution::default();
+        let mut order = target();
+        order["weight"] = json!(0.3 * sign);
+        sim.submit(&order, DECISION);
+        let mut book = depth();
+        book["data"]["b"] = json!([["3749", "0.7"], ["3748", "0.1"]]);
+        book["data"]["a"] = json!([["3751", "0.7"], ["3752", "0.1"]]);
+        let events = sim.depth(&book, RECV, RECV);
+        assert_eq!(events[0]["status"], "filled");
+        assert!(
+            (events[0]["fill_price"].as_f64().unwrap() - (3750.0 + sign * 1.125)).abs() < 1e-10
+        );
+    }
+}
+
+#[test]
 fn last_level_with_excess_liquidity_finishes_the_sweep() {
     let mut sim = Execution::default();
     let mut order = target();
