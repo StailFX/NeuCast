@@ -535,7 +535,8 @@ def step_hft_horizons(
         if forward and cutoff % step_sec >= 45:
             continue
         bars_map = aggregate_seconds_to_closed_bars(
-            df_sec, bar_minutes=bm, max_closed_ts_sec=cutoff - int(forward),
+            df_sec[df_sec.ts_sec >= cutoff - cutoff % step_sec - {1: 2, 5: 6, 15: 16}[bm] * 3600]
+            if forward else df_sec, bar_minutes=bm, max_closed_ts_sec=cutoff - int(forward),
         )
         if forward:
             last = cutoff - cutoff % step_sec - step_sec

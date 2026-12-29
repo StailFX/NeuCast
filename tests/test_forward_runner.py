@@ -74,3 +74,27 @@ def test_model_failure_leaves_existing_stops_active(monkeypatch, error):
         raise error
     monkeypatch.setattr(runner.arena,'step_hft_horizons',fail)
     assert runner.forecasts({}, None, [], 3610, hourly=False) == []
+
+
+def test_minute_run_snapshots_before_next_tick(tmp_path, monkeypatch):
+    stamps = iter([3610, 3612, 3670, 3672])
+    monkeypatch.setattr(runner, 'time', type("Clock", (), {"time": lambda: next(stamps)}))
+
+    async def data(dsn, lookback_hours):
+        return None, {}, oi, 3610
+
+    async def quotes(dsn, since, cutoff):
+        return [dict(tick(t), symbol=sym) for t in range(3605, 3666)
+                for sym in sorted(runner.SYMBOLS) if since <= t <= cutoff]
+
+    monkeypatch.setattr(runner.arena, '_fetch_intraday_pg_inputs', data)
+    monkeypatch.setattr(runner, 'quotes', quotes)
+    monkeypatch.setattr(runner, 'forecasts', lambda *args: [signal()])
+    with sqlite3.connect(tmp_path/'db') as db:
+        state = runner.run(db, 'test')
+        assert state['n_events'] == 0
+        assert 'neucast_forward_decision_sec{horizon="15m"} 3612' in runner.metrics(state)
+        state = runner.run(db, 'test')
+        assert state['n_events'] == 4
+        assert state['n_signals'] == 1
+        assert state['sniper']['bots']['sniper_v2_20x']['open_positions']['BTCUSDT']['entry_sec'] == 3613

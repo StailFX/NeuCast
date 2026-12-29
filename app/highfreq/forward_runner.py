@@ -125,12 +125,16 @@ def advance(db, state, ticks, signals, now):
     state['updated_sec'] = now
     if new:
         state['last_decision_sec'] = now
+        for row in new:
+            state.setdefault('decisions', {})[row['horizon']] = row['decision_sec']
     db.execute('INSERT OR REPLACE INTO snapshot VALUES(1, ?)', (encode(state),))
 
 
 def metrics(state):
     lines = [f'neucast_forward_{key} {state.get(key, 0)}'
              for key in ('updated_sec', 'last_decision_sec', 'n_signals', 'n_events')]
+    for hz, sec in state.get('decisions', {}).items():
+        lines.append(f'neucast_forward_decision_sec{{horizon="{hz}"}} {sec}')
     for sym, quote in state['hft']['quotes'].items():
         lines.append(f'neucast_forward_quote_sec{{symbol="{sym}"}} {quote["ts_sec"]}')
     for variant in ('books', 'gated'):
@@ -138,6 +142,8 @@ def metrics(state):
             labels = f'bot="{variant}_{hz}"'
             for tier, eq in b['equity_usd'].items():
                 lines.append(f'neucast_forward_equity_usd{{{labels},tier="{tier}"}} {eq:.6f}')
+            if b['last_lag_sec'] is not None:
+                lines.append(f'neucast_forward_last_lag_sec{{{labels}}} {b["last_lag_sec"]}')
             for field in ('n_fills', 'n_blocked', 'n_expired', 'turnover_usd', 'gross_pnl_usd',
                           'spread_usd', 'slippage_usd', 'funding_usd'):
                 lines.append(f'neucast_forward_{field}{{{labels}}} {b[field]}')
@@ -166,7 +172,7 @@ def run(db, dsn):
         return state
     # Preserve the just-committed position updates even if inference fails.
     hourly = now % 3600 < 45
-    lookback = 14 if now % 900 < 45 else (4 if now % 300 < 45 else 2)
+    lookback = 17 if now % 900 < 45 else (7 if now % 300 < 45 else 3)
     df, _, radar, stamp = asyncio.run(arena._fetch_intraday_pg_inputs(dsn, lookback_hours=lookback))
     rows = forecasts(state['hft'], df, radar, stamp, hourly)
     decision_sec = int(time.time())
