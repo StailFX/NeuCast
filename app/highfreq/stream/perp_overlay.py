@@ -20,7 +20,7 @@ _KLINE_COLS = ["open_sec", "open", "high", "low", "close", "vol", "qvol", "n_tra
 
 async def _fetch_symbol(
     sym: str, interval: str, k_lim: int, f_lim: int, cutoff_ms: int, getter: Callable[[str], Any], sem: asyncio.Semaphore,
-) -> tuple[str, pd.DataFrame, list[tuple[int, float]]]:
+) -> tuple[str, list[list[float]], list[tuple[int, float]]]:
     async def _get(path_and_query: str) -> Any:
         async with sem:
             return await asyncio.to_thread(getter, f"{arena.FAPI_BASE}/fapi/v1/{path_and_query}")
@@ -37,29 +37,28 @@ async def _fetch_symbol(
         rows = [[int(x[0]) // 1000, float(x[1]), float(x[2]), float(x[3]), float(x[4]),
                  float(x[5]), float(x[7]), int(x[8]), float(x[9])]
                 for x in k_res if isinstance(x, list) and len(x) >= 10 and int(x[6]) <= cutoff_ms]
-        k_df = (pd.DataFrame(rows, columns=_KLINE_COLS).drop_duplicates("open_sec").sort_values("open_sec").reset_index(drop=True)
-                if rows else pd.DataFrame(columns=_KLINE_COLS))
+        rows.sort(key=lambda row: row[0])
     except Exception as exc:
         LOG.warning("USDM %s klines unavailable for %s: %s", interval, sym, exc)
-        return sym, pd.DataFrame(columns=_KLINE_COLS), []
+        return sym, [], []
     f_rows: list[tuple[int, float]] = []
     if isinstance(f_res, list):
         with contextlib.suppress(Exception):
             f_rows = [(int(r["fundingTime"]), float(r["fundingRate"])) for r in f_res
                       if isinstance(r, dict) and int(r.get("fundingTime", 0)) <= cutoff_ms]
-    return sym, k_df, f_rows
+    return sym, rows, f_rows
 
 
 async def _fetch_all_with_retry(
     symbols: tuple[str, ...], interval: str, k_lim: int, f_lim: int, last_open_sec: int, cutoff_ms: int,
     http_get_json: Callable[[str], Any] | None, retries: int, delay_sec: float,
-) -> dict[str, tuple[pd.DataFrame, list[tuple[int, float]]]]:
+) -> dict[str, tuple[list[list[float]], list[tuple[int, float]]]]:
     getter = http_get_json or (lambda url: arena._default_http_get_json(url, timeout=4.0))
     sem, out, pending, total = asyncio.Semaphore(8), {}, list(symbols), max(0, int(retries)) + 1
     for attempt in range(total):
-        for sym, k_df, f_rows in await asyncio.gather(*(_fetch_symbol(s, interval, k_lim, f_lim, cutoff_ms, getter, sem) for s in pending)):
-            out[sym] = (k_df, f_rows)
-        if not (pending := [s for s in pending if out[s][0].empty or int(out[s][0]["open_sec"].iloc[-1]) != last_open_sec]) or attempt + 1 >= total:
+        for sym, rows, f_rows in await asyncio.gather(*(_fetch_symbol(s, interval, k_lim, f_lim, cutoff_ms, getter, sem) for s in pending)):
+            out[sym] = (rows, f_rows)
+        if not (pending := [s for s in pending if not out[s][0] or out[s][0][-1][0] != last_open_sec]) or attempt + 1 >= total:
             break
         await asyncio.sleep(delay_sec)
     return out
@@ -74,9 +73,13 @@ async def fetch_15m_perp_overlay(
         return None
     last_open_sec, cutoff_ms = int(close_sec) - 900, int(close_sec) * 1000
     raw = await _fetch_all_with_retry(MAJORS, "15m", 120, 16, last_open_sec, cutoff_ms, http_get_json, retries, retry_delay_sec)
+    return await asyncio.to_thread(_evaluate_15m, bundles, bars_15m, raw, last_open_sec)
+
+
+def _evaluate_15m(bundles, bars_15m, raw, last_open_sec):
     perp_frames = {
         sym: attach_funding_and_spot_to_perp_bars(
-            raw[sym][0], bar_seconds=900, funding_rows=raw[sym][1],
+            pd.DataFrame(raw[sym][0], columns=_KLINE_COLS), bar_seconds=900, funding_rows=raw[sym][1],
             spot_rows=[[int(b["bucket_sec"]), float(b["microprice_close"])] for b in bars_15m[sym]],
         ) for sym in MAJORS
     }
@@ -98,9 +101,13 @@ async def fetch_1h_perp_signals(
         return []
     last_open_sec, cutoff_ms = int(close_sec) - 3600, int(close_sec) * 1000
     raw = await _fetch_all_with_retry(tuple(symbols), "1h", 168, 24, last_open_sec, cutoff_ms, http_get_json, retries, retry_delay_sec)
+    return await asyncio.to_thread(_evaluate_1h, bundle, symbols, raw, close_sec, last_open_sec)
+
+
+def _evaluate_1h(bundle, symbols, raw, close_sec, last_open_sec):
     if any(len(raw[sym][0]) < 80 for sym in symbols):
         return []
-    perp_frames = {sym: attach_funding_and_spot_to_perp_bars(raw[sym][0], bar_seconds=3600, funding_rows=raw[sym][1]) for sym in symbols}
+    perp_frames = {sym: attach_funding_and_spot_to_perp_bars(pd.DataFrame(raw[sym][0], columns=_KLINE_COLS), bar_seconds=3600, funding_rows=raw[sym][1]) for sym in symbols}
     secs = sorted(set.intersection(*(set(d["open_sec"].astype("int64").tolist()) for d in perp_frames.values())))
     if len(secs) < 80 or secs[-1] != last_open_sec or any(not arena._valid_forward_frame(d, 3600, last_open_sec) for d in perp_frames.values()):
         return []

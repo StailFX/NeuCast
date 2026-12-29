@@ -119,3 +119,46 @@ def test_evaluation_timer_excludes_slow_overlay_and_separates_legacy(tmp_path, m
         assert 'neucast_stream_feature_seconds{horizon="15m"} 3.21e-05\n' in metrics
     finally:
         daemon.db.close()
+
+
+@pytest.mark.parametrize("seconds", [900, 3600])
+def test_perp_pandas_runs_off_stream_loop(tmp_path, monkeypatch, seconds):
+    import threading
+    from urllib.parse import parse_qs, urlsplit
+
+    import pandas as pd
+
+    from app.highfreq.stream.bundle_cache import MAJORS, BundleCache
+    from app.highfreq.stream.perp_overlay import fetch_1h_perp_signals, fetch_15m_perp_overlay
+    from tests.test_stream_bundle_cache import _build_mock_klines_and_funding, _write_perp_bundle
+
+    close = 1_700_096_400
+    klines, funding = _build_mock_klines_and_funding(
+        MAJORS, close_sec=close, bar_seconds=seconds, n_closed=90, n_funding=8)
+    cache = BundleCache(tmp_path, tmp_path)
+    slots = [f"{s}_PERP_15m" for s in MAJORS] if seconds == 900 else ["PERP_15P_1h"]
+    for slot in slots:
+        _write_perp_bundle(tmp_path, slot, bar_seconds=seconds, symbols=list(MAJORS))
+    cache.preload()
+
+    def getter(url):
+        parts = urlsplit(url)
+        sym = parse_qs(parts.query)["symbol"][0]
+        return (klines if parts.path.endswith("/klines") else funding)[sym]
+
+    loop_thread = threading.get_ident()
+    calls = set()
+    original = pd.DataFrame.__init__
+
+    def observe(*args, **kwargs):
+        calls.add(threading.get_ident())
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(pd.DataFrame, "__init__", observe)
+    if seconds == 900:
+        spot = {s: [dict(bucket_sec=int(k[0])//1000, microprice_close=float(k[4]))
+                    for k in klines[s][:-1]] for s in MAJORS}
+        assert asyncio.run(fetch_15m_perp_overlay(cache, spot, close, http_get_json=getter))
+    else:
+        assert asyncio.run(fetch_1h_perp_signals(cache, close, symbols=MAJORS, http_get_json=getter))
+    assert calls and loop_thread not in calls
