@@ -3,6 +3,7 @@
 import json
 import math
 import sqlite3
+import time
 from pathlib import Path
 
 from app.highfreq import forward_runner
@@ -22,9 +23,10 @@ def _check(state: dict) -> None:
     if not isinstance(state, dict) or state.get("schema") != SCHEMA or state.get("is_paper_only") is not True:
         raise ValueError("Refusing incompatible forward stream v3 state")
 
-def _persist(db: sqlite3.Connection, state: dict, events: list[dict]) -> None:
+def _persist(db: sqlite3.Connection, state: dict, events: list[dict], *, observed_ms: int | None = None) -> None:
     if events:
-        db.executemany("INSERT INTO events(payload) VALUES (?)", [(forward_runner.encode(e),) for e in events])
+        rows = [(forward_runner.encode(dict(e, observed_ms=observed_ms) if observed_ms is not None and e.get("event") == "HFT_FILL" else e),) for e in events]
+        db.executemany("INSERT INTO events(payload) VALUES (?)", rows)
         state["n_events"] = int(state.get("n_events", 0)) + len(events)
     db.execute("INSERT OR REPLACE INTO snapshot VALUES(1, ?)", (forward_runner.encode(state),))
 
@@ -71,9 +73,10 @@ def record_decisions(db: sqlite3.Connection, state: dict, raw_rows: list[dict], 
     for s in signals:
         if s["horizon"] == "1h":
             s["tox"] = bool(tox_cache.get(f"{s['symbol']}:{int(s['close_sec'])}", False))
+    decision_ms = decision_wall_ms if type(decision_wall_ms) is int else round(float(decision_wall_ms), 3)
     infer_val = max(0.0, round(float(infer_ms), 3))
     with db:
-        new = [r for r in signals if db.execute("INSERT OR IGNORE INTO signals VALUES(?,?,?,?)", (r["symbol"], r["horizon"], r["close_sec"], forward_runner.encode(r))).rowcount]
+        new = [r for r in signals if db.execute("INSERT OR IGNORE INTO signals VALUES(?,?,?,?)", (r["symbol"], r["horizon"], r["close_sec"], forward_runner.encode(dict(r, decision_ms=decision_ms, infer_ms=infer_val)))).rowcount]
         for r in new:
             hz, lag = r["horizon"], max(0.0, round(float(decision_wall_ms) - int(r["close_sec"]) * 1000.0, 3))
             state.setdefault("decision_lag_ms", {})[hz] = (state.get("decision_lag_ms", {}).get(hz, []) + [lag])[-300:]
@@ -88,6 +91,7 @@ def record_decisions(db: sqlite3.Connection, state: dict, raw_rows: list[dict], 
 
 
 def record_quotes(db: sqlite3.Connection, state: dict, ticks: list[dict], *, now_sec: int, flush_snapshot: bool = False) -> list[dict]:
+    observed_ms = int(time.time() * 1000)
     _check(state)
     valid_ticks = [dict(t) for t in ticks if isinstance(t, dict) and _QUOTE_KEYS <= t.keys() and forward_runner.valid_quote(t, int(now_sec) + 5)]
     forward_runner.flag_stale_marks(state, valid_ticks)
@@ -106,5 +110,5 @@ def record_quotes(db: sqlite3.Connection, state: dict, ticks: list[dict], *, now
         state["cursor"] = valid_ticks[-1]["ts_sec"]
     if events or flush_snapshot:
         with db:
-            _persist(db, state, events)
+            _persist(db, state, events, observed_ms=observed_ms)
     return events
