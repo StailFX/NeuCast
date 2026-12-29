@@ -22,6 +22,31 @@ fn pending() -> Execution {
 }
 
 #[test]
+fn fractional_depth_handles_exact_capacity_and_true_shortage() {
+    for sign in [1.0, -1.0] {
+        for (first, second, expected) in [
+            ("0.3", "0.1", "filled"),
+            ("0.1", "0.3", "filled"),
+            ("0.3", "0.09999999999", "insufficient_depth"),
+        ] {
+            let mut sim = Execution::default();
+            let mut order = target();
+            order["weight"] = json!(0.3 * sign);
+            sim.submit(&order, DECISION);
+            let mut book = depth();
+            book["data"]["b"] = json!([["7499", first], ["7498", second]]);
+            book["data"]["a"] = json!([["7501", first], ["7502", second]]);
+            let events = sim.depth(&book, RECV, RECV);
+            assert_eq!(events[0]["status"], expected);
+            if expected == "filled" {
+                let expected_price = 7500.0 + sign * (if first == "0.3" { 1.25 } else { 1.75 });
+                assert!((events[0]["fill_price"].as_f64().unwrap() - expected_price).abs() < 1e-10);
+            }
+        }
+    }
+}
+
+#[test]
 fn first_eligible_frame_fills_exactly_once() {
     let mut sim = pending();
     let msg = depth();

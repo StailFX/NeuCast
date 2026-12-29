@@ -1,6 +1,6 @@
 //! SIM-only, independent hypothetical taker sweeps. Each horizon observes
 //! the same public depth, with no synthetic price improvement or queue model.
-use crate::types::{parse_num, Symbol};
+use crate::types::{parse_num, CompSum, Symbol};
 use serde_json::{json, Value};
 
 const TTL_MS: i64 = 1500;
@@ -81,13 +81,16 @@ impl Target {
             return self.finish("noop");
         }
         let side = if delta > 0.0 { &book.asks } else { &book.bids };
-        let mut remaining = delta.abs();
-        let mut turnover = 0.0;
+        // Compare cumulative depth with the target. Repeated subtraction
+        // can leave a positive residual even when the last level suffices.
+        let mut available = CompSum::default();
+        let mut cost = CompSum::default();
         for &(price, qty) in side {
-            let taken = remaining.min(qty);
-            turnover += taken * price;
-            remaining -= taken;
-            if remaining == 0.0 {
+            let taken = (delta.abs() - available.value()).min(qty);
+            cost.add(taken * price);
+            available.add(taken);
+            if available.value() >= delta.abs() {
+                let turnover = cost.value();
                 let vwap = turnover / delta.abs();
                 if !vwap.is_finite() || vwap <= 0.0 {
                     break;
