@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import json
 import logging
-from operator import itemgetter
 from pathlib import Path
 from typing import Any, Callable, TypeVar
 
@@ -14,6 +13,7 @@ from app.highfreq import multi_horizon_arena as arena
 from app.highfreq.feature_pipeline_hybrid import HYBRID_BASE_COLUMNS, _peer_columns, build_hybrid_microstructure_features
 from app.highfreq.portable_ml_bundle import PortableHFTBundle
 from app.highfreq.portable_perp_bundle import PortablePerpMLBundle
+from app.highfreq.stream.toxicity import live_toxicity
 
 LOG = logging.getLogger(__name__)
 MAJORS: tuple[str, ...] = ("BTCUSDT", "ETHUSDT", "BNBUSDT")
@@ -22,39 +22,6 @@ _WIRE_COLUMNS = {
     sym: HYBRID_BASE_COLUMNS + [col for peer in sorted(MAJORS) if peer != sym for col in _peer_columns(peer)]
     for sym in MAJORS
 }
-_TOX_INPUTS = itemgetter("ofi_sum", "spread_bps_mean", "microprice_high", "microprice_low", "microprice_close")
-
-
-def _live_toxicity(rows: list[dict[str, Any]], last: int, step: int) -> bool | None:
-    """Check Rust's ordered ring and evaluate the last causal toxicity flag."""
-    if not isinstance(rows, list) or len(rows) < 61:
-        return None
-    try:
-        for i, row in enumerate(reversed(rows[-61:])):
-            if (type(row["bucket_sec"]) is not int or row["bucket_sec"] != last - i * step
-                    or type(row["n_sec"]) is not int or row["n_sec"] < step * 0.8):
-                return None
-        data = np.asarray(list(map(_TOX_INPUTS, rows)))
-        if data.dtype.kind not in "iuf" or data.ndim != 2 or not np.isfinite(data).all():
-            return None
-    except (TypeError, KeyError, ValueError, OverflowError):
-        return None
-    ofi, spread, high, low, close = data.astype(float, copy=False).T
-    values = np.stack((np.abs(ofi), np.maximum(spread, 0.1), (high - low) / np.maximum(close, 1e-8) * 1e4))
-
-    # Match the 60-bar sample z-scores from bar 10 onward. Centering each
-    # window at its last value keeps constant inputs exactly zero.
-    padded = np.zeros((3, len(rows) + 59))
-    padded[:, 59:] = values
-    windows = np.lib.stride_tricks.sliding_window_view(padded, 60, axis=1)[:, 9:]
-    delta = windows[..., -1:] - windows
-    count = np.minimum(np.arange(10, len(rows) + 1), 60)
-    delta[:, :50, :] *= np.arange(60) >= (60 - count[:50, None])
-    mean = delta.sum(axis=-1) / count
-    variance = (np.square(delta).sum(axis=-1) - count * mean**2) / (count - 1)
-    tox = (mean / np.sqrt(np.maximum(variance, 1e-12))).sum(axis=0)
-    # The validated 61-bar tail always provides >=15 prior observations.
-    return bool(tox[-1] > np.quantile(tox[:-1], 0.82))
 
 
 def _model_input(symbol: str, vector: Any, columns: list[str]) -> np.ndarray | None:
@@ -138,7 +105,7 @@ class BundleCache:
         toxicity: dict[str, bool] = {}
         for sym in MAJORS:
             if live:
-                toxic = _live_toxicity(bars_raw[sym], last, step_sec)
+                toxic = live_toxicity(bars_raw[sym], last, step_sec)
                 if toxic is None:
                     return []
                 toxicity[sym] = toxic

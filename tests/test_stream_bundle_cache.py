@@ -856,3 +856,15 @@ def test_legacy_dataframe_keeps_catboost_thread_default(tmp_path, monkeypatch):
     bundle.predict_proba_up(frame)
     bundle.predict_proba_up_array(frame.to_numpy()[0])
     assert threads == [-1, 1]
+
+
+def test_toxicity_near_quantile_tie_matches_legacy():
+    from app.highfreq.stream.bundle_cache import _z_roll
+    from app.highfreq.stream.toxicity import live_toxicity
+
+    rows = [dict(bucket_sec=i*60, n_sec=60, ofi_sum=i*0.01, spread_bps_mean=0.25,
+                 microprice_high=100, microprice_low=100, microprice_close=100) for i in range(90)]
+    for n in range(61, 91):
+        z = _z_roll(pd.Series([r["ofi_sum"] for r in rows[:n]]))
+        z[:9] = np.nan
+        assert live_toxicity(rows[:n], (n-1)*60, 60) == bool(arena._tox_flags(z)[-1]), n
