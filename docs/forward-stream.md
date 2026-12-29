@@ -61,3 +61,53 @@ Their results remain prerequisites for the corresponding slow decisions.
 Run `pytest -q tests/test_stream_core_contract.py tests/test_stream_hotpath.py tests/test_stream_bundle_cache.py`
 with Cargo available to check Rust feature parity, prefix invariance and
 inference without pandas on the Spot vector path.
+
+## Native public feeds and depth execution (SIM only)
+
+The two experiments default to off. Build the binary and install the matching
+Python package together. Linux builds require the OpenSSL headers and
+`pkg-config`. Use `cargo build --release --locked` in `rust/stream_core`.
+
+- `NEUCAST_NATIVE_WS=1` selects Rust for public Spot and USDM WebSockets.
+  Two TLS readers timestamp completed frames before JSON parsing. A bounded
+  channel feeds one owner of the rings and execution state. Each socket
+  reconnects with backoff. The daemon keeps the public REST mark fallback.
+  Native mode disables the Python feed tasks and rejects stdin market frames.
+  The startup acknowledgement confirms thread launch. Check quote freshness
+  and new bar decisions separately to verify actual connectivity.
+- `NEUCAST_SIM_EXECUTION=1` adds an independent, initially flat depth
+  simulation for accepted 1m, 5m and 15m ungated targets. The existing V3
+  one-second books, gated variants, Sniper and SQLite accounting continue.
+  Only changed weights generate instructions. Each horizon has independent
+  liquidity and positions. There are no account credentials or exchange
+  order requests in the native client.
+
+After `go_live`, the daemon waits for `ready`, then negotiates
+`start_execution` / `sim_ready` and `start_feeds` / `native_ready` when
+enabled. An incompatible binary fails startup. For a separate trial, use
+unique `--root` and `--prom-out` paths outside the production state and
+collector. To roll back, remove both flags and restart the trial. Preserve
+the ledger. The secondary positions remain frozen while the trial is off.
+
+The first eligible USDM depth frame processed after a target must have an
+exchange event time and local receive time strictly after the decision.
+Require increasing update IDs, nondecreasing event times, valid ordered
+levels, an uncrossed book, synchronized clocks and age at most 500 ms.
+Expire targets at 1500 ms even during silence. A target equals weight times
+USD 10,000 divided by the best bid/ask midpoint. Sweep asks to buy or bids
+to sell the signed change in units. Compute VWAP across up to 20 levels.
+Insufficient depth rejects the entire change. Fees, network transit to the
+exchange, matching priority and market impact are outside this experiment.
+
+`sim_execution.jsonl` under the daemon root stores terminal results. On
+restart, only completed records restore positions. Unconfirmed targets are
+never replayed. A truncated final line is discarded. Stop the writer before
+moving the file. The journal uses an exclusive POSIX lock and fsync per row.
+
+The `neucast_stream_sim_` metrics include outcome counters and latest
+`close_to_quote_seconds`, `decision_to_quote_seconds` and
+`close_to_observed_seconds` per symbol and horizon. Observation is Python
+receipt before journal fsync. Compare timings by unique close and symbol.
+These measurements describe a hypothetical taker fill on public data.
+Run `pytest -q tests/test_stream_native.py tests/test_stream_native_contract.py tests/test_stream_execution.py`
+and `cargo test --locked --manifest-path rust/stream_core/Cargo.toml` for offline verification.
