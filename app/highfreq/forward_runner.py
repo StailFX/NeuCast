@@ -46,11 +46,26 @@ async def quotes(dsn, since, cutoff):
         await conn.close()
 
 
+def flag_stale_marks(state, ticks):
+    """The feed has no mark source timestamp. Flag frozen values over two REST cycles."""
+    observed = state.setdefault('marks', {})
+    for row in ticks:
+        sym, ts = row['symbol'], row['ts_sec']
+        prev = observed.get(sym)
+        if prev and ts <= prev['ts']:
+            continue
+        value = [row['mark_price'], row['funding_rate'], row['next_funding_ms']]
+        since = prev['since'] if prev and prev['value'] == value else ts
+        observed[sym] = dict(ts=ts, since=since, value=value)
+        row['stale_mark'] = ts - since > 65
+
+
 def decisions(rows, radar, now):
     """Freeze time after inference, without reading any post-decision fills."""
     oi = {r['symbol']: r['squeeze_status'] for r in radar
           if 0 <= now - r['ts_sec'] <= 1200
-          and r['squeeze_status'] in ('NORMAL', 'SHORT_SQUEEZE_RISK', 'LONG_SQUEEZE_RISK')}
+          and r['squeeze_status'] in ('NORMAL', 'SHORT_SQUEEZE_RISK', 'LONG_SQUEEZE_RISK',
+                                      'BULL_FLOW', 'BEAR_FLOW', 'OI_SURGE')}
     tox = {(r['symbol'], r['close_sec']): r['tox'] for r in rows if r['horizon'] == '15m'}
     output = []
     for r in rows:
@@ -66,22 +81,28 @@ def decisions(rows, radar, now):
     return output
 
 
-def forecasts(hft, df, radar, now, hourly):
+def forecasts(hft, df, radar, now, hourly, horizons=(1, 5, 15)):
     radar = [r for r in radar if 0 <= now - r['ts_sec'] <= 1200]
-    books = {hz: {'positions': b['positions']} for hz, b in hft.get('books', {}).items()}
+    books = {hz: {'positions': b['positions'], 'gated_positions': hft['gated'][hz]['positions']}
+             for hz, b in hft.get('books', {}).items()}
+
+    def public_data(url):
+        return arena._default_http_get_json(url, timeout=3.0)
+
     books['1h'] = {'last_bar_key': None}
     out = []
     # In forward mode the Arena functions only emit predictions. No control
     # state, historical simulated prices or forecast files are read or written.
     try:
         arena.step_hft_horizons({'books': books}, ROOT, df, oi_radar=radar,
-                                now_sec=now, forward_signals=out)
+                                now_sec=now, forward_signals=out, horizons=horizons,
+                                http_get_json=public_data)
     except Exception as exc:
         LOG.warning('HFT forecast unavailable (%s)', type(exc).__name__)
     if hourly:
         try:
             arena.step_1h_crypto_swing({'books': books}, ROOT, oi_radar=radar,
-                                       forward_signals=out)
+                                       forward_signals=out, http_get_json=public_data)
         except Exception as exc:
             LOG.warning('Hourly forecast unavailable (%s)', type(exc).__name__)
     return out
@@ -201,6 +222,7 @@ def run(db, dsn):
     cutoff = now - 5
     since = max(state.get('cursor', now - 90) - 5, now - 3600)
     ticks = asyncio.run(quotes(dsn, since, cutoff))
+    flag_stale_marks(state, ticks)
     with db:
         if ticks:
             state['cursor'] = ticks[-1]['ts_sec']
@@ -209,16 +231,19 @@ def run(db, dsn):
         LOG.warning('Skipping entries due to stale USDM input')
         return state
     # Preserve the just-committed position updates even if inference fails.
-    hourly = now % 3600 < 45
-    lookback = 17 if now % 900 < 45 else (7 if now % 300 < 45 else 3)
+    slow = now % 900 < 45
+    lookback = 25 if slow else (9 if now % 300 < 45 else 3)
     df, _, radar, stamp = asyncio.run(arena._fetch_intraday_pg_inputs(dsn, lookback_hours=lookback))
-    rows = forecasts(state['hft'], df, radar, stamp, hourly)
-    decision_sec = int(time.time())
-    signals = decisions(rows, radar, decision_sec)
-    if not signals:
-        LOG.warning('No timely decisions')
-    with db:
-        advance(db, state, [], signals, decision_sec)
+    # Persist the short horizons before calling any public REST endpoint.
+    for horizons in ([(1, 5), (15,)] if slow else [(1, 5)]):
+        hourly = horizons == (15,) and now % 3600 < 45
+        rows = forecasts(state['hft'], df, radar, stamp, hourly, horizons)
+        decision_sec = int(time.time())
+        signals = decisions(rows, radar, decision_sec)
+        if not signals:
+            LOG.warning('No timely decisions for %s', horizons)
+        with db:
+            advance(db, state, [], signals, decision_sec)
     return state
 
 
@@ -237,7 +262,11 @@ def main():
             db.close()
         if args.prom_out:
             temp = args.prom_out.with_suffix('.tmp')
-            temp.write_text(metrics(state))
+            with temp.open('w') as stream:
+                stream.write(metrics(state))
+                stream.flush()
+                os.fsync(stream.fileno())
+            temp.chmod(0o644)
             temp.replace(args.prom_out)
         print('SIM-ONLY', state['updated_sec'], 'signals', state['n_signals'], 'events', state['n_events'])
 

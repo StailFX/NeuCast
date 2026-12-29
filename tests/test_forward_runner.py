@@ -77,7 +77,7 @@ def test_model_failure_leaves_existing_stops_active(monkeypatch, error):
 
 
 def test_minute_run_snapshots_before_next_tick(tmp_path, monkeypatch):
-    stamps = iter([3610, 3612, 3670, 3672])
+    stamps = iter([3610, 3611, 3612, 3670, 3672])
     monkeypatch.setattr(runner, 'time', type("Clock", (), {"time": lambda: next(stamps)}))
 
     async def data(dsn, lookback_hours):
@@ -89,7 +89,7 @@ def test_minute_run_snapshots_before_next_tick(tmp_path, monkeypatch):
 
     monkeypatch.setattr(runner.arena, '_fetch_intraday_pg_inputs', data)
     monkeypatch.setattr(runner, 'quotes', quotes)
-    monkeypatch.setattr(runner, 'forecasts', lambda *args: [signal()])
+    monkeypatch.setattr(runner, 'forecasts', lambda *args: [signal()] if args[-1] == (15,) else [])
     with sqlite3.connect(tmp_path/'db') as db:
         state = runner.run(db, 'test')
         assert state['n_events'] == 0
@@ -134,3 +134,42 @@ def test_metrics_document_all_exposed_units(tmp_path):
                 name = line.split()[0].split('{')[0]
                 assert not name.endswith('_sec')
                 assert any(x.startswith('# HELP ' + name + ' ') for x in lines)
+
+
+@pytest.mark.parametrize('status', ['OI_SURGE','BULL_FLOW','BEAR_FLOW'])
+def test_all_valid_oi_labels_survive(status):
+    assert runner.decisions([signal()], [dict(oi[0], squeeze_status=status)], 3610)[0]['squeeze'] == status
+
+
+def test_repeated_mark_guard_is_persistent_and_recovers():
+    state = {}
+    runner.flag_stale_marks(state, [tick(3600)])
+    later = [tick(3670), dict(tick(3671), mark_price=50001)]
+    runner.flag_stale_marks(state, later)
+    assert later[0]['stale_mark']
+    assert not later[1]['stale_mark']
+
+
+def test_fast_decisions_durable_on_slow_failure(monkeypatch, tmp_path):
+    stamps = iter([3610, 3612])
+    monkeypatch.setattr(runner, 'time', type("Clock", (), {"time": lambda: next(stamps)}))
+
+    async def data(dsn, lookback_hours):
+        return None, {}, oi, 3610
+
+    async def quotes(dsn, since, cutoff):
+        return [dict(tick(3604), symbol=sym) for sym in sorted(runner.SYMBOLS)]
+
+    monkeypatch.setattr(runner.arena, '_fetch_intraday_pg_inputs', data)
+    monkeypatch.setattr(runner, 'quotes', quotes)
+    def predict(hft, df, radar, now, hourly, horizons):
+        if horizons == (1, 5):
+            return [signal('1m')]
+        raise TimeoutError
+
+    monkeypatch.setattr(runner, 'forecasts', predict)
+    with sqlite3.connect(tmp_path/'db') as db:
+        with pytest.raises(TimeoutError):
+            runner.run(db, 'test')
+    with sqlite3.connect(tmp_path/'db') as db:
+        assert runner.load(db)['decisions']['1m'] == 3612
