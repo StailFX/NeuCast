@@ -45,7 +45,15 @@ class StreamingDaemon:
             overlay = None
             if event.get("horizon") == "15m":
                 overlay = await fetch_15m_perp_overlay(self.cache, event.get("bars", {}), int(event["close_sec"]))
+            evaluate_start = time.perf_counter_ns()
             rows = self.cache.evaluate_hft_bar_close(event, self.state["hft"], self.oi_radar, perp_15m_data=overlay)
+            elapsed = time.perf_counter_ns() - evaluate_start
+            if rows:
+                hz = rows[0]["horizon"]
+                path = "rust" if "features" in event else "legacy"
+                self.state.setdefault("evaluation_ns", {}).setdefault(hz, {})[path] = elapsed
+                if path == "rust":
+                    self.state.setdefault("feature_ns", {})[hz] = event["feature_ns"]
             if event.get("horizon") == "15m" and int(event["close_sec"]) % 3600 == 0:
                 rows.extend(await fetch_1h_perp_signals(
                     self.cache, int(event["close_sec"]),

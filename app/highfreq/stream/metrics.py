@@ -18,6 +18,8 @@ _HELP = {
     "decision_lag_seconds": "Latest bar-close to persisted-decision lag in seconds.",
     "decision_lag_p50_seconds": "Rolling p50 bar-close to persisted-decision lag in seconds.",
     "decision_lag_p95_seconds": "Rolling p95 bar-close to persisted-decision lag in seconds.",
+    "feature_seconds": "Latest Rust hybrid vector build time for all three symbols.",
+    "evaluation_seconds": "Latest local HFT evaluation including model inference, excluding REST and IPC.",
     "infer_latency_seconds": "Latest model inference latency by horizon in seconds.",
     "candle_to_fill_lag_seconds": "Latest bar-close to simulated fill or entry lag in seconds.",
     "last_lag_seconds": "Elapsed seconds from decision timestamp to last HFT fill.",
@@ -64,6 +66,11 @@ def format_stream_metrics(state: dict) -> str:
             add("decision_lag_seconds", f'horizon="{hz}"', round(samples[-1] / 1000.0, 9))
             add("decision_lag_p50_seconds", f'horizon="{hz}"', round(stats["p50"], 9))
             add("decision_lag_p95_seconds", f'horizon="{hz}"', round(stats["p95"], 9))
+    for hz, ns in sorted(state.get("feature_ns", {}).items()):
+        add("feature_seconds", f'horizon="{hz}"', ns / 1e9)
+    for hz, paths in sorted(state.get("evaluation_ns", {}).items()):
+        for path, ns in sorted(paths.items()):
+            add("evaluation_seconds", f'horizon="{hz}",path="{path}"', ns / 1e9)
     for hz, samples in sorted(state.get("infer_latency_ms", {}).items()):
         if samples:
             add("infer_latency_seconds", f'horizon="{hz}"', round(samples[-1] / 1000.0, 9))

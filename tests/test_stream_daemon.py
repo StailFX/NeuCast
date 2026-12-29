@@ -82,3 +82,40 @@ def test_daemon_processes_quote_and_bar_without_postgres_on_hot_path(tmp_path: P
     assert daemon.state["hft"]["books"]["1m"]["n_fills"] == 1
     assert daemon.state["candle_to_fill_lag_sec"]["books_1m"] == 1
     daemon.db.close()
+
+
+def test_evaluation_timer_excludes_slow_overlay_and_separates_legacy(tmp_path, monkeypatch):
+    from app.highfreq.stream.metrics import format_stream_metrics
+
+    daemon = StreamingDaemon("unused", root=tmp_path)
+    daemon.db = open_db(tmp_path / "sim.sqlite3")
+    daemon.state = load_state(daemon.db)
+    close, ns = 900, 0
+
+    async def overlay(*args):
+        nonlocal ns
+        ns += 600_000_000
+        return {}
+
+    def evaluate(event, *args, **kwargs):
+        nonlocal ns
+        ns += 2_500_000
+        return [dict(horizon="15m", symbol="BTCUSDT", close_sec=event["close_sec"],
+                     prob_up=0.51, pred_bps=1, weight=0, tox=False, atr_pct=0.004)]
+
+    monkeypatch.setattr("app.highfreq.stream.daemon.time.time", lambda: close + 0.7)
+    monkeypatch.setattr("app.highfreq.stream.daemon.time.perf_counter_ns", lambda: ns)
+    monkeypatch.setattr("app.highfreq.stream.daemon.fetch_15m_perp_overlay", overlay)
+    monkeypatch.setattr(daemon.cache, "evaluate_hft_bar_close", evaluate)
+    try:
+        bar = dict(type="bar_closed", horizon="15m", close_sec=close)
+        asyncio.run(daemon._on_bar(bar))
+        close += 900
+        asyncio.run(daemon._on_bar(dict(bar, close_sec=close, features={"BTCUSDT": [0]*40},
+                                        feature_schema=1, feature_ns=32100)))
+        metrics = format_stream_metrics(load_state(daemon.db))
+        for path in ("legacy", "rust"):
+            assert f'neucast_stream_evaluation_seconds{{horizon="15m",path="{path}"}} 0.0025\n' in metrics
+        assert 'neucast_stream_feature_seconds{horizon="15m"} 3.21e-05\n' in metrics
+    finally:
+        daemon.db.close()
