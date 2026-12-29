@@ -16,6 +16,7 @@ import pandas as pd
 import pytest
 
 from app.highfreq.aggregator import Aggregator
+from app.highfreq.feature_pipeline_hybrid import build_hybrid_microstructure_features
 from app.highfreq.futures_aggregator import FuturesAggregator
 from app.highfreq.futures_l2_consumer import FuturesL2Consumer
 from app.highfreq.l2_consumer import L2Consumer
@@ -222,6 +223,21 @@ def test_frame_and_1s_bucket_parity_against_ofi_features_and_futures_aggregator(
         assert q["next_funding_ms"] == r.next_funding_ms
 
 
+def _check_vectors(event):
+    assert event["feature_schema"] == 1
+    assert type(event["feature_ns"]) is int and event["feature_ns"] >= 0
+    frames = {sym: pd.DataFrame(bars) for sym, bars in event["bars"].items()}
+    assert set(event["features"]) == set(frames)
+    for frame in frames.values():
+        frame["minute"] = pd.to_datetime(frame["bucket_sec"], unit="s", utc=True)
+    for sym, frame in frames.items():
+        peers = {s: f for s, f in frames.items() if s != sym}
+        expected = build_hybrid_microstructure_features(frame, peer_bars=peers).iloc[-1]
+        assert len(expected) == 40
+        np.testing.assert_allclose(event["features"][sym], expected.to_numpy(),
+                                   atol=1e-9, rtol=0, err_msg=f"{sym} {event['horizon']}")
+
+
 def test_65m_3symbol_seed_to_live_ws_bar_aggregation_parity() -> None:
     rng = np.random.default_rng(42)
     t0 = 1_700_001_000  # aligned to 900s (15m)
@@ -320,6 +336,7 @@ def test_65m_3symbol_seed_to_live_ws_bar_aggregation_parity() -> None:
     bar_events = [e for e in events if e["type"] == "bar_closed"]
     assert len(bar_events) == 1
     ev = bar_events[0]
+    _check_vectors(ev)
     assert ev["horizon"] == "1m"
     assert ev["bar_minutes"] == 1
     assert ev["bucket_sec"] == t0 + 64 * 60
@@ -435,6 +452,7 @@ def test_multi_horizon_5m_15m_capacities_and_parity() -> None:
     )
     for h_key, bm, cap in (("1m", 1, 120), ("5m", 5, 96), ("15m", 15, 96)):
         ev = by_h[h_key]
+        _check_vectors(ev)
         assert ev["close_sec"] == close_sec
         assert ev["bucket_sec"] == close_sec - bm * 60
         expected = aggregate_seconds_to_closed_bars(df_sec, bar_minutes=bm, max_closed_ts_sec=close_sec - 1)
