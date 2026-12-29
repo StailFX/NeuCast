@@ -41,8 +41,9 @@ class BundleCache:
                 return c[2]
             bundle = loader(root / rel)
         except Exception as exc:
-            cache.pop(slot, None)
             LOG.warning("Bundle slot %s unavailable: %s", slot, exc)
+            if c := cache.get(slot):
+                return c[2]
             return None
         cache[slot] = (st.st_mtime_ns, rel, bundle)
         return bundle

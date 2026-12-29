@@ -13,7 +13,7 @@ from app.highfreq import multi_horizon_arena as arena
 from app.highfreq.stream.bridge import StreamBridge
 from app.highfreq.stream.bundle_cache import BundleCache
 from app.highfreq.stream.metrics import format_stream_metrics, write_prom_atomic
-from app.highfreq.stream.perp_overlay import fetch_15m_perp_overlay
+from app.highfreq.stream.perp_overlay import fetch_1h_perp_signals, fetch_15m_perp_overlay
 from app.highfreq.stream.seed import fetch_oi_radar, seed_bridge
 from app.highfreq.stream.store import DEFAULT_ROOT, load_state, open_db, record_decisions, record_quotes
 from app.highfreq.stream.ws_feeds import run_feeds
@@ -45,6 +45,11 @@ class StreamingDaemon:
             if event.get("horizon") == "15m":
                 overlay = await fetch_15m_perp_overlay(self.cache, event.get("bars", {}), int(event["close_sec"]))
             rows = self.cache.evaluate_hft_bar_close(event, self.state["hft"], self.oi_radar, perp_15m_data=overlay)
+            if event.get("horizon") == "15m" and int(event["close_sec"]) % 3600 == 0:
+                rows.extend(await fetch_1h_perp_signals(
+                    self.cache, int(event["close_sec"]),
+                    symbols=("BTCUSDT", "ETHUSDT", "BNBUSDT"),
+                ))
             if not rows:
                 return
             async with self._state_lock:
@@ -68,7 +73,7 @@ class StreamingDaemon:
         if message.get("type") != "usdm_quote" or self.db is None or self.state is None:
             return
         async with self._state_lock:
-            record_quotes(self.db, self.state, [message], now_sec=int(message["ts_sec"]))
+            record_quotes(self.db, self.state, [message], now_sec=int(message["ts_sec"]), flush_snapshot=True)
             self._metrics()
 
     async def _reader(self, bridge: StreamBridge) -> None:
@@ -93,9 +98,9 @@ class StreamingDaemon:
         try:
             async with StreamBridge(self.binary) as bridge:
                 reader = asyncio.create_task(self._reader(bridge))
-                watermark = asyncio.create_task(self._watermarks(bridge))
                 self.oi_radar = await fetch_oi_radar(self.dsn)
                 await seed_bridge(bridge, self.dsn)
+                watermark = asyncio.create_task(self._watermarks(bridge))
                 feeds = asyncio.create_task(run_feeds(bridge.send_raw_ws, self.stop))
                 await self.stop.wait()
                 for task in (feeds, reader, watermark):

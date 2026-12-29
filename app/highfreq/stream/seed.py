@@ -1,6 +1,7 @@
 """Read-only PostgreSQL warm seed for the streaming SIM engine."""
 from __future__ import annotations
 
+import math
 import time
 from typing import Any
 
@@ -16,6 +17,11 @@ def _row_payload(row: Any) -> dict[str, Any] | None:
     try:
         values = {k: row[k] for k in ("ts_sec", "symbol", "ofi", "microprice", "depth_imb", "spread_bps", "trade_imb", "n_updates")}
         if str(values["symbol"]) not in MAJORS or int(values["n_updates"]) <= 0:
+            return None
+        for key in ("ofi", "microprice", "depth_imb", "spread_bps", "trade_imb"):
+            if not isinstance(values[key], (float, int)) or not math.isfinite(float(values[key])):
+                return None
+        if float(values["microprice"]) <= 0 or not 0 <= float(values["spread_bps"]) < 10_000:
             return None
         return {"op": "seed_spot_1s", **values, "ts_sec": int(values["ts_sec"]), "n_updates": int(values["n_updates"])}
     except (KeyError, TypeError, ValueError, OverflowError):
