@@ -106,6 +106,11 @@ impl ModelRegistry {
                 let dir = if rel.starts_with(&slot) { root } else { &base }.join(rel);
                 let manifest: Manifest =
                     serde_json::from_slice(&checked(&dir.join("manifest.json"), ptr.manifest_sha256.as_ref())?)?;
+                let cbm_digest = manifest
+                    .files
+                    .get("model_cbm_sha256")
+                    .ok_or_else(|| invalid_model("missing model_cbm_sha256"))?;
+                checked(&dir.join("model.cbm"), Some(cbm_digest))?;
                 let digest = manifest
                     .files
                     .get("bundle_json_sha256")

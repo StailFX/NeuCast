@@ -15,7 +15,9 @@ fn rejects_changed_manifest_and_payload() {
     fs::write(&pointer, format!(r#"{{"bundle_relpath":"BTCUSDT_1m/v1","manifest_sha256":"{digest}"}}"#)).unwrap();
     fs::write(
         &manifest,
-        format!(r#"{{"files":{{"bundle_json_sha256":"{digest}","trees_json_sha256":"{digest}"}}}}"#),
+        serde_json::json!({"files": {
+            "model_cbm_sha256": digest, "bundle_json_sha256": digest, "trees_json_sha256": digest
+        }}).to_string(),
     )
     .unwrap();
     let mismatch = |name: &str| {
@@ -24,11 +26,22 @@ fn rejects_changed_manifest_and_payload() {
     };
     mismatch("manifest.json");
     fs::write(pointer, r#"{"bundle_relpath":"BTCUSDT_1m/v1"}"#).unwrap();
+    fs::write(dir.join("model.cbm"), "{}").unwrap();
     fs::write(dir.join("trees.json"), "{} ").unwrap();
     fs::write(dir.join("bundle.json"), "{} ").unwrap();
     mismatch("bundle.json");
     fs::write(dir.join("bundle.json"), "{}").unwrap();
     mismatch("trees.json");
+    fs::write(dir.join("trees.json"), "{}").unwrap();
+    fs::write(dir.join("model.cbm"), "corrupt").unwrap();
+    mismatch("model.cbm");
+    fs::remove_file(dir.join("model.cbm")).unwrap();
+    assert_eq!(ModelRegistry::load(&root).unwrap_err().kind(), std::io::ErrorKind::NotFound);
+    // Legacy manifests may omit the tree digest, but never the CBM digest.
+    fs::write(dir.join("model.cbm"), "{}").unwrap();
+    fs::write(&manifest, format!(r#"{{"files":{{"bundle_json_sha256":"{digest}"}}}}"#)).unwrap();
+    let err = ModelRegistry::load(&root).unwrap_err().to_string();
+    assert!(err.contains("model_cbm_sha256"), "{err}");
     fs::remove_dir_all(root).unwrap();
 }
 

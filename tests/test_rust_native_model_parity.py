@@ -121,12 +121,32 @@ def test_load_reload_and_stream_predictions(trained, tmp_path):
     broken.write_text(json.dumps(spec))
     legacy["files"]["bundle_json_sha256"] = _digest(broken)
     broken.with_name("manifest.json").write_text(json.dumps(legacy))
+
+    # A valid, distinguishable first slot must not leak into the live registry
+    # when the last slot fails verification.
+    corrupt = tmp_path / "corrupt"
+    shutil.copytree(root, corrupt)
+    first = corrupt / slot / "v1"
+    changed = json.loads((first / "bundle.json").read_bytes())
+    changed["isotonic_y"] = [0.123] * len(changed["isotonic_x"])
+    (first / "bundle.json").write_text(json.dumps(changed))
+    manifest = json.loads((first / "manifest.json").read_bytes())
+    manifest["files"]["bundle_json_sha256"] = _digest(first / "bundle.json")
+    (first / "manifest.json").write_text(json.dumps(manifest))
+    pointer = first.parent / ".active.json"
+    pointer.write_text(json.dumps(dict(bundle_relpath=f"{slot}/v1", manifest_sha256=_digest(first / "manifest.json"))))
+    last = corrupt / "BTCUSDT_15m/v1"
+    (last / "model.cbm").write_bytes(b"corrupt")
+    with pytest.raises(ValueError, match=r"SHA-256.*model\.cbm"):
+        PortableHFTBundle.load(last)
+    corrupt_load = json.dumps(dict(load, root=str(corrupt)))
     lines = [json.dumps(op) for op in ({"op": "compact_bars"}, {"op": "go_live"})]
+    lines.append(corrupt_load)
     for sec in range(100 * 60):
         if sec == 65 * 60:
             lines.append(json.dumps(dict(load, root=str(partial))))
         if sec == 70 * 60:
-            lines.extend([json.dumps(load), json.dumps(dict(load, root=str(bad)))])
+            lines.extend([json.dumps(load), json.dumps(dict(load, root=str(bad))), corrupt_load])
         for sym in SYMBOLS:
             msg = {"s": sym, "bids": [[99, 1 + sec % 5]], "asks": [[101, 2]]}
             lines.append(json.dumps(dict(op="ws", venue="spot", recv_ms=sec * 1000, msg=msg)))
@@ -135,11 +155,15 @@ def test_load_reload_and_stream_predictions(trained, tmp_path):
                           capture_output=True, text=True, check=True)
     events = [json.loads(line) for line in proc.stdout.splitlines()]
     acks = [e for e in events if e["type"].startswith("models_")]
-    assert acks[:2] == [{"type": "models_ready", "loaded": n} for n in (1, 5)]
-    assert acks[2]["type"] == "models_error" and "duplicate column" in acks[2]["error"]
-    early = [e for e in events[:events.index(acks[1])] if e["type"] == "bar_closed"]
+    assert len(acks) == 5
+    for ack in (acks[0], acks[4]):
+        assert ack["type"] == "models_error", ack
+        assert "SHA-256" in ack["error"] and str(last / "model.cbm") in ack["error"]
+    assert acks[1:3] == [{"type": "models_ready", "loaded": n} for n in (1, 5)]
+    assert acks[3]["type"] == "models_error" and "duplicate column" in acks[3]["error"]
+    early = [e for e in events[:events.index(acks[2])] if e["type"] == "bar_closed"]
     assert early and all("predictions" not in e and "model_ns" not in e for e in early)
-    bars = [e for e in events[events.index(acks[1]):] if e["type"] == "bar_closed"]
+    bars = [e for e in events[events.index(acks[2]):] if e["type"] == "bar_closed"]
     assert bars and all(e["model_ns"] > 0 and set(e["predictions"]) == set(SYMBOLS) for e in bars)
     print("Three-symbol model_ns median", np.median([e["model_ns"] for e in bars]))
     for sym in SYMBOLS:
