@@ -1,4 +1,6 @@
+import math
 import re
+from copy import deepcopy
 from dataclasses import FrozenInstanceError, fields
 
 import pytest
@@ -9,6 +11,7 @@ BTC = ("BTCUSDT", "1m")
 ETH = ("ETHUSDT", "1m")
 CLOSE = 1_798_626_840
 NOW = CLOSE * 1000
+MIDNIGHT = (NOW // 86_400_000 + 1) * 86_400_000
 
 
 def order(guard, offset=0, units=1.0, **changes):
@@ -115,13 +118,44 @@ def test_drawdown_from_high_latches_even_on_stale_quote_and_clamps_flip():
     assert order(g, 3, -1).allowed
 
 
-def test_start_equity_drawdown_resets_at_utc_midnight():
+def test_drawdown_stays_latched_across_midnight_until_operator_reset():
     g = PreTradeRiskGuard()
-    midnight = (NOW // 86_400_000 + 1) * 86_400_000
     g.reconcile_positions({}, equity_usd=10_000, now_ms=NOW)
     assert order(g, equity_usd=9700).reason == "kill_switch"
-    assert order(g, now_ms=midnight - 1).reason == "kill_switch"
-    assert order(g, now_ms=midnight).allowed
+    assert order(g, now_ms=MIDNIGHT - 1).reason == "kill_switch"
+    assert order(g, now_ms=MIDNIGHT, equity_usd=9500).reason == "kill_switch"
+    assert g.kill_switch_active
+    g.reset_kill_switch("reviewed overnight loss")
+    assert order(g, now_ms=MIDNIGHT, equity_usd=9500).allowed
+    assert order(g, 1, 2, now_ms=MIDNIGHT, equity_usd=9200).reason == "kill_switch"
+
+
+def test_unlatched_daily_high_rolls_over_but_mismatch_stays_latched():
+    g = PreTradeRiskGuard()
+    g.reconcile_positions({}, equity_usd=11_000, now_ms=NOW)
+    assert order(g, now_ms=MIDNIGHT).allowed
+    g.reconcile_positions({}, equity_usd=10_000, now_ms=MIDNIGHT)
+    assert order(g, 1, now_ms=MIDNIGHT + 86_400_000).reason == "kill_switch"
+    g.reset_kill_switch("checked journal")
+    assert order(g, 1, now_ms=MIDNIGHT + 86_400_000).allowed
+
+
+@pytest.mark.parametrize("changes", [
+    {"symbol": "BAD"}, {"horizon": "!"}, {"target_units": math.nan}, {"close_sec": -1},
+    {"attempt": -1}, {"attempt": 10**15}, {"mid_price": math.inf}, {"mid_price": 0},
+    {"spread_bps": math.nan}, {"quote_age_ms": math.inf}, {"quote_age_ms": -1},
+    {"now_ms": math.inf}, {"now_ms": NOW - 1}, {"equity_usd": math.nan},
+])
+def test_malformed_next_day_request_cannot_mutate_guard(changes):
+    g = PreTradeRiskGuard()
+    assert order(g).allowed
+    assert order(g, 1, 2, equity_usd=9600).reason == "kill_switch"
+    before = deepcopy(vars(g))
+    result = order(g, 1, 2, **{"now_ms": MIDNIGHT, "equity_usd": 20_000, **changes})
+    assert not result.allowed and result.reason in {"invalid_input", "invalid_quote"}
+    assert vars(g) == before
+    assert g.kill_switch_active
+    assert order(g, 1, 0, now_ms=NOW + 1).allowed
 
 
 def test_spread_exempts_only_reductions_and_flatten_still_needs_fresh_quote():
@@ -194,3 +228,63 @@ def test_prometheus_metrics_count_only_approved_exposure_and_bounded_reasons():
     assert 'neucast_stream_risk_rejected_total{reason="symbol_notional_cap"} 2' in lines
     assert 'neucast_stream_risk_rejected_total{reason="kill_switch"} 1' in lines
     assert "neucast_stream_risk_gross_notional_usd 2000.0" in lines
+
+
+@pytest.mark.parametrize("with_orders", [False, True])
+def test_prometheus_headers_and_grouped_samples(with_orders):
+    g = PreTradeRiskGuard()
+    if with_orders:
+        assert order(g).allowed
+        assert order(g).reason == "duplicate_intent"
+        assert order(g, 1, 4).reason == "symbol_notional_cap"
+    else:
+        g.reconcile_positions({BTC: -1}, equity_usd=10_000, now_ms=NOW)
+    metrics = g.format_risk_metrics()
+    assert metrics.endswith("\n")
+    expected = {"neucast_stream_risk_kill_switch_active": "gauge",
+                "neucast_stream_risk_gross_notional_usd": "gauge",
+                "neucast_stream_risk_approved_total": "counter",
+                "neucast_stream_risk_rejected_total": "counter"}
+    lines = iter(metrics.splitlines())
+    samples = set()
+    family = None
+    for line in lines:
+        if line.startswith("# HELP "):
+            _, _, family, description = line.split(" ", 3)
+            assert description.strip() and family not in samples
+            assert next(lines) == f"# TYPE {family} {expected[family]}"
+        else:
+            name, value = line.split()
+            assert name.split("{")[0] == family
+            assert math.isfinite(float(value))
+            samples.add(family)
+    assert samples == expected.keys()
+
+
+def assert_finite_gross(g, expected=None):
+    values = {}
+    for line in g.format_risk_metrics().splitlines():
+        if not line.startswith("#"):
+            key, value = line.split()
+            assert math.isfinite(float(value))
+            values[key] = float(value)
+    gross = values["neucast_stream_risk_gross_notional_usd"]
+    if expected is not None:
+        assert gross == expected
+
+
+def test_metrics_omit_unpriced_inventory_and_retain_expired_marks_for_display_only():
+    g = PreTradeRiskGuard()
+    g.reconcile_positions({BTC: -2, ETH: 1}, equity_usd=10_000, now_ms=NOW, accept_authoritative=True)
+    assert_finite_gross(g, 0)
+    assert order(g, units=-1.5).allowed
+    assert_finite_gross(g, 1500)
+    assert order(g, symbol=ETH[0], units=2, now_ms=NOW + 501, mid_price=300).reason == "stale_quote"
+    assert_finite_gross(g, 1800)
+
+
+def test_metrics_stay_finite_on_notional_overflow():
+    g = PreTradeRiskGuard()
+    assert order(g).allowed
+    g.reconcile_positions({BTC: 1e308}, equity_usd=10_000, now_ms=NOW)
+    assert_finite_gross(g)

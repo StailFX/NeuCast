@@ -3,10 +3,16 @@
 from collections import Counter, deque
 from dataclasses import dataclass, fields
 from math import isnan, nan
+from re import fullmatch
 from sys import float_info
 from typing import Any, Sequence
 
 from .execution import _HORIZONS, _SYMBOLS
+
+_REJECTION_REASONS = (
+    "duplicate_intent", "gross_notional_cap", "kill_switch", "no_change",
+    "rate_limit", "spread_circuit_breaker", "stale_quote", "symbol_notional_cap",
+)
 
 
 def _finite(x):
@@ -51,7 +57,7 @@ class PreTradeRiskGuard:
         self.is_dry_run_only = True
         self.limits = limits
         self._positions, self._marks, self._last_close = {}, {}, {}
-        self._orders, self._rejected = deque(), Counter()
+        self._orders, self._rejected = deque(), dict.fromkeys(_REJECTION_REASONS, 0)
         self._approved, self._now = 0, -1
         self._drawdown = self._mismatch = self._pending = False
 
@@ -67,10 +73,10 @@ class PreTradeRiskGuard:
             self._high = self._equity
 
     def _observe(self, now, equity):
-        if type(now) is not int or now < max(0, self._now) or not _finite(equity):
+        if type(now) is not int or not _finite(now) or now < max(0, self._now) or not _finite(equity):
             raise ValueError("Invalid clock or equity")
-        if now // 86_400_000 != self._now // 86_400_000:
-            self._high, self._drawdown = equity, False
+        if not self.kill_switch_active and now // 86_400_000 != self._now // 86_400_000:
+            self._high = equity
         self._now, self._equity = now, equity
         self._high = max(self._high, equity)  # includes UTC opening equity
         if equity <= 0 or equity <= self._high - self.limits.max_daily_drawdown_usd:
@@ -106,19 +112,20 @@ class PreTradeRiskGuard:
                  mid_price: float, quote_age_ms: int, spread_bps: float, now_ms: int,
                  equity_usd: float, attempt: int = 0) -> RiskDecision:
         """Evaluate in nondecreasing UTC milliseconds, with increasing closes per book."""
+        # Malformed requests must not change the clock, risk state or counters.
+        if (not _book(symbol, horizon) or not _finite(target_units)
+                or any(type(i) is not int or not 0 <= i < 10**36 for i in (close_sec, attempt))):
+            return RiskDecision(False, "invalid_input")
+        order_id = f"ncv3_{symbol[:-4].lower()}_{horizon}_{close_sec}_{attempt}"
+        if not fullmatch(r"[A-Za-z0-9_-]{1,36}", order_id):
+            return RiskDecision(False, "invalid_input")
+        if (not _finite(mid_price) or mid_price <= 0 or not _finite(spread_bps)
+                or spread_bps < 0 or type(quote_age_ms) is not int or not _finite(quote_age_ms) or quote_age_ms < 0):
+            return RiskDecision(False, "invalid_quote")
         try:
             self._observe(now_ms, equity_usd)
         except ValueError:
-            return self._reject("invalid_input")
-        if (not _book(symbol, horizon) or not _finite(target_units)
-                or any(type(i) is not int or not 0 <= i < 10**36 for i in (close_sec, attempt))):
-            return self._reject("invalid_input")
-        order_id = f"ncv3_{symbol[:-4].lower()}_{horizon}_{close_sec}_{attempt}"
-        if len(order_id) > 36:
-            return self._reject("invalid_input")
-        if (not _finite(mid_price) or mid_price <= 0 or not _finite(spread_bps)
-                or spread_bps < 0 or type(quote_age_ms) is not int or quote_age_ms < 0):
-            return self._reject("invalid_quote")
+            return RiskDecision(False, "invalid_input")
         limits, key = self.limits, (symbol, horizon)
         if quote_age_ms > limits.max_quote_age_ms:
             return self._reject("stale_quote")
@@ -171,9 +178,21 @@ class PreTradeRiskGuard:
 
     def format_risk_metrics(self) -> str:
         prefix = "neucast_stream_risk_"
-        gross = sum(usd for _, usd in self._notionals(self._positions))
-        lines = [f"{prefix}kill_switch_active {int(self.kill_switch_active)}",
-                 f"{prefix}approved_total {self._approved}",
-                 f"{prefix}gross_notional_usd {gross}"]
-        lines.extend(f'{prefix}rejected_total{{reason="{r}"}} {n}' for r, n in sorted(self._rejected.items()))
+        # Display only. Missing marks contribute zero and overflow saturates.
+        gross = sum((abs(u) * self._marks[s][0] for (s, _), u in self._positions.items() if s in self._marks), 0.0)
+        lines = []
+
+        def family(key, kind, help_text, value=None):
+            name = prefix + key
+            lines.extend((f"# HELP {name} {help_text}", f"# TYPE {name} {kind}"))
+            if value is not None:
+                lines.append(f"{name} {value}")
+
+        family("kill_switch_active", "gauge", "Whether the risk kill switch is active.", int(self.kill_switch_active))
+        family("approved_total", "counter", "Approved simulated orders.", self._approved)
+        family("gross_notional_usd", "gauge", "Gross exposure at last known prices, excluding unpriced positions.",
+               min(gross, float_info.max))
+        family("rejected_total", "counter", "Simulated orders rejected by risk checks, by reason.")
+        for reason, count in self._rejected.items():
+            lines.append(f'{prefix}rejected_total{{reason="{reason}"}} {count}')
         return "\n".join(lines) + "\n"
