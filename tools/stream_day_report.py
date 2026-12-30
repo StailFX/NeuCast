@@ -9,7 +9,12 @@ import os
 from pathlib import Path
 import sqlite3
 import sys
-from typing import Any
+from typing import Any, Iterable
+
+if __name__ == "__main__" and not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from app.highfreq.stream.sim_accounting import compute_native_pnl
 
 LEDGER_SCHEMA, REPORT_SCHEMA = "neucast.forward.stream.v3", "neucast.forward.stream.day_report.v1"
 DEFAULT_ROOT = Path("/var/lib/neucast-forward-stream")
@@ -43,7 +48,7 @@ def _dist(samples: list[float], *, signed: bool = False) -> dict[str, Any]:
     return {"count": len(vals), "min": vals[0], "p50": q(0.50), "p95": q(0.95), "p99": q(0.99), "max": vals[-1], "mean": sum(vals) / len(vals)}
 
 
-def _read_inputs(sqlite_path: Path, sim_path: Path, *, start_sec: int, end_sec: int) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+def _read_inputs(sqlite_path: Path, sim_path: Path, *, start_sec: int, end_sec: int) -> tuple[list[dict], list[dict], list[dict], list[dict], list[dict]]:
     escaped = str(sqlite_path).replace("%", "%25").replace("?", "%3f").replace("#", "%23")
     with closing(sqlite3.connect(f"file:{escaped}?mode=ro", timeout=5.0, uri=True)) as db:
         try:
@@ -56,16 +61,48 @@ def _read_inputs(sqlite_path: Path, sim_path: Path, *, start_sec: int, end_sec: 
         except sqlite3.DatabaseError as exc:
             raise ValueError("Incompatible forward stream v3 SQLite ledger") from exc
     signals = [dict(item, symbol=sym or item.get("symbol"), horizon=hz or item.get("horizon"), close_sec=csec) for sym, hz, col_close, payload in raw_signals if isinstance(item := json.loads(payload), dict) and _is_int(csec := col_close if _is_int(col_close) else item.get("close_sec")) and start_sec <= csec < end_sec]
-    events = [ev for (payload,) in raw_events if isinstance(ev := json.loads(payload), dict) and _is_int(ev.get("close_sec")) and start_sec <= ev["close_sec"] < end_sec]
-    sim_records: list[dict[str, Any]] = []
+    events, quotes = [], []
+    for (payload,) in raw_events:
+        ev = json.loads(payload)
+        if not isinstance(ev, dict):
+            continue
+        if _is_int(ev.get("close_sec")) and start_sec <= ev["close_sec"] < end_sec:
+            events.append(ev)
+        if ev.get("event") in ("HFT_FILL", "OPEN") and ev.get("symbol") in SYMBOLS:
+            # Proxy fills include simulated impact. Only explicit quotes can mark inventory.
+            sec = ev.get("ts_sec", ev.get("fill_sec", ev.get("entry_sec")))
+            ms = ev.get("ts_ms", sec * 1000 if _is_num(sec) else ev.get("observed_ms"))
+            if _is_num(ev.get("observed_ms")) and _is_num(ms):
+                ms = max(ms, ev["observed_ms"])
+            if _is_num(ms) and ms < end_sec * 1000:
+                quotes.append(dict(ev, ts_ms=ms))
+    for sym, quote in state.get("hft", {}).get("quotes", {}).items():
+        if sym in SYMBOLS:
+            quotes.append(dict(symbol=sym, ts_sec=quote.get("ts_sec"), microprice=quote.get("mid"),
+                               next_funding_ms=quote.get("due_ms"), funding_rate=quote.get("rate")))
+    sim_records, fills, carry = [], [], {}
     if sim_path.is_file():
         with sim_path.open("rb") as handle:
             for raw in handle:
                 if not raw.endswith(b"\n"):
                     break
-                if raw.strip() and isinstance(obj := json.loads(raw), dict) and obj.get("type") == "sim_execution" and _is_int(obj.get("close_sec")) and start_sec <= obj["close_sec"] < end_sec:
+                if not raw.strip() or not isinstance(obj := json.loads(raw), dict):
+                    continue
+                if obj.get("type") != "sim_execution" or not _is_int(obj.get("close_sec")):
+                    continue
+                if start_sec <= obj["close_sec"] < end_sec:
                     sim_records.append(obj)
-    return signals, events, sim_records
+                if (obj.get("status") != "filled" or obj.get("symbol") not in SYMBOLS
+                        or obj.get("horizon") not in EXEC_HORIZONS):
+                    continue
+                ms = obj.get("recv_ms")
+                if not _is_num(ms):
+                    ms = obj["close_sec"] * 1000
+                if ms < start_sec * 1000:
+                    carry[obj["symbol"], obj["horizon"]] = obj
+                elif ms < end_sec * 1000:
+                    fills.append(obj)
+    return signals, events, sim_records, quotes, [*carry.values(), *fills]
 
 
 def _summarize_predictions(signals: list[dict[str, Any]], *, start_sec: int, end_sec: int) -> dict[str, Any]:
@@ -140,15 +177,32 @@ def _summarize_pairs(sim_records: list[dict[str, Any]], events: list[dict[str, A
     return summary
 
 
-def build_day_report(root: Path | None = None, *, start_sec: int, end_sec: int, sqlite_path: Path | None = None, sim_jsonl_path: Path | None = None) -> dict[str, Any]:
+def build_day_report(
+    root: Path | None = None, *, start_sec: int, end_sec: int,
+    sqlite_path: Path | None = None, sim_jsonl_path: Path | None = None,
+    marks: Iterable[dict] = (),
+) -> dict[str, Any]:
     if not (_is_int(start_sec) and _is_int(end_sec) and 0 <= start_sec < end_sec):
         raise ValueError("start_sec and end_sec must be integers with 0 <= start_sec < end_sec")
     base = Path(root) if root is not None else DEFAULT_ROOT
-    signals, events, sim_rows = _read_inputs(Path(sqlite_path) if sqlite_path is not None else base / "stream.sqlite3", Path(sim_jsonl_path) if sim_jsonl_path is not None else base / "sim_execution.jsonl", start_sec=start_sec, end_sec=end_sec)
+    signals, events, sim_rows, quotes, fills = _read_inputs(
+        Path(sqlite_path) if sqlite_path is not None else base / "stream.sqlite3",
+        Path(sim_jsonl_path) if sim_jsonl_path is not None else base / "sim_execution.jsonl",
+        start_sec=start_sec, end_sec=end_sec,
+    )
     scoped_sim = [r for r in sim_rows if r.get("horizon") in EXEC_HORIZONS and r.get("symbol") in SYMBOLS]
     native_outcomes = _native_bucket(scoped_sim)
     native_outcomes["by_horizon"] = {hz: _native_bucket([r for r in scoped_sim if r.get("horizon") == hz]) for hz in EXEC_HORIZONS}
-    return {"schema": REPORT_SCHEMA, "is_paper_only": True, "window": {"start_sec": start_sec, "end_sec": end_sec, "duration_sec": end_sec - start_sec}, "predictions": _summarize_predictions(signals, start_sec=start_sec, end_sec=end_sec), "native_outcomes": native_outcomes, "paired_comparison": _summarize_pairs(scoped_sim, events)}
+    quotes.extend(marks)
+    pnl = compute_native_pnl(fills, quotes, signals, start_ms=start_sec * 1000, end_ms=end_sec * 1000)
+    return {
+        "schema": REPORT_SCHEMA, "is_paper_only": True,
+        "window": {"start_sec": start_sec, "end_sec": end_sec, "duration_sec": end_sec - start_sec},
+        "predictions": _summarize_predictions(signals, start_sec=start_sec, end_sec=end_sec),
+        "native_outcomes": native_outcomes,
+        "paired_comparison": _summarize_pairs(scoped_sim, events),
+        "native_pnl": pnl,
+    }
 
 
 def main(argv: list[str] | None = None) -> int:

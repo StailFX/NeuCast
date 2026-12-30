@@ -23,6 +23,8 @@ _HELP = {
     "infer_latency_seconds": "Latest model inference latency by horizon in seconds.",
     "candle_to_fill_lag_seconds": "Latest bar-close to simulated fill or entry lag in seconds.",
     "last_lag_seconds": "Elapsed seconds from decision timestamp to last HFT fill.",
+    "native_equity_usd": "Native SIM equity by horizon and fee sensitivity tier in USD.",
+    "native_turnover_usd": "Native SIM turnover by horizon in USD.",
     "equity_usd": "Marked streaming simulation equity by bot and fee tier in USD.",
     "n_fills": "HFT simulated position changes.",
     "n_blocked": "HFT exposure increases rejected by estimated costs.",
@@ -76,6 +78,12 @@ def format_stream_metrics(state: dict) -> str:
             add("infer_latency_seconds", f'horizon="{hz}"', round(samples[-1] / 1000.0, 9))
     for bot, lag in sorted(state.get("candle_to_fill_lag_sec", {}).items()):
         add("candle_to_fill_lag_seconds", f'bot="{bot}"', int(lag))
+    if native := state.get("native_pnl"):
+        for hz, book in native["by_horizon"].items():
+            labels = f'horizon="{hz}"'
+            add("native_turnover_usd", labels, book["turnover_usd"])
+            for tier, equity in book["equity_usd"].items():
+                add("native_equity_usd", f'{labels},tier="{tier}"', equity, ".6f")
     for variant in ("books", "gated"):
         for hz, b in state.get("hft", {}).get(variant, {}).items():
             lbl = f'bot="{variant}_{hz}"'
