@@ -4,12 +4,13 @@ from __future__ import annotations
 import argparse
 import asyncio
 import logging
+import os
 import sqlite3
 import time
 from pathlib import Path
 from typing import Any
 
-from app.highfreq import multi_horizon_arena as arena
+from app.highfreq import forward_runner, multi_horizon_arena as arena
 from app.highfreq.futures_runner import fetch_rest_mark_prices
 from app.highfreq.stream.bridge import StreamBridge
 from app.highfreq.stream.bundle_cache import BundleCache
@@ -25,10 +26,10 @@ LOG = logging.getLogger(__name__)
 
 class StreamingDaemon:
     def __init__(self, dsn: str, *, root: Path = DEFAULT_ROOT, prom_out: Path | None = None, binary: Path | str | None = None,
-                 native_ws: bool = False, sim_execution: bool = False,
+                 native_ws: bool = False, sim_execution: bool = False, compact_bars: bool = False,
                  hft_weights_root: Path = arena.DEFAULT_HFT_WEIGHTS, perp_weights_root: Path = arena.DEFAULT_PERP_WEIGHTS) -> None:
         self.dsn, self.root, self.prom_out, self.binary = dsn, Path(root), prom_out, binary
-        self.native_ws, self.sim_execution = native_ws, sim_execution
+        self.native_ws, self.sim_execution, self.compact_bars = native_ws, sim_execution, compact_bars
         self.bridge: StreamBridge | None = None
         self.journal: ExecutionJournal | None = None
         self.cache = BundleCache(hft_weights_root, perp_weights_root)
@@ -43,6 +44,28 @@ class StreamingDaemon:
         if self.prom_out is not None and self.state is not None:
             extra = self.journal.metrics() if self.journal is not None else ""
             write_prom_atomic(self.prom_out, format_stream_metrics(self.state) + extra)
+
+    def _fresh_signals(self, rows: list[dict[str, Any]], decision_ms: int) -> list[dict[str, Any]]:
+        assert self.db is not None
+        decision_sec = max(
+            int(decision_ms // 1000),
+            max((int(r["close_sec"]) for r in rows if "close_sec" in r), default=0),
+        )
+        candidates = forward_runner.decisions(rows, [], decision_sec)
+        fresh: list[dict[str, Any]] = []
+        seen: set[tuple[str, str, int]] = set()
+        for signal in candidates:
+            key = (signal["symbol"], signal["horizon"], int(signal["close_sec"]))
+            if key in seen:
+                continue
+            if self.db.execute(
+                "SELECT 1 FROM signals WHERE symbol=? AND hz=? AND close_sec=?",
+                key,
+            ).fetchone():
+                continue
+            seen.add(key)
+            fresh.append(signal)
+        return fresh
 
     async def _on_bar(self, event: dict[str, Any]) -> None:
         try:
@@ -69,15 +92,16 @@ class StreamingDaemon:
                 return
             async with self._state_lock:
                 decision_ms = int(time.time() * 1000)
-                new = record_decisions(self.db, self.state, rows, [], decision_wall_ms=decision_ms,
-                                       infer_ms=(time.perf_counter_ns() - started) / 1_000_000.0)
+                infer_ms = (time.perf_counter_ns() - started) / 1_000_000.0
                 if self.journal is not None and self.bridge is not None:
-                    for target in self.journal.targets(new, decision_ms):
+                    fresh = self._fresh_signals(rows, decision_ms)
+                    for target in self.journal.targets(fresh, decision_ms):
                         try:
                             await asyncio.wait_for(self.bridge.send(target), timeout=1)
                         except Exception:
                             self.stop.set()  # No replay of uncertain in-flight targets.
                             raise
+                record_decisions(self.db, self.state, rows, [], decision_wall_ms=decision_ms, infer_ms=infer_ms)
                 self._metrics()
         except asyncio.CancelledError:
             raise
@@ -113,6 +137,8 @@ class StreamingDaemon:
     async def _start_native(self, bridge: StreamBridge) -> None:
         # seed_bridge ends with go_live. There are no producers until ready.
         commands = [(None, "ready")]
+        if self.compact_bars:
+            commands.append(("compact_bars", "compact_ready"))
         if self.sim_execution:
             commands.append(("start_execution", "sim_ready"))
         if self.native_ws:
@@ -199,13 +225,13 @@ def main() -> None:
     parser.add_argument("--binary", type=Path)
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
-    import os
     dsn = args.dsn or os.environ["DATABASE_URL"]
     try:
         asyncio.run(StreamingDaemon(
             dsn, root=args.root, prom_out=args.prom_out, binary=args.binary,
             native_ws=os.getenv("NEUCAST_NATIVE_WS") == "1",
             sim_execution=os.getenv("NEUCAST_SIM_EXECUTION") == "1",
+            compact_bars=os.getenv("NEUCAST_COMPACT_BARS") == "1",
         ).run())
     except KeyboardInterrupt:
         pass

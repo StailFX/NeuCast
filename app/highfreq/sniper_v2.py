@@ -116,14 +116,38 @@ def _funding(t, pos):
         pos.update(next_funding_ms=next_ms, funding_rate=rate)
 
 
-def _enter(bot, cfg, s, t):
+def effective_horizon_pred_bps(s: dict, cfg) -> float:
+    """Scale single-bar directional expectation to the multi-bar holding horizon, capped by TP EV."""
+    prob_up = float(s["prob_up"])
+    pred_bps = float(s["pred_bps"])
+    side = 1 if prob_up > 0.5 else -1
+    raw_dir_bps = pred_bps * side
+    if raw_dir_bps <= 0:
+        return pred_bps
+    scaled_bps = raw_dir_bps * math.sqrt(max(1, int(cfg.max_hold_bars)))
+    win_prob = prob_up if side > 0 else (1.0 - prob_up)
+    tp_mult = getattr(cfg, "tp_atr_mult", None)
+    if tp_mult is None:
+        tp_mult = float(cfg.tp_rr_ratio) * float(cfg.sl_atr_mult)
+    else:
+        tp_mult = float(tp_mult)
+    tp_ev_cap_bps = tp_mult * float(s["atr_pct"]) * 10_000.0 * win_prob
+    eff_dir_bps = min(scaled_bps, tp_ev_cap_bps)
+    return side * eff_dir_bps
+
+
+horizon_effective_pred_bps = effective_horizon_pred_bps
+
+
+def _enter(bot, cfg, s, t, *, horizon_cost_gate: bool = False):
     ts = t["ts_sec"]
     side = 1 if s["prob_up"] > 0.5 else -1
     costs = 2 * (_FEE_BPS + _SLIP_BPS) + t["spread_bps"]
     hold = cfg.max_hold_bars * _HORIZONS[s["horizon"]]
     if t["next_funding_ms"] <= (ts + hold) * 1000:
         costs += max(0.0, side * t["funding_rate"]) * 10000
-    if s["pred_bps"] * side <= costs:
+    eff_pred_bps = effective_horizon_pred_bps(s, cfg) if horizon_cost_gate else s["pred_bps"]
+    if eff_pred_bps * side <= costs:
         return "cost"
     if bot["open_positions"]:
         return "cluster"
@@ -153,6 +177,8 @@ def _enter(bot, cfg, s, t):
         deadline_sec=ts + hold,
         cost_bps=costs,
     )
+    if horizon_cost_gate:
+        pos["eff_pred_bps"] = eff_pred_bps
     _adjust_liquidation(pos)
     bot["open_positions"][s["symbol"]] = pos
     return None
@@ -213,7 +239,7 @@ def _mark(bot, pos, t):
         )
 
 
-def step_sniper(state: dict, signals: list[dict], ticks: list[dict]) -> list[dict]:
+def step_sniper(state: dict, signals: list[dict], ticks: list[dict], *, horizon_cost_gate: bool = False) -> list[dict]:
     """Advance a dedicated JSON substate using chronological proxy quotes only."""
     bots = state.setdefault("bots", {c.bot_id: _account() for c in _CONFIGS})
     seen = state.setdefault("seen", {})
@@ -275,7 +301,7 @@ def step_sniper(state: dict, signals: list[dict], ticks: list[dict]) -> list[dic
                 if age > 15:
                     _reject(bot, "expired")
                     continue
-                reason = _enter(bot, cfg, s, quote)
+                reason = _enter(bot, cfg, s, quote, horizon_cost_gate=horizon_cost_gate)
                 if reason:
                     _reject(bot, reason)
                     continue
