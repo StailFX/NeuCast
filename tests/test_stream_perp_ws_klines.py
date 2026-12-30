@@ -6,12 +6,15 @@ import json
 from pathlib import Path
 from typing import Any
 
+import pandas as pd
 import pytest
 
 from app.highfreq import multi_horizon_arena as arena
+from app.highfreq.portable_perp_bundle import attach_funding_and_spot_to_perp_bars
 from app.highfreq.stream.bundle_cache import MAJORS
 from app.highfreq.stream.perp_overlay import (
     PerpHistoryCache,
+    _fetch_all_with_retry,
     fetch_1h_perp_signals,
     fetch_15m_perp_overlay,
 )
@@ -474,3 +477,214 @@ def test_ws_closed_bars_fall_back_to_rest_without_latest_funding(tmp_path: Path,
     assert result is not None
     requests = [(c["symbol"], c["limit"]) for c in calls if c["path"].endswith("/fundingRate")]
     assert sorted(requests) == sorted((sym, 16) for sym in MAJORS)
+
+
+@pytest.mark.parametrize("interval,bar_sec,n_closed,n_funding", [("15m", 900, 119, 16), ("1h", 3600, 167, 24)])
+@pytest.mark.parametrize("missing_steps", [1, 6], ids=["recent", "beyond-incremental"])
+def test_ws_funding_gap_masked_by_older_rate_recovers_cold_slice(
+    interval: str, bar_sec: int, n_closed: int, n_funding: int, missing_steps: int,
+) -> None:
+    sym = "BTCUSDT"
+    start = 1_700_006_400
+    klines, funding = _build_full_series((sym,), start_open_sec=start, bar_seconds=bar_sec, n_bars=201)
+    close_sec = start + 200 * bar_sec
+    last_open = close_sec - bar_sec
+    cutoff_ms = close_sec * 1000
+    latest = cutoff_ms // 28_800_000 * 28_800_000
+    missing = latest - missing_steps * 28_800_000
+    http, calls, state = _make_exchange_http(klines, funding, bar_seconds=bar_sec, include_inflight=True)
+    state["now_close_sec"] = close_sec
+
+    def fetch(cache: PerpHistoryCache | None):
+        return asyncio.run(_fetch_all_with_retry((sym,), interval, last_open, cutoff_ms, http, 0, 0, cache))[sym]
+
+    bars, cold = fetch(None)
+    assert len(bars) == n_closed and len(cold) == n_funding
+    gapped = [
+        (int(f["fundingTime"]), float(f["fundingRate"])) for f in funding[sym]
+        if int(f["fundingTime"]) <= cutoff_ms and int(f["fundingTime"]) != missing
+    ][-n_funding:]
+    assert len(gapped) == n_funding and gapped[-1][0] == latest and gapped[0][0] < cold[0][0]
+
+    def observations(rates: list[tuple[int, float]]) -> pd.Series:
+        frame = pd.DataFrame({"open_sec": [row[0] for row in bars]})
+        return attach_funding_and_spot_to_perp_bars(frame, bar_seconds=bar_sec, funding_rows=rates)["funding_obs"]
+
+    expected = observations(cold)
+    if missing_steps == 1:
+        assert (observations(gapped) != expected).sum() == 28_800 // bar_sec
+
+    hc = PerpHistoryCache()
+    hc.record_full_seed(
+        interval, sym, bars, gapped, raw_f_len=n_funding, unclosed_f=0, funding_ok=True, cutoff_ms=cutoff_ms,
+    )
+    assert ingest_ws_kline_message(hc, _kline_row_to_ws_msg(sym, interval, klines[sym][199]))
+    ready = hc.try_get_ready_window(
+        interval, sym, last_open, cutoff_ms, min_bars=80, target_closed=n_closed, target_f=n_funding,
+    )
+    calls.clear()
+    recovered_bars, recovered = fetch(hc)
+    pd.testing.assert_series_equal(observations(recovered), expected, check_exact=True)
+    assert recovered_bars == bars and recovered == cold
+    assert ready is None
+    limits = [c["limit"] for c in calls if c["path"].endswith("/fundingRate")]
+    assert limits == ([4] if missing_steps == 1 else [4, n_funding])
+
+    calls.clear()
+    assert fetch(hc) == (bars, cold)
+    assert calls == []
+
+
+def test_off_grid_funding_disables_only_ws_shortcut() -> None:
+    sym = "BTCUSDT"
+    start = 1_700_006_400
+    close_sec = start + 130 * 900
+    cutoff_ms = close_sec * 1000
+    latest = cutoff_ms // 28_800_000 * 28_800_000
+    klines, funding = _build_full_series((sym,), start_open_sec=start, bar_seconds=900, n_bars=131)
+    # An additional rate displaces the oldest row even though every 8h epoch is present.
+    funding[sym].append({"symbol": sym, "fundingTime": latest - 14_400_000, "fundingRate": "0.001"})
+    funding[sym].sort(key=lambda f: f["fundingTime"])
+    http, calls, state = _make_exchange_http(klines, funding, bar_seconds=900, include_inflight=True)
+    state["now_close_sec"] = close_sec
+    hc = PerpHistoryCache()
+
+    def fetch():
+        return asyncio.run(_fetch_all_with_retry((sym,), "15m", close_sec - 900, cutoff_ms, http, 0, 0, hc))[sym]
+
+    cold = fetch()
+    older = [f for f in funding[sym] if f["fundingTime"] <= cutoff_ms][-17]
+    assert record_settled_funding(hc, sym, older["fundingTime"], float(older["fundingRate"]))
+    calls.clear()
+    assert fetch() == cold
+    assert [c["limit"] for c in calls if c["path"].endswith("/fundingRate")] == [4]
+
+    assert ingest_ws_kline_message(hc, _kline_row_to_ws_msg(sym, "15m", klines[sym][129]))
+    calls.clear()
+    assert fetch() == cold
+    assert [c["limit"] for c in calls if c["path"].endswith("/fundingRate")] == [4, 16]
+
+
+@pytest.mark.parametrize("interval,bar_sec,n_funding", [("15m", 900, 16), ("1h", 3600, 24)])
+def test_ws_funding_gap_beyond_incremental_recovers_without_final_ws_kline(
+    interval: str, bar_sec: int, n_funding: int,
+) -> None:
+    sym = "BTCUSDT"
+    start = 1_700_006_400
+    seed_bars = 180
+    advance_bars = 60 * 3600 // bar_sec
+    klines, funding = _build_full_series(
+        (sym,), start_open_sec=start, bar_seconds=bar_sec, n_bars=seed_bars + advance_bars + 2, seed=207,
+    )
+    t0 = start + seed_bars * bar_sec
+    t1 = t0 + advance_bars * bar_sec
+    last_open = t1 - bar_sec
+    cutoff_ms = t1 * 1000
+    latest = cutoff_ms // 28_800_000 * 28_800_000
+    missing = latest - 6 * 28_800_000
+
+    http, calls, state = _make_exchange_http(klines, funding, bar_seconds=bar_sec, include_inflight=True)
+    hc = PerpHistoryCache()
+    state["now_close_sec"] = t0
+    asyncio.run(_fetch_all_with_retry((sym,), interval, t0 - bar_sec, t0 * 1000, http, 0, 0, hc))
+
+    # WS delivers intermediate bars up to last_open - bar_sec (misses final bar) and skips one older funding epoch.
+    for row in klines[sym]:
+        if t0 * 1000 <= int(row[0]) < last_open * 1000:
+            assert ingest_ws_kline_message(hc, _kline_row_to_ws_msg(sym, interval, row))
+    for f in funding[sym]:
+        ft = int(f["fundingTime"])
+        if t0 * 1000 < ft <= cutoff_ms and ft != missing:
+            assert record_settled_funding(hc, sym, ft, float(f["fundingRate"]))
+
+    state["now_close_sec"] = t1
+    calls.clear()
+    got_bars, got_f = asyncio.run(_fetch_all_with_retry((sym,), interval, last_open, cutoff_ms, http, 0, 0, hc))[sym]
+    f_limits = [c["limit"] for c in calls if c["path"].endswith("/fundingRate")]
+    assert f_limits == [4, n_funding]
+
+    cold_http, _, cold_state = _make_exchange_http(klines, funding, bar_seconds=bar_sec, include_inflight=True)
+    cold_state["now_close_sec"] = t1
+    cold_bars, cold_f = asyncio.run(_fetch_all_with_retry((sym,), interval, last_open, cutoff_ms, cold_http, 0, 0, None))[sym]
+    assert got_bars == cold_bars and got_f == cold_f
+
+
+def test_spurious_off_grid_ws_funding_rejected_and_healed_by_rest() -> None:
+    sym = "BTCUSDT"
+    start = 1_700_006_400
+    close_sec = start + 130 * 900
+    last_open = close_sec - 900
+    cutoff_ms = close_sec * 1000
+    latest = cutoff_ms // 28_800_000 * 28_800_000
+    klines, funding = _build_full_series((sym,), start_open_sec=start, bar_seconds=900, n_bars=131, seed=208)
+    http, calls, state = _make_exchange_http(klines, funding, bar_seconds=900, include_inflight=True)
+    state["now_close_sec"] = close_sec
+    hc = PerpHistoryCache()
+
+    cold_bars, cold_f = asyncio.run(_fetch_all_with_retry((sym,), "15m", last_open, cutoff_ms, http, 0, 0, hc))[sym]
+    assert ingest_ws_kline_message(hc, _kline_row_to_ws_msg(sym, "15m", klines[sym][129]))
+    assert record_settled_funding(hc, sym, latest - 14_400_000, 0.0099)
+    assert hc.try_get_ready_window("15m", sym, last_open, cutoff_ms, min_bars=80, target_closed=119, target_f=16) is None
+
+    calls.clear()
+    got_bars, got_f = asyncio.run(_fetch_all_with_retry((sym,), "15m", last_open, cutoff_ms, http, 0, 0, hc))[sym]
+    assert got_bars == cold_bars and got_f == cold_f
+    assert [c["limit"] for c in calls if c["path"].endswith("/fundingRate")] == [4]
+
+    # Spurious off-grid rate was pruned, so the complete-cache zero-HTTP fast path works again.
+    calls.clear()
+    assert asyncio.run(_fetch_all_with_retry((sym,), "15m", last_open, cutoff_ms, http, 0, 0, hc))[sym] == (cold_bars, cold_f)
+    assert calls == []
+
+
+def test_end_to_end_15m_and_1h_parity_after_masked_funding_gap(tmp_path: Path) -> None:
+    start = 1_700_006_400
+
+    # --- 15m end-to-end parity ---
+    cache_15 = _setup_15m_bundles(tmp_path)
+    klines_15, funding_15 = _build_full_series(MAJORS, start_open_sec=start, bar_seconds=900, n_bars=201, seed=209)
+    close_15 = start + 200 * 900
+    cutoff_15 = close_15 * 1000
+    missing_15 = (cutoff_15 // 28_800_000 * 28_800_000) - 28_800_000
+    http_15, _, state_15 = _make_exchange_http(klines_15, funding_15, bar_seconds=900, include_inflight=True)
+    state_15["now_close_sec"] = close_15
+    hc_15 = PerpHistoryCache()
+    for sym in MAJORS:
+        bars_s = [
+            [int(r[0]) // 1000, float(r[1]), float(r[2]), float(r[3]), float(r[4]), float(r[5]), float(r[7]), int(r[8]), float(r[9])]
+            for r in klines_15[sym] if int(r[6]) <= cutoff_15
+        ][-119:]
+        gapped_f = [
+            (int(f["fundingTime"]), float(f["fundingRate"])) for f in funding_15[sym]
+            if int(f["fundingTime"]) <= cutoff_15 and int(f["fundingTime"]) != missing_15
+        ][-16:]
+        hc_15.record_full_seed("15m", sym, bars_s, gapped_f, raw_f_len=16, unclosed_f=0, funding_ok=True, cutoff_ms=cutoff_15)
+        assert ingest_ws_kline_message(hc_15, _kline_row_to_ws_msg(sym, "15m", klines_15[sym][199]))
+    spot_15 = _spot_bars_from_klines(klines_15, close_15)
+    got_15 = asyncio.run(fetch_15m_perp_overlay(cache_15, spot_15, close_15, http_get_json=http_15, history_cache=hc_15))
+    cold_15 = asyncio.run(fetch_15m_perp_overlay(cache_15, spot_15, close_15, http_get_json=http_15, history_cache=PerpHistoryCache()))
+    _assert_15m_parity(got_15, cold_15)
+
+    # --- 1h end-to-end parity ---
+    cache_1h = _setup_1h_bundles(tmp_path)
+    klines_1h, funding_1h = _build_full_series(MAJORS, start_open_sec=start, bar_seconds=3600, n_bars=201, seed=210)
+    close_1h = start + 200 * 3600
+    cutoff_1h = close_1h * 1000
+    missing_1h = (cutoff_1h // 28_800_000 * 28_800_000) - 28_800_000
+    http_1h, _, state_1h = _make_exchange_http(klines_1h, funding_1h, bar_seconds=3600, include_inflight=True)
+    state_1h["now_close_sec"] = close_1h
+    hc_1h = PerpHistoryCache()
+    for sym in MAJORS:
+        bars_s = [
+            [int(r[0]) // 1000, float(r[1]), float(r[2]), float(r[3]), float(r[4]), float(r[5]), float(r[7]), int(r[8]), float(r[9])]
+            for r in klines_1h[sym] if int(r[6]) <= cutoff_1h
+        ][-167:]
+        gapped_f = [
+            (int(f["fundingTime"]), float(f["fundingRate"])) for f in funding_1h[sym]
+            if int(f["fundingTime"]) <= cutoff_1h and int(f["fundingTime"]) != missing_1h
+        ][-24:]
+        hc_1h.record_full_seed("1h", sym, bars_s, gapped_f, raw_f_len=24, unclosed_f=0, funding_ok=True, cutoff_ms=cutoff_1h)
+        assert ingest_ws_kline_message(hc_1h, _kline_row_to_ws_msg(sym, "1h", klines_1h[sym][199]))
+    got_1h = asyncio.run(fetch_1h_perp_signals(cache_1h, close_1h, symbols=MAJORS, http_get_json=http_1h, history_cache=hc_1h))
+    cold_1h = asyncio.run(fetch_1h_perp_signals(cache_1h, close_1h, symbols=MAJORS, http_get_json=http_1h, history_cache=PerpHistoryCache()))
+    _assert_1h_parity(got_1h, cold_1h)

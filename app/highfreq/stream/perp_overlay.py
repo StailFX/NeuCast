@@ -24,6 +24,14 @@ _INC_K_LIM, _INC_F_LIM = 4, 4
 _FUNDING_STEP_MS = 28_800_000
 
 
+def _complete_ws_funding(rows: list[tuple[int, float]], cutoff_ms: int, count: int) -> bool:
+    """Check the actual tail so older or off-grid rates cannot substitute for a settlement."""
+    latest = cutoff_ms // _FUNDING_STEP_MS * _FUNDING_STEP_MS
+    return count > 0 and len(rows) == count and all(
+        ts == latest - i * _FUNDING_STEP_MS for i, (ts, _) in enumerate(reversed(rows))
+    )
+
+
 def _trim_oldest(mapping: dict[int, Any], cap: int) -> bool:
     if len(mapping) <= cap:
         return False
@@ -41,6 +49,8 @@ class _Entry:
     funding_exhausted: bool = False
     funding_evicted: bool = False
     min_exhausted_cutoff_ms: int | None = None
+    rest_max_f: int | None = None
+    ws_only_funding: set[int] = field(default_factory=set)
 
 
 class PerpHistoryCache:
@@ -56,14 +66,15 @@ class PerpHistoryCache:
 
     def _merge_entry(self, interval: str, sym: str, rows: list[list[float]], f_rows: list[tuple[int, float]]) -> tuple[_Entry, int | None]:
         entry = self._entries.setdefault((interval, sym), _Entry({}, {}))
-        prev_max_f = max(entry.funding) if entry.funding else None
+        prev_rest_max_f = entry.rest_max_f
         entry.klines.update((int(r[0]), r) for r in rows)
         if _trim_oldest(entry.klines, self._max_k.get(interval, 512)):
             entry.ws_closed_opens = {k: v for k, v in entry.ws_closed_opens.items() if k in entry.klines}
         entry.funding.update((int(t), float(rate)) for t, rate in f_rows)
         if _trim_oldest(entry.funding, self._max_f):
             entry.funding_evicted = True
-        return entry, prev_max_f
+            entry.ws_only_funding.intersection_update(entry.funding)
+        return entry, prev_rest_max_f
 
     def can_incremental(self, interval: str, sym: str, last_open_sec: int) -> bool:
         bar_sec, full_k, _ = _CFG[interval]
@@ -82,6 +93,14 @@ class PerpHistoryCache:
         with self._lock:
             entry, _ = self._merge_entry(interval, sym, rows, f_rows)
             if funding_ok:
+                if f_rows:
+                    f_ts = {int(t) for t, _ in f_rows}
+                    min_f, max_f = min(f_ts), max(f_ts)
+                    for t in [k for k in entry.funding if min_f <= k <= cutoff_ms and k not in f_ts]:
+                        del entry.funding[t]
+                    entry.ws_only_funding.difference_update(f_ts)
+                    entry.ws_only_funding.intersection_update(entry.funding)
+                    entry.rest_max_f = max_f if entry.rest_max_f is None else max(entry.rest_max_f, max_f)
                 entry.funding_seeded = True
                 entry.funding_exhausted = raw_f_len < full_f and unclosed_f == 0
                 if entry.funding_exhausted:
@@ -94,7 +113,14 @@ class PerpHistoryCache:
     ) -> tuple[tuple[list[list[float]], list[tuple[int, float]]] | None, bool]:
         bar_sec, full_k, full_f = _CFG[interval]
         with self._lock:
-            entry, prev_max_f = self._merge_entry(interval, sym, rows, f_rows)
+            entry, prev_rest_max_f = self._merge_entry(interval, sym, rows, f_rows)
+            if funding_ok and f_rows:
+                f_ts = {int(t) for t, _ in f_rows}
+                min_f = min(f_ts)
+                for t in [k for k in entry.funding if min_f <= k <= cutoff_ms and k not in f_ts]:
+                    del entry.funding[t]
+                entry.ws_only_funding.difference_update(f_ts)
+                entry.ws_only_funding.intersection_update(entry.funding)
             has_final = any(int(r[0]) == last_open_sec for r in rows)
             if not (k_ok and funding_ok and entry.funding_seeded and has_final):
                 return None, has_final
@@ -104,7 +130,7 @@ class PerpHistoryCache:
                 return None, has_final
             if raw_f_len <= _INC_F_LIM and unclosed_f >= _INC_F_LIM:
                 return None, has_final
-            if f_rows and prev_max_f is not None and min(t for t, _ in f_rows) > prev_max_f and raw_f_len == _INC_F_LIM:
+            if f_rows and raw_f_len == _INC_F_LIM and (prev_rest_max_f is None or min(t for t, _ in f_rows) > prev_rest_max_f):
                 return None, has_final
             target_f = len(f_rows) if raw_f_len > _INC_F_LIM else max(0, full_f - unclosed_f)
             f_elig = [(t, entry.funding[t]) for t in sorted(entry.funding) if t <= cutoff_ms]
@@ -116,6 +142,16 @@ class PerpHistoryCache:
                 f_out = f_elig
             else:
                 return None, has_final
+            # A four-row refresh may leave an older WS gap or unverified WS rate.
+            # Request a full REST slice in that case, leaving REST-only windows independent of the WS cadence.
+            if any(t in entry.ws_only_funding for t, _ in f_out):
+                return None, has_final
+            ws_close_ms = entry.ws_closed_opens.get(last_open_sec)
+            if ws_close_ms is not None and ws_close_ms <= cutoff_ms and not _complete_ws_funding(f_out, cutoff_ms, full_f):
+                return None, has_final
+            if f_rows:
+                max_f = max(int(t) for t, _ in f_rows)
+                entry.rest_max_f = max_f if entry.rest_max_f is None else max(entry.rest_max_f, max_f)
             return ([entry.klines[t] for t in expected_opens], f_out), True
 
     def ingest_closed_kline(self, interval: str, sym: str, row: list[float], close_time_ms: int) -> None:
@@ -140,9 +176,12 @@ class PerpHistoryCache:
         with self._lock:
             for iv in _CFG:
                 entry = self._entries.setdefault((iv, sym_u), _Entry({}, {}))
+                if entry.funding.get(ts_ms) != rate:
+                    entry.ws_only_funding.add(ts_ms)
                 entry.funding[ts_ms] = rate
                 if _trim_oldest(entry.funding, self._max_f):
                     entry.funding_evicted = True
+                    entry.ws_only_funding.intersection_update(entry.funding)
 
     def try_get_ready_window(
         self, interval: str, sym: str, last_open_sec: int, cutoff_ms: int, *,
@@ -154,10 +193,9 @@ class PerpHistoryCache:
         if interval not in _CFG or cutoff_ms < 0 or not 1 <= min_bars <= target_closed or target_f < 1:
             return None
         bar_sec, sym_u = _CFG[interval][0], sym.strip().upper()
-        latest_8h_ms = (cutoff_ms // _FUNDING_STEP_MS) * _FUNDING_STEP_MS
         with self._lock:
             entry = self._entries.get((interval, sym_u))
-            if entry is None or len(entry.klines) < target_closed or latest_8h_ms not in entry.funding:
+            if entry is None or len(entry.klines) < target_closed or len(entry.funding) < target_f:
                 return None
             ws_close_ms = entry.ws_closed_opens.get(last_open_sec)
             if ws_close_ms is None or ws_close_ms > cutoff_ms:
@@ -165,10 +203,10 @@ class PerpHistoryCache:
             expected_opens = [last_open_sec - i * bar_sec for i in range(target_closed - 1, -1, -1)]
             if not all(t in entry.klines and entry.ws_closed_opens.get(t, 0) <= cutoff_ms for t in expected_opens):
                 return None
-            f_elig = [(t, entry.funding[t]) for t in sorted(entry.funding) if t <= cutoff_ms]
-            if len(f_elig) < target_f:
+            f_out = [(t, entry.funding[t]) for t in sorted(entry.funding) if t <= cutoff_ms][-target_f:]
+            if not _complete_ws_funding(f_out, cutoff_ms, target_f):
                 return None
-            return ([list(entry.klines[t]) for t in expected_opens], f_elig[-target_f:])
+            return ([list(entry.klines[t]) for t in expected_opens], f_out)
 
 
 _DEFAULT_HISTORY_CACHE = PerpHistoryCache()
