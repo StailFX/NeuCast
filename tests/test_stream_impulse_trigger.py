@@ -252,3 +252,52 @@ def test_long_run_o1_rolling_moments_match_numpy_after_evictions() -> None:
     exp_trd_z = (sum(r["trade_imb"] for r in win) - float(np.mean(prior_trd))) / float(np.std(prior_trd, ddof=1))
     assert math.isclose(ev.ofi_z, exp_ofi_z, rel_tol=1e-9, abs_tol=1e-9)
     assert math.isclose(ev.trade_z, exp_trd_z, rel_tol=1e-9, abs_tol=1e-9)
+
+
+@pytest.mark.parametrize("min_history", [0, 2, 29, True, False, 30.0])
+def test_min_history_requires_at_least_30_prior_windows(min_history: Any) -> None:
+    with pytest.raises(ValueError, match="^min_history must be an integer >= 30$"):
+        ImpulseDetector(min_history=min_history)
+
+
+@pytest.mark.parametrize("kwargs", [
+    {"window_sec": 0},
+    {"window_sec": True, "min_coverage_sec": 1},
+    {"window_sec": 60.0},
+    {"min_coverage_sec": 0},
+    {"min_coverage_sec": 61},
+    {"min_coverage_sec": True},
+    {"min_coverage_sec": 48.0},
+    {"cooldown_sec": -1},
+    {"cooldown_sec": False},
+    {"cooldown_sec": 1.5},
+    {"z_threshold": 0.0},
+    {"z_threshold": float("nan")},
+    {"z_threshold": True},
+    {"max_spread_bps": 0.0},
+    {"max_spread_bps": -1.0},
+    {"max_spread_bps": float("inf")},
+    {"max_spread_bps": True},
+    {"max_history": 29},
+    {"max_history": True},
+    {"max_history": 30.5},
+])
+def test_invalid_detector_configuration(kwargs: dict[str, Any]) -> None:
+    with pytest.raises(ValueError):
+        ImpulseDetector(**kwargs)
+
+
+@pytest.mark.parametrize("min_history", [2, 30, 35])
+def test_impulse_waits_for_strictly_prior_eligible_windows(min_history: int) -> None:
+    det = ImpulseDetector()
+    # The runtime floor must hold even if a caller lowers the public setting.
+    det.min_history = min_history
+    start = 1_700_000_000
+    required = max(30, min_history)
+    first_eligible = det.min_coverage_sec - 1
+    for i in range(first_eligible + required):
+        # The last warmup spike has only required - 1 prior eligible sums.
+        value = 500.0 if i == first_eligible + required - 1 else float(i % 5 - 2)
+        assert det.on_second(_sec_row(start + i, ofi=value, trade_imb=value)) is None
+    ev = det.on_second(_sec_row(start + first_eligible + required, ofi=10_000.0, trade_imb=10_000.0))
+    assert ev is not None and ev.direction == 1

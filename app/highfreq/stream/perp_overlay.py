@@ -148,33 +148,27 @@ class PerpHistoryCache:
         self, interval: str, sym: str, last_open_sec: int, cutoff_ms: int, *,
         min_bars: int, target_closed: int, target_f: int,
     ) -> tuple[list[list[float]], list[tuple[int, float]]] | None:
-        if interval not in _CFG or target_closed < min_bars or target_closed <= 0:
+        params = (last_open_sec, cutoff_ms, min_bars, target_closed, target_f)
+        if any(isinstance(v, bool) or not isinstance(v, int) for v in params):
+            return None
+        if interval not in _CFG or cutoff_ms < 0 or not 1 <= min_bars <= target_closed or target_f < 1:
             return None
         bar_sec, sym_u = _CFG[interval][0], sym.strip().upper()
+        latest_8h_ms = (cutoff_ms // _FUNDING_STEP_MS) * _FUNDING_STEP_MS
         with self._lock:
             entry = self._entries.get((interval, sym_u))
-            if entry is None:
+            if entry is None or len(entry.klines) < target_closed or latest_8h_ms not in entry.funding:
                 return None
             ws_close_ms = entry.ws_closed_opens.get(last_open_sec)
             if ws_close_ms is None or ws_close_ms > cutoff_ms:
                 return None
-            expected_opens = [last_open_sec - i * bar_sec for i in range(int(target_closed) - 1, -1, -1)]
+            expected_opens = [last_open_sec - i * bar_sec for i in range(target_closed - 1, -1, -1)]
             if not all(t in entry.klines and entry.ws_closed_opens.get(t, 0) <= cutoff_ms for t in expected_opens):
                 return None
-            if target_f <= 0:
-                f_out: list[tuple[int, float]] = []
-            else:
-                latest_8h_ms = (int(cutoff_ms) // _FUNDING_STEP_MS) * _FUNDING_STEP_MS
-                if latest_8h_ms not in entry.funding:
-                    return None
-                f_elig = [(t, entry.funding[t]) for t in sorted(entry.funding) if t <= cutoff_ms]
-                if len(f_elig) >= target_f:
-                    f_out = f_elig[-target_f:]
-                elif entry.funding_exhausted and not entry.funding_evicted and (entry.min_exhausted_cutoff_ms is None or cutoff_ms >= entry.min_exhausted_cutoff_ms):
-                    f_out = f_elig
-                else:
-                    return None
-            return ([list(entry.klines[t]) for t in expected_opens], f_out)
+            f_elig = [(t, entry.funding[t]) for t in sorted(entry.funding) if t <= cutoff_ms]
+            if len(f_elig) < target_f:
+                return None
+            return ([list(entry.klines[t]) for t in expected_opens], f_elig[-target_f:])
 
 
 _DEFAULT_HISTORY_CACHE = PerpHistoryCache()

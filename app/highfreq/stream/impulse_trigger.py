@@ -8,6 +8,15 @@ from typing import Any
 
 _DEFAULT_SYMBOLS: tuple[str, ...] = ("BTCUSDT", "ETHUSDT", "BNBUSDT")
 _MIN_STD = 1e-9
+_MIN_PRIOR_WINDOWS = 30
+
+
+def _is_strict_int(val: Any) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool)
+
+
+def _is_positive_finite(val: Any) -> bool:
+    return isinstance(val, (int, float)) and not isinstance(val, bool) and 0 < val < math.inf
 
 
 @dataclass(frozen=True, slots=True)
@@ -142,17 +151,25 @@ class ImpulseDetector:
         cooldown_sec: int = 15,
         max_spread_bps: float = 15.0,
         symbols: tuple[str, ...] = _DEFAULT_SYMBOLS,
-        min_history: int = 30,
+        min_history: int = _MIN_PRIOR_WINDOWS,
         max_history: int = 600,
     ) -> None:
-        if window_sec < 1 or not (1 <= min_coverage_sec <= window_sec):
+        if (
+            not _is_strict_int(window_sec)
+            or not _is_strict_int(min_coverage_sec)
+            or not 1 <= min_coverage_sec <= window_sec
+        ):
             raise ValueError("Invalid window_sec or min_coverage_sec")
-        if not (math.isfinite(z_threshold) and z_threshold > 0.0) or cooldown_sec < 0:
-            raise ValueError("Invalid z_threshold or cooldown_sec")
-        if not (math.isfinite(max_spread_bps) and max_spread_bps >= 0.0):
+        if not _is_strict_int(cooldown_sec) or cooldown_sec < 0:
+            raise ValueError("Invalid cooldown_sec")
+        if not _is_positive_finite(z_threshold):
+            raise ValueError("Invalid z_threshold")
+        if not _is_positive_finite(max_spread_bps):
             raise ValueError("Invalid max_spread_bps")
-        if min_history < 2 or max_history < min_history:
-            raise ValueError("Invalid min_history or max_history")
+        if not _is_strict_int(min_history) or min_history < _MIN_PRIOR_WINDOWS:
+            raise ValueError(f"min_history must be an integer >= {_MIN_PRIOR_WINDOWS}")
+        if not _is_strict_int(max_history) or max_history < min_history:
+            raise ValueError("Invalid max_history")
         clean = tuple(dict.fromkeys(s.strip().upper() for s in symbols if isinstance(s, str) and s.strip()))
         if not clean:
             raise ValueError("symbols must be non-empty")
@@ -215,7 +232,8 @@ class ImpulseDetector:
         ofi_60s, trade_60s = st.ofi_sum, st.trade_imb_sum
         event: ImpulseEvent | None = None
         cooldown_ok = st.last_trigger_sec is None or (s.ts_sec - st.last_trigger_sec) >= self.cooldown_sec
-        if len(st.ofi_hist) >= self.min_history and s.spread_bps <= self.max_spread_bps and cooldown_ok:
+        history_ready = len(st.ofi_hist) >= max(_MIN_PRIOR_WINDOWS, self.min_history)
+        if history_ready and s.spread_bps <= self.max_spread_bps and cooldown_ok:
             ofi_mean, ofi_std = st.ofi_hist.mean_std()
             trade_mean, trade_std = st.trade_hist.mean_std()
             if ofi_std >= _MIN_STD and trade_std >= _MIN_STD:

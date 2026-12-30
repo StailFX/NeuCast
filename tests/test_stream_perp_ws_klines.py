@@ -147,9 +147,12 @@ def test_parse_usdm_kline_frame_causality_and_validation() -> None:
 
     # In-flight frame must NEVER enter PerpHistoryCache
     hc = PerpHistoryCache()
+    latest_8h_ms = (((open_sec + 900) * 1000) // 28_800_000) * 28_800_000
+    assert record_settled_funding(hc, "BTCUSDT", latest_8h_ms, 0.0001) is True
     assert ingest_ws_kline_message(hc, _kline_row_to_ws_msg("BTCUSDT", "15m", raw_15m, closed=False)) is False
-    assert hc.try_get_ready_window("15m", "BTCUSDT", open_sec, (open_sec + 900) * 1000, min_bars=1, target_closed=1, target_f=0) is None
+    assert hc.try_get_ready_window("15m", "BTCUSDT", open_sec, (open_sec + 900) * 1000, min_bars=1, target_closed=1, target_f=1) is None
     assert ingest_ws_kline_message(hc, _kline_row_to_ws_msg("BTCUSDT", "15m", raw_15m, closed=True)) is True
+    assert hc.try_get_ready_window("15m", "BTCUSDT", open_sec, (open_sec + 900) * 1000, min_bars=1, target_closed=1, target_f=1) is not None
 
 
 def test_record_settled_funding_validation() -> None:
@@ -399,4 +402,75 @@ def test_consume_usdm_kline_feed_ingests_only_closed_frames() -> None:
         )
 
     asyncio.run(_run())
-    assert hc.try_get_ready_window("15m", "BTCUSDT", open_sec, (open_sec + 900) * 1000, min_bars=1, target_closed=1, target_f=0) is not None
+    cutoff_ms = (open_sec + 900) * 1000
+    # Without settled funding in cache, try_get_ready_window must return None
+    assert hc.try_get_ready_window("15m", "BTCUSDT", open_sec, cutoff_ms, min_bars=1, target_closed=1, target_f=1) is None
+    assert hc.try_get_ready_window("15m", "BTCUSDT", open_sec, cutoff_ms, min_bars=1, target_closed=1, target_f=0) is None
+    # Once settled funding for latest 8h boundary is present, ready window is returned
+    latest_8h_ms = (cutoff_ms // 28_800_000) * 28_800_000
+    assert record_settled_funding(hc, "BTCUSDT", latest_8h_ms, 0.0001) is True
+    assert hc.try_get_ready_window("15m", "BTCUSDT", open_sec, cutoff_ms, min_bars=1, target_closed=1, target_f=1) is not None
+
+
+def test_ready_window_requires_integer_targets_and_full_settled_funding() -> None:
+    hc = PerpHistoryCache()
+    open_sec = 1_700_006_400
+    cutoff_ms = (open_sec + 900) * 1000
+    latest_8h_ms = (cutoff_ms // 28_800_000) * 28_800_000
+    klines, _ = _build_full_series(("BTCUSDT",), start_open_sec=open_sec, bar_seconds=900, n_bars=1, seed=205)
+    assert ingest_ws_kline_message(hc, _kline_row_to_ws_msg("BTCUSDT", "15m", klines["BTCUSDT"][0]))
+
+    args = ("15m", "BTCUSDT", open_sec, cutoff_ms)
+    for target_f in (0, -1):
+        assert hc.try_get_ready_window(*args, min_bars=1, target_closed=1, target_f=target_f) is None
+
+    # A short REST seed marks funding exhausted. A future epoch cannot fill the gap.
+    latest = (latest_8h_ms, 0.0001)
+    hc.record_full_seed(
+        "15m", "BTCUSDT", [], [latest], raw_f_len=1, unclosed_f=0, funding_ok=True, cutoff_ms=cutoff_ms,
+    )
+    assert record_settled_funding(hc, "BTCUSDT", latest_8h_ms + 28_800_000, 0.0002)
+    assert hc.try_get_ready_window(*args, min_bars=1, target_closed=1, target_f=16) is None
+    assert hc.try_get_ready_window(*args, min_bars=1, target_closed=1, target_f=2) is None
+    ready = hc.try_get_ready_window(*args, min_bars=1, target_closed=1, target_f=1)
+    assert ready is not None and ready[1] == [latest]
+
+    # Validate each count independently against an otherwise ready cache.
+    for field in ("min_bars", "target_closed", "target_f"):
+        for bad_count in (0, -1, -5, False, True, 1.0):
+            counts: dict[str, Any] = {"min_bars": 1, "target_closed": 1, "target_f": 1}
+            counts[field] = bad_count
+            assert hc.try_get_ready_window(*args, **counts) is None, counts
+    assert hc.try_get_ready_window(*args, min_bars=2, target_closed=1, target_f=1) is None
+
+
+@pytest.mark.parametrize("stale", [False, True], ids=["missing", "stale"])
+def test_ws_closed_bars_fall_back_to_rest_without_latest_funding(tmp_path: Path, stale: bool) -> None:
+    cache = _setup_15m_bundles(tmp_path)
+    start_open = 1_700_006_400
+    klines, funding = _build_full_series(MAJORS, start_open_sec=start_open, bar_seconds=900, n_bars=150, seed=205)
+    t_close = start_open + 130 * 900
+    cutoff_ms = t_close * 1000
+    latest_8h_ms = (cutoff_ms // 28_800_000) * 28_800_000
+    hc = PerpHistoryCache()
+    for sym in MAJORS:
+        closed = [row for row in klines[sym] if int(row[6]) <= cutoff_ms][-119:]
+        assert len(closed) == 119
+        for row in closed:
+            assert ingest_ws_kline_message(hc, _kline_row_to_ws_msg(sym, "15m", row))
+        if stale:
+            older = [f for f in funding[sym] if int(f["fundingTime"]) < latest_8h_ms][-16:]
+            assert len(older) == 16
+            for f in older:
+                assert record_settled_funding(hc, sym, int(f["fundingTime"]), float(f["fundingRate"]))
+        assert hc.try_get_ready_window(
+            "15m", sym, t_close - 900, cutoff_ms, min_bars=80, target_closed=119, target_f=16,
+        ) is None
+
+    http, calls, state = _make_exchange_http(klines, funding, bar_seconds=900, include_inflight=True)
+    state["now_close_sec"] = t_close
+    spot = _spot_bars_from_klines(klines, t_close)
+    result = asyncio.run(fetch_15m_perp_overlay(cache, spot, t_close, http_get_json=http, history_cache=hc))
+    assert result is not None
+    requests = [(c["symbol"], c["limit"]) for c in calls if c["path"].endswith("/fundingRate")]
+    assert sorted(requests) == sorted((sym, 16) for sym in MAJORS)
