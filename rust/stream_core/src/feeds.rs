@@ -11,8 +11,20 @@ use tungstenite::{
 type Socket = WebSocket<MaybeTlsStream<TcpStream>>;
 type FeedResult<T> = Result<T, Box<dyn std::error::Error>>;
 
-fn url(venue: &str) -> String {
+pub fn url(venue: &str) -> String {
+    url_with_mode(venue, false)
+}
+
+pub fn url_with_mode(venue: &str, fast: bool) -> String {
     let (host, suffixes): (&str, &[&str]) = match venue {
+        "spot" if fast => (
+            "stream.binance.com:9443",
+            &["bookTicker", "depth@100ms", "trade"],
+        ),
+        "usdm" if fast => (
+            "fstream.binance.com",
+            &["bookTicker", "depth@0ms", "trade", "markPrice@1s"],
+        ),
         "spot" => ("stream.binance.com:9443", &["depth20@100ms", "trade"]),
         "usdm" => (
             "fstream.binance.com",
@@ -80,12 +92,16 @@ fn consume(ws: &mut Socket, mut send: impl FnMut(i64, Value) -> bool) -> FeedRes
 }
 
 /// One blocking reader per public venue. Backpressure comes from the caller's bounded sink.
-pub fn start(send: impl Fn(&'static str, i64, Value) -> bool + Send + Sync + 'static) {
+pub fn start(fast: bool, send: impl Fn(&'static str, i64, Value) -> bool + Send + Sync + 'static) {
     let send = Arc::new(send);
     for venue in ["spot", "usdm"] {
         let send = Arc::clone(&send);
         thread::spawn(move || {
-            let uri = url(venue);
+            let uri = if fast {
+                url_with_mode(venue, true)
+            } else {
+                url(venue)
+            };
             let mut delay = 1;
             loop {
                 let result = dial(&uri, Duration::from_secs(10)).and_then(|mut ws| {

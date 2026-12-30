@@ -2,6 +2,7 @@ use serde_json::{Map, Value};
 
 use crate::bar_ring::SpotBarRings;
 use crate::ofi::L2Snapshot;
+use crate::orderbook::{reconstruct, BookSnapshot, BookUpdate, LocalBook};
 use crate::second_bucket::VenueBucketer;
 use crate::types::{
     parse_int, parse_num, MarkInfo, OutputEvent, SecondRow, Symbol, Venue, MAX_SPREAD_BPS,
@@ -13,6 +14,9 @@ pub struct StreamEngine {
     spot: VenueBucketer,
     usdm: VenueBucketer,
     bars: SpotBarRings,
+    spot_books: [LocalBook; 3],
+    usdm_books: [LocalBook; 3],
+    pub book_ticker_standalone: bool,
 }
 
 impl StreamEngine {
@@ -29,6 +33,10 @@ impl StreamEngine {
 
     pub fn command(&mut self, obj: &Map<String, Value>) -> Vec<OutputEvent> {
         match obj.get("op").and_then(Value::as_str) {
+            Some("seed_book") => {
+                self.seed_book(obj);
+                Vec::new()
+            }
             Some("compact_bars") => {
                 self.bars.enable_compact_bars();
                 vec![OutputEvent::CompactReady]
@@ -46,6 +54,22 @@ impl StreamEngine {
             Some("watermark") => self.handle_watermark(obj),
             _ => Vec::new(),
         }
+    }
+
+    fn books(&mut self, venue: Venue) -> &mut [LocalBook; 3] {
+        match venue {
+            Venue::Spot => &mut self.spot_books,
+            Venue::Usdm => &mut self.usdm_books,
+        }
+    }
+
+    pub fn seed_book(&mut self, obj: &Map<String, Value>) -> Option<(Symbol, bool, bool)> {
+        let venue = Venue::from_exact(obj.get("venue")?.as_str()?)?;
+        let symbol = Symbol::from_exact(obj.get("symbol")?.as_str()?)?;
+        let book = &mut self.books(venue)[symbol.index()];
+        let resets = book.gap_resets;
+        let synced = book.seed(obj);
+        Some((symbol, synced, book.gap_resets != resets))
     }
 
     fn handle_seed(&mut self, obj: &Map<String, Value>) -> Option<()> {
@@ -139,6 +163,23 @@ impl StreamEngine {
     }
 
     pub fn frame(&mut self, venue: Venue, recv_ms: i64, msg: &Map<String, Value>) -> Vec<OutputEvent> {
+        match self.fast_frame(venue, recv_ms, msg) {
+            Some(BookUpdate::Snapshot(book)) => self.apply_book(venue, book),
+            Some(_) => Vec::new(),
+            None => self.legacy_frame(venue, recv_ms, msg),
+        }
+    }
+
+    pub fn fast_frame(&mut self, venue: Venue, recv_ms: i64, msg: &Map<String, Value>) -> Option<BookUpdate> {
+        let standalone = self.book_ticker_standalone;
+        reconstruct(self.books(venue), venue, msg, recv_ms, standalone)
+    }
+
+    pub fn apply_book(&mut self, venue: Venue, book: BookSnapshot) -> Vec<OutputEvent> {
+        self.apply_snapshot(venue, book.symbol, book.snapshot)
+    }
+
+    pub fn legacy_frame(&mut self, venue: Venue, recv_ms: i64, msg: &Map<String, Value>) -> Vec<OutputEvent> {
         let stream = msg.get("stream").and_then(Value::as_str).unwrap_or("");
         let data = match msg.get("data") {
             Some(Value::Object(d)) => d,
@@ -205,6 +246,10 @@ impl StreamEngine {
         let Some(now_ms) = obj.get("now_ms").and_then(Value::as_i64).filter(|&t| t >= 0) else {
             return Vec::new();
         };
+        self.watermark(now_ms)
+    }
+
+    pub fn watermark(&mut self, now_ms: i64) -> Vec<OutputEvent> {
         for row in self.spot.flush_watermark(now_ms) {
             self.bars.ingest_second(row.symbol, row);
         }
@@ -218,7 +263,12 @@ impl StreamEngine {
         if !self.live {
             return Vec::new();
         }
-        let mut out: Vec<OutputEvent> = usdm_rows.into_iter().map(to_usdm_quote).collect();
+        // A valid update can still be queued when the next packet breaks
+        // continuity. Never publish that open second while awaiting reseed.
+        let mut out: Vec<OutputEvent> = usdm_rows.into_iter()
+            .filter(|row| !self.usdm_books[row.symbol.index()].desynced())
+            .map(to_usdm_quote)
+            .collect();
         out.extend(self.bars.collect_ready_events(&wms));
         out
     }

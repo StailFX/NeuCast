@@ -31,7 +31,7 @@ fn main() -> io::Result<()> {
     let mut runtime = Runtime::default();
     let mut output = io::stdout().lock();
     loop {
-        let input = match rx.recv_timeout(Duration::from_millis(100)) {
+        let input = match rx.recv_timeout(Duration::from_millis(20)) {
             Ok(Input::End(result)) => return result,
             Ok(input) => input,
             Err(RecvTimeoutError::Timeout) => Input::Clock,

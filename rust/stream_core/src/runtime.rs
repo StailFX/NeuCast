@@ -2,7 +2,9 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use std::io::{self, Write};
 use std::sync::mpsc::SyncSender;
-use stream_core::{engine::StreamEngine, execution::Execution, types::Venue};
+use stream_core::{
+    engine::StreamEngine, execution::Execution, orderbook::BookUpdate, types::Venue,
+};
 
 pub enum Input {
     Command(String),
@@ -11,12 +13,18 @@ pub enum Input {
     End(io::Result<()>),
 }
 
+struct AutoWatermark {
+    interval_ms: i64,
+    next_ms: i64,
+}
+
 #[derive(Default)]
 pub struct Runtime {
     engine: StreamEngine,
     live: bool,
     native: bool,
     execution: Option<Execution>,
+    auto_watermark: Option<AutoWatermark>,
 }
 
 fn emit(out: &mut impl Write, events: impl IntoIterator<Item = impl Serialize>) -> io::Result<()> {
@@ -35,8 +43,11 @@ impl Runtime {
         tx: &SyncSender<Input>,
         out: &mut impl Write,
     ) -> io::Result<()> {
+        let mut flush = !matches!(input, Input::Clock);
         if let Some(sim) = &mut self.execution {
-            emit(out, sim.expire(now))?;
+            let expired = sim.expire(now);
+            flush |= !expired.is_empty();
+            emit(out, expired)?;
         }
         match input {
             Input::Frame(venue, recv, msg) => {
@@ -51,7 +62,22 @@ impl Runtime {
             }
             Input::Clock | Input::End(_) => {}
         }
-        out.flush()
+        if let Some(clock) = &mut self.auto_watermark {
+            if now >= clock.next_ms {
+                // A repeated cutoff within this second cannot drain any more
+                // rows: the bucketers already reject updates at or below it.
+                let until_boundary = 1000 - now.rem_euclid(1000);
+                clock.next_ms = now.saturating_add(clock.interval_ms.max(until_boundary));
+                flush = true;
+                // The manual bucketer holds back 250ms for late arrivals.
+                // Opt-in wall-clock mode closes through the last full second.
+                emit(out, self.engine.watermark(now.saturating_add(250)))?;
+            }
+        }
+        if flush {
+            out.flush()?;
+        }
+        Ok(())
     }
 
     fn command(
@@ -62,13 +88,66 @@ impl Runtime {
         out: &mut impl Write,
     ) -> io::Result<()> {
         match cmd["op"].as_str() {
-            Some("start_feeds") if self.live && !self.native => {
+            Some("auto_watermark") => {
+                if let Some(ms) = cmd["interval_ms"]
+                    .as_i64()
+                    .filter(|v| (10..=1000).contains(v))
+                {
+                    self.auto_watermark = Some(AutoWatermark {
+                        interval_ms: ms,
+                        next_ms: now.saturating_add(ms),
+                    });
+                    emit(
+                        out,
+                        [json!({"type":"auto_watermark_ready", "interval_ms":ms})],
+                    )?;
+                }
+                Ok(())
+            }
+            Some("seed_book") => {
+                if let Some((symbol, synced, reset)) =
+                    self.engine.seed_book(cmd.as_object().unwrap())
+                {
+                    emit(
+                        out,
+                        [json!({"type":"book_seeded", "venue":cmd["venue"],
+                        "symbol":symbol.as_str(), "synced":synced})],
+                    )?;
+                    if reset {
+                        emit(
+                            out,
+                            [
+                                json!({"type":"book_desync", "venue":cmd["venue"], "symbol":symbol.as_str()}),
+                            ],
+                        )?;
+                    }
+                }
+                Ok(())
+            }
+            Some("book_ticker_standalone") => {
+                if let Some(enabled) = cmd["enabled"].as_bool() {
+                    self.engine.book_ticker_standalone = enabled;
+                }
+                Ok(())
+            }
+            Some(mode @ ("start_feeds" | "start_fast_feeds")) if self.live && !self.native => {
+                let fast = mode == "start_fast_feeds";
+                if fast {
+                    if let Some(enabled) = cmd["book_ticker_standalone"].as_bool() {
+                        self.engine.book_ticker_standalone = enabled;
+                    }
+                }
                 let sender = tx.clone();
-                crate::feeds::start(move |v, recv, msg| {
+                crate::feeds::start(fast, move |v, recv, msg| {
                     sender.send(Input::Frame(v, recv, msg)).is_ok()
                 });
                 self.native = true;
-                emit(out, [json!({"type":"native_ready"})])
+                let ready = if fast {
+                    "fast_feeds_ready"
+                } else {
+                    "native_ready"
+                };
+                emit(out, [json!({"type":ready})])
             }
             Some("start_execution") if self.live && self.execution.is_none() => {
                 self.execution = Some(Execution::default());
@@ -107,10 +186,31 @@ impl Runtime {
         out: &mut impl Write,
     ) -> io::Result<()> {
         if let Some(obj) = msg.as_object() {
-            if let (Venue::Usdm, Some(sim)) = (venue, &mut self.execution) {
-                emit(out, sim.depth(msg, recv, now))?;
+            match self.engine.fast_frame(venue, recv, obj) {
+                Some(BookUpdate::Snapshot(book)) => {
+                    if let (Venue::Usdm, Some(sim)) = (venue, &mut self.execution) {
+                        emit(out, sim.depth(&book, recv, now))?;
+                    }
+                    emit(out, self.engine.apply_book(venue, book))?;
+                }
+                Some(BookUpdate::Desync(sym)) => {
+                    let venue = match venue {
+                        Venue::Spot => "spot",
+                        Venue::Usdm => "usdm",
+                    };
+                    emit(
+                        out,
+                        [json!({"type":"book_desync","venue":venue,"symbol":sym.as_str()})],
+                    )?;
+                }
+                Some(BookUpdate::Ignored) => {}
+                None => {
+                    if let (Venue::Usdm, Some(sim)) = (venue, &mut self.execution) {
+                        emit(out, sim.depth(msg, recv, now))?;
+                    }
+                    emit(out, self.engine.legacy_frame(venue, recv, obj))?;
+                }
             }
-            emit(out, self.engine.frame(venue, recv, obj))?;
         }
         Ok(())
     }
