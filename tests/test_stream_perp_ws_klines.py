@@ -1,0 +1,402 @@
+"""Tests for zero-REST Binance USDM 15m/1h WS closed-kline ingestion and cache fast path."""
+from __future__ import annotations
+
+import asyncio
+import json
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from app.highfreq import multi_horizon_arena as arena
+from app.highfreq.stream.bundle_cache import MAJORS
+from app.highfreq.stream.perp_overlay import (
+    PerpHistoryCache,
+    fetch_1h_perp_signals,
+    fetch_15m_perp_overlay,
+)
+from app.highfreq.stream.perp_ws_klines import (
+    consume_usdm_kline_feed,
+    ingest_ws_kline_message,
+    parse_usdm_kline_frame,
+    record_settled_funding,
+    usdm_kline_stream_url,
+)
+from tests.test_stream_perp_overlay import (
+    _assert_1h_parity,
+    _assert_15m_parity,
+    _build_full_series,
+    _make_exchange_http,
+    _setup_1h_bundles,
+    _setup_15m_bundles,
+    _spot_bars_from_klines,
+)
+
+
+def _kline_row_to_ws_msg(
+    sym: str,
+    interval: str,
+    raw_row: list[Any],
+    *,
+    closed: Any = True,
+    wrapped: bool = True,
+) -> dict[str, Any]:
+    """Convert a Binance REST kline row into a USDM WebSocket kline frame."""
+    data = {
+        "e": "kline",
+        "E": int(raw_row[6]) + 1,
+        "s": sym,
+        "k": {
+            "t": int(raw_row[0]),
+            "T": int(raw_row[6]),
+            "s": sym,
+            "i": interval,
+            "o": str(raw_row[1]),
+            "c": str(raw_row[4]),
+            "h": str(raw_row[2]),
+            "l": str(raw_row[3]),
+            "v": str(raw_row[5]),
+            "n": int(raw_row[8]),
+            "x": closed,
+            "q": str(raw_row[7]),
+            "V": str(raw_row[9]),
+        },
+    }
+    if not wrapped:
+        return data
+    return {"stream": f"{sym.lower()}@kline_{interval}", "data": data}
+
+
+def test_usdm_kline_stream_url_default_and_validation() -> None:
+    url = usdm_kline_stream_url()
+    assert url.startswith("wss://fstream.binance.com/stream?streams=")
+    streams = url.split("?streams=", 1)[1].split("/")
+    assert streams[0] == "btcusdt@kline_15m"
+    assert len(streams) == len(arena.DEFAULT_UNIVERSE_15) * 2
+    for sym in arena.DEFAULT_UNIVERSE_15:
+        assert f"{sym.lower()}@kline_15m" in streams
+        assert f"{sym.lower()}@kline_1h" in streams
+
+    custom = usdm_kline_stream_url(symbols=("BTCUSDT", "ETHUSDT", "btcusdt"), intervals=("15m",))
+    assert custom == "wss://fstream.binance.com/stream?streams=btcusdt@kline_15m/ethusdt@kline_15m"
+
+    with pytest.raises(ValueError):
+        usdm_kline_stream_url(symbols=(), intervals=("15m",))
+    with pytest.raises(ValueError):
+        usdm_kline_stream_url(symbols=("BTCUSDT",), intervals=())
+    with pytest.raises(ValueError):
+        usdm_kline_stream_url(symbols=("BTCUSDT",), intervals=("5m",))
+
+
+def test_parse_usdm_kline_frame_causality_and_validation() -> None:
+    open_sec = 1_700_006_400
+    raw_15m = [
+        open_sec * 1000,
+        "45000.5",
+        "45120.0",
+        "44950.25",
+        "45080.75",
+        "321.5",
+        (open_sec + 900) * 1000 - 1,
+        "14493561.25",
+        1842,
+        "170.25",
+        "0",
+        "0",
+    ]
+
+    # Wrapped and unwrapped closed 15m frame
+    for wrapped in (True, False):
+        parsed = parse_usdm_kline_frame(_kline_row_to_ws_msg("BTCUSDT", "15m", raw_15m, closed=True, wrapped=wrapped))
+        assert parsed is not None
+        sym, interval, row, close_ms = parsed
+        assert sym == "BTCUSDT"
+        assert interval == "15m"
+        assert close_ms == (open_sec + 900) * 1000 - 1
+        assert row == [open_sec, 45000.5, 45120.0, 44950.25, 45080.75, 321.5, 14493561.25, 1842, 170.25]
+
+    # CRITICAL CAUSALITY GATE: in-flight k.x is not strictly True -> rejected
+    for bad_x in (False, None, 1, "true", 0):
+        assert parse_usdm_kline_frame(_kline_row_to_ws_msg("BTCUSDT", "15m", raw_15m, closed=bad_x)) is None
+
+    # Unsupported interval, non-kline event, non-dict
+    assert parse_usdm_kline_frame(_kline_row_to_ws_msg("BTCUSDT", "5m", raw_15m, closed=True)) is None
+    assert parse_usdm_kline_frame({"e": "markPriceUpdate", "s": "BTCUSDT"}) is None
+    assert parse_usdm_kline_frame("not-a-dict") is None  # type: ignore[arg-type]
+
+    # Misaligned open_sec, out-of-range close_time_ms, non-finite price, inverted high/low, symbol mismatch
+    bad_open = list(raw_15m)
+    bad_open[0] = (open_sec + 60) * 1000
+    assert parse_usdm_kline_frame(_kline_row_to_ws_msg("BTCUSDT", "15m", bad_open)) is None
+
+    bad_close = list(raw_15m)
+    bad_close[6] = (open_sec + 900) * 1000 + 1
+    assert parse_usdm_kline_frame(_kline_row_to_ws_msg("BTCUSDT", "15m", bad_close)) is None
+
+    bad_nan = list(raw_15m)
+    bad_nan[4] = "nan"
+    assert parse_usdm_kline_frame(_kline_row_to_ws_msg("BTCUSDT", "15m", bad_nan)) is None
+
+    bad_hl = list(raw_15m)
+    bad_hl[2], bad_hl[3] = "44000.0", "46000.0"
+    assert parse_usdm_kline_frame(_kline_row_to_ws_msg("BTCUSDT", "15m", bad_hl)) is None
+
+    mismatch = _kline_row_to_ws_msg("BTCUSDT", "15m", raw_15m, wrapped=False)
+    mismatch["k"]["s"] = "ETHUSDT"
+    assert parse_usdm_kline_frame(mismatch) is None
+
+    # In-flight frame must NEVER enter PerpHistoryCache
+    hc = PerpHistoryCache()
+    assert ingest_ws_kline_message(hc, _kline_row_to_ws_msg("BTCUSDT", "15m", raw_15m, closed=False)) is False
+    assert hc.try_get_ready_window("15m", "BTCUSDT", open_sec, (open_sec + 900) * 1000, min_bars=1, target_closed=1, target_f=0) is None
+    assert ingest_ws_kline_message(hc, _kline_row_to_ws_msg("BTCUSDT", "15m", raw_15m, closed=True)) is True
+
+
+def test_record_settled_funding_validation() -> None:
+    hc = PerpHistoryCache()
+    t_8h = (1_700_006_400 // 28_800) * 28_800 * 1000
+    assert record_settled_funding(hc, "btcusdt", t_8h, 0.0001) is True
+    assert record_settled_funding(hc, "", t_8h, 0.0001) is False
+    assert record_settled_funding(hc, "BTCUSDT", 0, 0.0001) is False
+    assert record_settled_funding(hc, "BTCUSDT", True, 0.0001) is False  # type: ignore[arg-type]
+    assert record_settled_funding(hc, "BTCUSDT", t_8h, float("nan")) is False
+    assert record_settled_funding(hc, "BTCUSDT", t_8h, float("inf")) is False
+    assert record_settled_funding(hc, "BTCUSDT", t_8h, True) is False  # type: ignore[arg-type]
+
+
+def test_15m_zero_rest_fast_path_exact_parity_and_funding_rollover(tmp_path: Path) -> None:
+    cache = _setup_15m_bundles(tmp_path)
+    start_open = 1_700_006_400
+    klines, funding = _build_full_series(MAJORS, start_open_sec=start_open, bar_seconds=900, n_bars=220, seed=201)
+    http, calls, state = _make_exchange_http(klines, funding, bar_seconds=900, include_inflight=True)
+    hc = PerpHistoryCache()
+
+    # Pick t1 = 2 bars before an 8h funding boundary so:
+    # - t2 = t1 + 900 stays inside the same 8h epoch -> 0 HTTP requests!
+    # - t3 = t1 + 2*900 crosses the 8h boundary without WS funding -> falls back to incremental limit=4!
+    # - t4 = t1 + 3*900 is inside the new 8h epoch -> 0 HTTP requests again!
+    base_8h = ((start_open + 135 * 900) // 28_800) * 28_800 + 28_800
+    t1 = base_8h - 2 * 900
+    t2 = base_8h - 900
+    t3 = base_8h
+    t4 = base_8h + 900
+
+    # Cold seed at t1
+    state["now_close_sec"] = t1
+    res1 = asyncio.run(fetch_15m_perp_overlay(cache, _spot_bars_from_klines(klines, t1), t1, http_get_json=http, history_cache=hc))
+    assert res1 is not None
+
+    # Deliver closed 15m WS bar for t2 (open_sec = t2 - 900 = t1)
+    for sym in MAJORS:
+        row_t2 = next(r for r in klines[sym] if int(r[0]) == (t2 - 900) * 1000)
+        assert ingest_ws_kline_message(hc, _kline_row_to_ws_msg(sym, "15m", row_t2, closed=True)) is True
+
+    def forbidden_http(url: str) -> Any:
+        raise AssertionError(f"Zero-REST fast path must not invoke HTTP: {url}")
+
+    spot2 = _spot_bars_from_klines(klines, t2)
+    ws_res2 = asyncio.run(fetch_15m_perp_overlay(cache, spot2, t2, http_get_json=forbidden_http, history_cache=hc))
+
+    cold_http, _, cold_state = _make_exchange_http(klines, funding, bar_seconds=900, include_inflight=True)
+    cold_state["now_close_sec"] = t2
+    cold_res2 = asyncio.run(fetch_15m_perp_overlay(cache, spot2, t2, http_get_json=cold_http, history_cache=PerpHistoryCache()))
+    _assert_15m_parity(ws_res2, cold_res2)
+
+    # At t3 (crosses 8h funding boundary at base_8h), ingest WS kline ONLY (no funding yet) -> must fallback to REST!
+    for sym in MAJORS:
+        row_t3 = next(r for r in klines[sym] if int(r[0]) == (t3 - 900) * 1000)
+        assert ingest_ws_kline_message(hc, _kline_row_to_ws_msg(sym, "15m", row_t3, closed=True)) is True
+
+    state["now_close_sec"] = t3
+    spot3 = _spot_bars_from_klines(klines, t3)
+    res3 = asyncio.run(fetch_15m_perp_overlay(cache, spot3, t3, http_get_json=http, history_cache=hc))
+    k_lims_t3 = [c["limit"] for c in calls if c["close_sec"] == t3 and c["path"].endswith("/klines")]
+    assert k_lims_t3 == [4, 4, 4]
+    cold_state["now_close_sec"] = t3
+    cold_res3 = asyncio.run(fetch_15m_perp_overlay(cache, spot3, t3, http_get_json=cold_http, history_cache=PerpHistoryCache()))
+    _assert_15m_parity(res3, cold_res3)
+
+    # At t4 (same new 8h epoch), WS kline arrives -> back to 0 HTTP requests!
+    for sym in MAJORS:
+        row_t4 = next(r for r in klines[sym] if int(r[0]) == (t4 - 900) * 1000)
+        assert ingest_ws_kline_message(hc, _kline_row_to_ws_msg(sym, "15m", row_t4, closed=True)) is True
+    spot4 = _spot_bars_from_klines(klines, t4)
+    ws_res4 = asyncio.run(fetch_15m_perp_overlay(cache, spot4, t4, http_get_json=forbidden_http, history_cache=hc))
+    cold_state["now_close_sec"] = t4
+    cold_res4 = asyncio.run(fetch_15m_perp_overlay(cache, spot4, t4, http_get_json=cold_http, history_cache=PerpHistoryCache()))
+    _assert_15m_parity(ws_res4, cold_res4)
+
+
+def test_15m_zero_rest_across_8h_boundary_when_funding_ingested(tmp_path: Path) -> None:
+    cache = _setup_15m_bundles(tmp_path)
+    start_open = 1_700_006_400
+    klines, funding = _build_full_series(MAJORS, start_open_sec=start_open, bar_seconds=900, n_bars=220, seed=202)
+    http, _, state = _make_exchange_http(klines, funding, bar_seconds=900, include_inflight=True)
+    hc = PerpHistoryCache()
+
+    base_8h = ((start_open + 135 * 900) // 28_800) * 28_800 + 28_800
+    t1 = base_8h - 900
+    t2 = base_8h  # crosses 8h funding boundary
+
+    state["now_close_sec"] = t1
+    assert asyncio.run(fetch_15m_perp_overlay(cache, _spot_bars_from_klines(klines, t1), t1, http_get_json=http, history_cache=hc)) is not None
+
+    for sym in MAJORS:
+        row_t2 = next(r for r in klines[sym] if int(r[0]) == (t2 - 900) * 1000)
+        f_t2 = next(f for f in funding[sym] if int(f["fundingTime"]) == base_8h * 1000)
+        assert ingest_ws_kline_message(hc, _kline_row_to_ws_msg(sym, "15m", row_t2, closed=True)) is True
+        assert record_settled_funding(hc, sym, int(f_t2["fundingTime"]), float(f_t2["fundingRate"])) is True
+
+    def forbidden_http(url: str) -> Any:
+        raise AssertionError(f"Expected 0 HTTP calls with settled funding ingested: {url}")
+
+    spot2 = _spot_bars_from_klines(klines, t2)
+    ws_res = asyncio.run(fetch_15m_perp_overlay(cache, spot2, t2, http_get_json=forbidden_http, history_cache=hc))
+
+    cold_http, _, cold_state = _make_exchange_http(klines, funding, bar_seconds=900, include_inflight=True)
+    cold_state["now_close_sec"] = t2
+    cold_res = asyncio.run(fetch_15m_perp_overlay(cache, spot2, t2, http_get_json=cold_http, history_cache=PerpHistoryCache()))
+    _assert_15m_parity(ws_res, cold_res)
+
+
+def test_1h_zero_rest_fast_path_partial_fallback_and_gap_recovery(tmp_path: Path) -> None:
+    cache = _setup_1h_bundles(tmp_path)
+    start_open = 1_700_006_400
+    klines, funding = _build_full_series(MAJORS, start_open_sec=start_open, bar_seconds=3600, n_bars=220, seed=203)
+    http, calls, state = _make_exchange_http(klines, funding, bar_seconds=3600, include_inflight=True)
+    hc = PerpHistoryCache()
+
+    # Pick t1 right after an 8h boundary so t2, t3, t4 all share the same 8h epoch
+    base_8h = ((start_open + 176 * 3600) // 28_800) * 28_800
+    t1 = base_8h + 3600
+    t2 = t1 + 3600
+    t3 = t2 + 3600
+    t5 = t3 + 2 * 3600  # skips t4 -> forces gap recovery!
+
+    state["now_close_sec"] = t1
+    assert len(asyncio.run(fetch_1h_perp_signals(cache, t1, symbols=MAJORS, http_get_json=http, history_cache=hc))) == 3
+
+    # Full 0-REST fast path at t2
+    for sym in MAJORS:
+        row_t2 = next(r for r in klines[sym] if int(r[0]) == (t2 - 3600) * 1000)
+        assert ingest_ws_kline_message(hc, _kline_row_to_ws_msg(sym, "1h", row_t2, closed=True)) is True
+
+    def forbidden_http(url: str) -> Any:
+        raise AssertionError(f"1h zero-REST fast path must not invoke HTTP: {url}")
+
+    ws_res2 = asyncio.run(fetch_1h_perp_signals(cache, t2, symbols=MAJORS, http_get_json=forbidden_http, history_cache=hc))
+    cold_http, _, cold_state = _make_exchange_http(klines, funding, bar_seconds=3600, include_inflight=True)
+    cold_state["now_close_sec"] = t2
+    cold_res2 = asyncio.run(fetch_1h_perp_signals(cache, t2, symbols=MAJORS, http_get_json=cold_http, history_cache=PerpHistoryCache()))
+    _assert_1h_parity(ws_res2, cold_res2)
+
+    # Partial WS delivery at t3: BTC & ETH arrive via WS, BNB misses WS -> only BNB hits REST!
+    for sym in ("BTCUSDT", "ETHUSDT"):
+        row_t3 = next(r for r in klines[sym] if int(r[0]) == (t3 - 3600) * 1000)
+        assert ingest_ws_kline_message(hc, _kline_row_to_ws_msg(sym, "1h", row_t3, closed=True)) is True
+    state["now_close_sec"] = t3
+    res3 = asyncio.run(fetch_1h_perp_signals(cache, t3, symbols=MAJORS, http_get_json=http, history_cache=hc))
+    t3_k_syms = [c["symbol"] for c in calls if c["close_sec"] == t3 and c["path"].endswith("/klines")]
+    assert t3_k_syms == ["BNBUSDT"]
+    cold_state["now_close_sec"] = t3
+    cold_res3 = asyncio.run(fetch_1h_perp_signals(cache, t3, symbols=MAJORS, http_get_json=cold_http, history_cache=PerpHistoryCache()))
+    _assert_1h_parity(res3, cold_res3)
+
+    # Gap at t4 (missed by WS) followed by WS delivery at t5 -> must NOT serve gapped window, recovers via REST!
+    for sym in MAJORS:
+        row_t5 = next(r for r in klines[sym] if int(r[0]) == (t5 - 3600) * 1000)
+        assert ingest_ws_kline_message(hc, _kline_row_to_ws_msg(sym, "1h", row_t5, closed=True)) is True
+    state["now_close_sec"] = t5
+    res5 = asyncio.run(fetch_1h_perp_signals(cache, t5, symbols=MAJORS, http_get_json=http, history_cache=hc))
+    t5_k_lims = [c["limit"] for c in calls if c["close_sec"] == t5 and c["path"].endswith("/klines")]
+    assert t5_k_lims == [168, 168, 168]
+    cold_state["now_close_sec"] = t5
+    cold_res5 = asyncio.run(fetch_1h_perp_signals(cache, t5, symbols=MAJORS, http_get_json=cold_http, history_cache=PerpHistoryCache()))
+    _assert_1h_parity(res5, cold_res5)
+
+
+def test_ws_zero_rest_strict_causality_no_future_leakage(tmp_path: Path) -> None:
+    cache = _setup_15m_bundles(tmp_path)
+    start_open = 1_700_006_400
+    klines, funding = _build_full_series(MAJORS, start_open_sec=start_open, bar_seconds=900, n_bars=220, seed=204)
+    base_8h = ((start_open + 135 * 900) // 28_800) * 28_800 + 28_800
+    t_early = base_8h - 900
+    t_late = base_8h + 900
+
+    # Seed t_early via WS after cold seeding t_early - 900
+    http, _, state = _make_exchange_http(klines, funding, bar_seconds=900, include_inflight=True)
+    hc = PerpHistoryCache()
+    state["now_close_sec"] = t_early - 900
+    assert asyncio.run(fetch_15m_perp_overlay(cache, _spot_bars_from_klines(klines, t_early - 900), t_early - 900, http_get_json=http, history_cache=hc)) is not None
+
+    for sym in MAJORS:
+        row_early = next(r for r in klines[sym] if int(r[0]) == (t_early - 900) * 1000)
+        assert ingest_ws_kline_message(hc, _kline_row_to_ws_msg(sym, "15m", row_early, closed=True)) is True
+
+    # Now inject shocked future WS bars AND shocked future 8h funding after t_early!
+    for sym in MAJORS:
+        for t_fut in (base_8h, t_late):
+            row_fut = list(next(r for r in klines[sym] if int(r[0]) == (t_fut - 900) * 1000))
+            row_fut[1] = row_fut[2] = row_fut[3] = row_fut[4] = "999999.0"
+            assert ingest_ws_kline_message(hc, _kline_row_to_ws_msg(sym, "15m", row_fut, closed=True)) is True
+        assert record_settled_funding(hc, sym, base_8h * 1000, 0.05) is True
+
+    # Evaluating t_early on the cache containing shocked future WS data must still match clean cold t_early bit-for-bit!
+    def forbidden_http(url: str) -> Any:
+        raise AssertionError(f"Unexpected HTTP call: {url}")
+
+    spot_early = _spot_bars_from_klines(klines, t_early)
+    got_early = asyncio.run(fetch_15m_perp_overlay(cache, spot_early, t_early, http_get_json=forbidden_http, history_cache=hc))
+
+    cold_http, _, cold_state = _make_exchange_http(klines, funding, bar_seconds=900, include_inflight=True)
+    cold_state["now_close_sec"] = t_early
+    ref_early = asyncio.run(fetch_15m_perp_overlay(cache, spot_early, t_early, http_get_json=cold_http, history_cache=PerpHistoryCache()))
+    _assert_15m_parity(got_early, ref_early)
+
+    # Also verify try_get_ready_window rejects cutoff_ms earlier than bar close_time_ms
+    assert hc.try_get_ready_window("15m", "BTCUSDT", t_early - 900, (t_early - 1) * 1000, min_bars=80, target_closed=119, target_f=16) is None
+
+
+def test_consume_usdm_kline_feed_ingests_only_closed_frames() -> None:
+    open_sec = 1_700_006_400
+    raw_15m = [
+        open_sec * 1000, "45000.0", "45100.0", "44900.0", "45050.0",
+        "100.0", (open_sec + 900) * 1000 - 1, "4502500.0", 500, "55.0", "0", "0",
+    ]
+    inflight_msg = json.dumps(_kline_row_to_ws_msg("BTCUSDT", "15m", raw_15m, closed=False))
+    closed_msg = json.dumps(_kline_row_to_ws_msg("BTCUSDT", "15m", raw_15m, closed=True))
+    stop = asyncio.Event()
+    hc = PerpHistoryCache()
+
+    class _FakeWS:
+        def __init__(self, frames: list[str]) -> None:
+            self._frames = frames
+
+        async def __aenter__(self) -> "_FakeWS":
+            return self
+
+        async def __aexit__(self, *_: object) -> None:
+            return None
+
+        def __aiter__(self) -> "_FakeWS":
+            self._it = iter(self._frames)
+            return self
+
+        async def __anext__(self) -> str:
+            try:
+                return next(self._it)
+            except StopIteration:
+                stop.set()
+                raise StopAsyncIteration from None
+
+    async def _run() -> None:
+        await consume_usdm_kline_feed(
+            hc,
+            stop,
+            symbols=("BTCUSDT",),
+            intervals=("15m",),
+            connect_fn=lambda url, **kw: _FakeWS(["not-json", inflight_msg, closed_msg]),
+        )
+
+    asyncio.run(_run())
+    assert hc.try_get_ready_window("15m", "BTCUSDT", open_sec, (open_sec + 900) * 1000, min_bars=1, target_closed=1, target_f=0) is not None

@@ -4,9 +4,10 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import math
 import threading
 import urllib.parse
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Callable
 
 import pandas as pd
@@ -20,6 +21,7 @@ LOG = logging.getLogger(__name__)
 _KLINE_COLS = ["open_sec", "open", "high", "low", "close", "vol", "qvol", "n_trades", "taker_buy"]
 _CFG: dict[str, tuple[int, int, int]] = {"15m": (900, 120, 16), "1h": (3600, 168, 24)}  # (bar_sec, full_k, full_f)
 _INC_K_LIM, _INC_F_LIM = 4, 4
+_FUNDING_STEP_MS = 28_800_000
 
 
 def _trim_oldest(mapping: dict[int, Any], cap: int) -> bool:
@@ -34,6 +36,7 @@ def _trim_oldest(mapping: dict[int, Any], cap: int) -> bool:
 class _Entry:
     klines: dict[int, list[float]]
     funding: dict[int, float]
+    ws_closed_opens: dict[int, int] = field(default_factory=dict)
     funding_seeded: bool = False
     funding_exhausted: bool = False
     funding_evicted: bool = False
@@ -55,7 +58,8 @@ class PerpHistoryCache:
         entry = self._entries.setdefault((interval, sym), _Entry({}, {}))
         prev_max_f = max(entry.funding) if entry.funding else None
         entry.klines.update((int(r[0]), r) for r in rows)
-        _trim_oldest(entry.klines, self._max_k.get(interval, 512))
+        if _trim_oldest(entry.klines, self._max_k.get(interval, 512)):
+            entry.ws_closed_opens = {k: v for k, v in entry.ws_closed_opens.items() if k in entry.klines}
         entry.funding.update((int(t), float(rate)) for t, rate in f_rows)
         if _trim_oldest(entry.funding, self._max_f):
             entry.funding_evicted = True
@@ -114,6 +118,64 @@ class PerpHistoryCache:
                 return None, has_final
             return ([entry.klines[t] for t in expected_opens], f_out), True
 
+    def ingest_closed_kline(self, interval: str, sym: str, row: list[float], close_time_ms: int) -> None:
+        if interval not in _CFG:
+            raise ValueError(f"Unsupported interval: {interval!r}")
+        if not isinstance(row, list) or len(row) != len(_KLINE_COLS) or isinstance(close_time_ms, bool):
+            raise ValueError("Invalid closed kline row or close_time_ms")
+        open_sec, sym_u = int(row[0]), sym.strip().upper()
+        with self._lock:
+            entry = self._entries.setdefault((interval, sym_u), _Entry({}, {}))
+            entry.klines[open_sec] = list(row)
+            entry.ws_closed_opens[open_sec] = int(close_time_ms)
+            if _trim_oldest(entry.klines, self._max_k.get(interval, 512)):
+                entry.ws_closed_opens = {k: v for k, v in entry.ws_closed_opens.items() if k in entry.klines}
+
+    def ingest_funding(self, sym: str, funding_time_ms: int, funding_rate: float) -> None:
+        if isinstance(funding_time_ms, bool) or isinstance(funding_rate, bool):
+            raise ValueError("Invalid funding arguments")
+        sym_u, ts_ms, rate = sym.strip().upper(), int(funding_time_ms), float(funding_rate)
+        if not sym_u or ts_ms <= 0 or not math.isfinite(rate):
+            raise ValueError("Invalid funding arguments")
+        with self._lock:
+            for iv in _CFG:
+                entry = self._entries.setdefault((iv, sym_u), _Entry({}, {}))
+                entry.funding[ts_ms] = rate
+                if _trim_oldest(entry.funding, self._max_f):
+                    entry.funding_evicted = True
+
+    def try_get_ready_window(
+        self, interval: str, sym: str, last_open_sec: int, cutoff_ms: int, *,
+        min_bars: int, target_closed: int, target_f: int,
+    ) -> tuple[list[list[float]], list[tuple[int, float]]] | None:
+        if interval not in _CFG or target_closed < min_bars or target_closed <= 0:
+            return None
+        bar_sec, sym_u = _CFG[interval][0], sym.strip().upper()
+        with self._lock:
+            entry = self._entries.get((interval, sym_u))
+            if entry is None:
+                return None
+            ws_close_ms = entry.ws_closed_opens.get(last_open_sec)
+            if ws_close_ms is None or ws_close_ms > cutoff_ms:
+                return None
+            expected_opens = [last_open_sec - i * bar_sec for i in range(int(target_closed) - 1, -1, -1)]
+            if not all(t in entry.klines and entry.ws_closed_opens.get(t, 0) <= cutoff_ms for t in expected_opens):
+                return None
+            if target_f <= 0:
+                f_out: list[tuple[int, float]] = []
+            else:
+                latest_8h_ms = (int(cutoff_ms) // _FUNDING_STEP_MS) * _FUNDING_STEP_MS
+                if latest_8h_ms not in entry.funding:
+                    return None
+                f_elig = [(t, entry.funding[t]) for t in sorted(entry.funding) if t <= cutoff_ms]
+                if len(f_elig) >= target_f:
+                    f_out = f_elig[-target_f:]
+                elif entry.funding_exhausted and not entry.funding_evicted and (entry.min_exhausted_cutoff_ms is None or cutoff_ms >= entry.min_exhausted_cutoff_ms):
+                    f_out = f_elig
+                else:
+                    return None
+            return ([list(entry.klines[t]) for t in expected_opens], f_out)
+
 
 _DEFAULT_HISTORY_CACHE = PerpHistoryCache()
 
@@ -160,6 +222,17 @@ async def _fetch_all_with_retry(
     _, full_k, full_f = _CFG[interval]
     getter = http_get_json or (lambda url: arena._default_http_get_json(url, timeout=4.0))
     sem, out, pending, total = asyncio.Semaphore(8), {}, list(symbols), max(0, int(retries)) + 1
+    if hc is not None:
+        still_pending: list[str] = []
+        for sym in pending:
+            ready = hc.try_get_ready_window(interval, sym, last_open_sec, cutoff_ms, min_bars=80, target_closed=full_k - 1, target_f=full_f)
+            if ready is not None:
+                out[sym] = ready
+            else:
+                still_pending.append(sym)
+        pending = still_pending
+    if not pending:
+        return out
     for attempt in range(total):
         is_last = attempt + 1 >= total
         use_inc = {s: hc is not None and hc.can_incremental(interval, s, last_open_sec) for s in pending}
