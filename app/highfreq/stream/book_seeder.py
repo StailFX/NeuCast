@@ -119,8 +119,12 @@ class BookReseedController:
         task = asyncio.create_task(self._run_seed(key))
         self._in_flight[key] = task
 
-    def request_all(self, symbols: tuple[str, ...] = MAJORS) -> None:
-        for venue in _VENUES:
+    def request_all(
+        self,
+        symbols: tuple[str, ...] = MAJORS,
+        venues: tuple[str, ...] = _VENUES,
+    ) -> None:
+        for venue in venues:
             for sym in symbols:
                 self.request_seed(venue, sym)
 

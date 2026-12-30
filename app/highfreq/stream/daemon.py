@@ -47,8 +47,9 @@ def _parse_auto_watermark_ms(raw: str | None) -> int | None:
 class StreamingDaemon:
     def __init__(self, dsn: str, *, root: Path = DEFAULT_ROOT, prom_out: Path | None = None, binary: Path | str | None = None,
                  native_ws: bool = False, sim_execution: bool = False, compact_bars: bool = False,
-                 rust_models: bool = False, fast_feeds: bool = False, book_ticker_standalone: bool = False,
-                 auto_watermark_ms: int | None = None, perp_ws_klines: bool = False, risk_guard: bool = False,
+                 rust_models: bool = False, fast_feeds: bool = False, fast_spot: bool = False,
+                 book_ticker_standalone: bool = False, auto_watermark_ms: int | None = None,
+                 perp_ws_klines: bool = False, risk_guard: bool = False,
                  hft_weights_root: Path = arena.DEFAULT_HFT_WEIGHTS, perp_weights_root: Path = arena.DEFAULT_PERP_WEIGHTS) -> None:
         if auto_watermark_ms is not None and (
             isinstance(auto_watermark_ms, bool) or not isinstance(auto_watermark_ms, int) or not 10 <= auto_watermark_ms <= 1000
@@ -56,7 +57,8 @@ class StreamingDaemon:
             raise ValueError(f"auto_watermark_ms must be an int in [10, 1000], got {auto_watermark_ms!r}")
         self.dsn, self.root, self.prom_out, self.binary = dsn, Path(root), prom_out, binary
         self.native_ws, self.sim_execution, self.compact_bars = native_ws, sim_execution, compact_bars
-        self.rust_models, self.fast_feeds, self.book_ticker_standalone = rust_models, fast_feeds, book_ticker_standalone
+        self.rust_models, self.fast_feeds, self.fast_spot = rust_models, fast_feeds, fast_spot
+        self.book_ticker_standalone = book_ticker_standalone
         self.auto_watermark_ms, self.perp_ws_klines, self.risk_guard = auto_watermark_ms, perp_ws_klines, risk_guard
         self.bridge: StreamBridge | None = None
         self.journal: ExecutionJournal | None = None
@@ -455,7 +457,11 @@ class StreamingDaemon:
             commands.append(({"op": "start_execution"}, "sim_ready"))
         if self.fast_feeds:
             commands.append(
-                ({"op": "start_fast_feeds", "book_ticker_standalone": self.book_ticker_standalone}, "fast_feeds_ready")
+                ({
+                    "op": "start_fast_feeds",
+                    "spot_fast": self.fast_spot,
+                    "book_ticker_standalone": self.book_ticker_standalone,
+                }, "fast_feeds_ready")
             )
         elif self.native_ws:
             commands.append(({"op": "start_feeds"}, "native_ready"))
@@ -497,7 +503,7 @@ class StreamingDaemon:
             tasks.append(asyncio.create_task(consume_usdm_kline_feed(self.perp_history_cache, self.stop)))
         if self.fast_feeds:
             self.book_seeder = BookReseedController(bridge.send, self.stop)
-            self.book_seeder.request_all(MAJORS)
+            self.book_seeder.request_all(MAJORS, venues=("spot", "usdm") if self.fast_spot else ("usdm",))
         tasks.append(asyncio.create_task(self.stop.wait()))
         try:
             while not self.stop.is_set():
@@ -599,6 +605,7 @@ def main() -> None:
             compact_bars=os.getenv("NEUCAST_COMPACT_BARS") == "1",
             rust_models=os.getenv("NEUCAST_RUST_MODELS") == "1",
             fast_feeds=os.getenv("NEUCAST_FAST_FEEDS") == "1",
+            fast_spot=os.getenv("NEUCAST_FAST_SPOT") == "1",
             book_ticker_standalone=os.getenv("NEUCAST_BOOK_TICKER_STANDALONE") == "1",
             auto_watermark_ms=_parse_auto_watermark_ms(os.getenv("NEUCAST_AUTO_WATERMARK_MS")),
             perp_ws_klines=os.getenv("NEUCAST_PERP_WS_KLINES") == "1",

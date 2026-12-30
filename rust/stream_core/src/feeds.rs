@@ -92,9 +92,13 @@ fn consume(ws: &mut Socket, mut send: impl FnMut(i64, Value) -> bool) -> FeedRes
 }
 
 /// One blocking reader per public venue. Backpressure comes from the caller's bounded sink.
-pub fn start(fast: bool, send: impl Fn(&'static str, i64, Value) -> bool + Send + Sync + 'static) {
+pub fn start_venues(
+    spot_fast: bool,
+    usdm_fast: bool,
+    send: impl Fn(&'static str, i64, Value) -> bool + Send + Sync + 'static,
+) {
     let send = Arc::new(send);
-    for venue in ["spot", "usdm"] {
+    for (venue, fast) in [("spot", spot_fast), ("usdm", usdm_fast)] {
         let send = Arc::clone(&send);
         thread::spawn(move || {
             let uri = if fast {

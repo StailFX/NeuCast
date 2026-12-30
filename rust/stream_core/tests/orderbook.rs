@@ -96,6 +96,16 @@ fn usdm_requires_bridge_then_previous_update_and_reseed_after_gap() {
         book.apply_diff(Usdm, 18, 19, Some(17), vec![], vec![]),
         Applied
     );
+    // Real Binance USDM non-depth engine events routinely make U > prev.u + 1 while pu == prev.u.
+    assert_eq!(
+        book.apply_diff(Usdm, 61, 88, Some(19), vec![(99.5, 3.)], vec![]),
+        Applied
+    );
+    assert_eq!(book.top_snapshot(12, 20).unwrap().bids[0], (99.5, 3.));
+    assert_eq!(
+        book.apply_diff(Usdm, 95, 110, Some(87), vec![], vec![]),
+        GapReset
+    );
 }
 
 #[test]

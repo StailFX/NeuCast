@@ -156,9 +156,11 @@ and ledgers remain backward compatible until enabled via a systemd drop-in):
   `BundleCache` (recording `neucast_stream_model_seconds` and
   `evaluation_seconds{path="rust_model"}`), and hot-reloads on `.active.json`
   pointer rotation while keeping the previous valid registry on any error.
-- `NEUCAST_FAST_FEEDS=1` (with optional `NEUCAST_BOOK_TICKER_STANDALONE=1`):
-  negotiates `start_fast_feeds` (Spot `@bookTicker` + `@depth@100ms`, USDM
-  `@bookTicker` + `@depth@0ms`), seeds all Spot and USDM books via public
+- `NEUCAST_FAST_FEEDS=1` (with optional `NEUCAST_FAST_SPOT=1` and
+  `NEUCAST_BOOK_TICKER_STANDALONE=1`): negotiates `start_fast_feeds` with
+  USDM `@bookTicker` + `@depth@0ms` (keeping Spot on `@depth20@100ms` by
+  default to match deployed model training distributions unless
+  `NEUCAST_FAST_SPOT=1` is set), seeds the enabled fast L2 books via public
   Binance REST depth snapshots (`book_seeder.py`), and automatically retries /
   rate-limit reseeds on transient REST failures, `book_seeded(synced=false)`,
   or `book_desync`.

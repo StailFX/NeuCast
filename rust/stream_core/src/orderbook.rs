@@ -196,13 +196,18 @@ impl LocalBook {
         if diff.last <= id {
             return DiffOutcome::Stale;
         }
-        // USDM's initial overlap includes the snapshot id itself. Subsequent
-        // batches also have to link back to the last accepted diff via pu.
-        let initial_usdm = diff.venue == Venue::Usdm && !self.bridged;
-        let next = if initial_usdm { id } else { id + 1 };
-        if diff.first > next
-            || (diff.venue == Venue::Usdm && self.bridged && diff.prev.is_some_and(|p| p != id))
-        {
+        // Spot requires consecutive update IDs (U <= id + 1). USDM's initial bridge
+        // requires U <= id <= u, while subsequent USDM diffs link strictly via pu == id
+        // (Binance USDM non-depth engine events routinely make U > id + 1).
+        let gap = match diff.venue {
+            Venue::Spot => diff.first > id + 1,
+            Venue::Usdm if !self.bridged => diff.first > id,
+            Venue::Usdm => match diff.prev {
+                Some(pu) => pu != id,
+                None => diff.first > id + 1,
+            },
+        };
+        if gap {
             return self.reset();
         }
         if diff.last > self.last_ticker_id {

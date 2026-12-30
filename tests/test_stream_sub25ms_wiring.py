@@ -311,7 +311,11 @@ def test_start_native_handshake_and_error_rejections(tmp_path: Path) -> None:
         "start_execution",
         "start_fast_feeds",
     ]
-    assert bridge.sent[3] == {"op": "start_fast_feeds", "book_ticker_standalone": True}
+    assert bridge.sent[3] == {
+        "op": "start_fast_feeds",
+        "spot_fast": False,
+        "book_ticker_standalone": True,
+    }
 
     # Reject loaded=0, loaded=True, and models_error
     for bad_ack in (

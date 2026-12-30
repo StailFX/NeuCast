@@ -135,13 +135,16 @@ impl Runtime {
             }
             Some(mode @ ("start_feeds" | "start_fast_feeds")) if self.live && !self.native => {
                 let fast = mode == "start_fast_feeds";
-                if fast {
+                let spot_fast = if fast {
                     if let Some(enabled) = cmd["book_ticker_standalone"].as_bool() {
                         self.engine.book_ticker_standalone = enabled;
                     }
-                }
+                    cmd["spot_fast"].as_bool().unwrap_or(true)
+                } else {
+                    false
+                };
                 let sender = tx.clone();
-                crate::feeds::start(fast, move |v, recv, msg| {
+                crate::feeds::start_venues(spot_fast, fast, move |v, recv, msg| {
                     sender.send(Input::Frame(v, recv, msg)).is_ok()
                 });
                 self.native = true;
