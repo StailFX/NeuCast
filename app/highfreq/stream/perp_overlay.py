@@ -6,6 +6,7 @@ import contextlib
 import logging
 import threading
 import urllib.parse
+from dataclasses import dataclass
 from typing import Any, Callable
 
 import pandas as pd
@@ -17,65 +18,101 @@ from app.highfreq.stream.bundle_cache import MAJORS, BundleCache
 
 LOG = logging.getLogger(__name__)
 _KLINE_COLS = ["open_sec", "open", "high", "low", "close", "vol", "qvol", "n_trades", "taker_buy"]
-# interval -> (bar_seconds, full_k_lim, full_f_lim, max_klines, min_valid_bars)
-_CFG: dict[str, tuple[int, int, int, int, int]] = {"15m": (900, 120, 16, 180, 25), "1h": (3600, 168, 24, 200, 80)}
+_CFG: dict[str, tuple[int, int, int]] = {"15m": (900, 120, 16), "1h": (3600, 168, 24)}  # (bar_sec, full_k, full_f)
 _INC_K_LIM, _INC_F_LIM = 4, 4
 
 
-def _is_contiguous(rows: list[list[float]], step: int) -> bool:
-    return all(int(rows[i][0]) - int(rows[i - 1][0]) == step for i in range(1, len(rows)))
-
-
-def _trim_oldest(mapping: dict[int, Any], cap: int) -> None:
-    for key in sorted(mapping)[:-cap] if len(mapping) > cap else ():
+def _trim_oldest(mapping: dict[int, Any], cap: int) -> bool:
+    if len(mapping) <= cap:
+        return False
+    for key in sorted(mapping)[:-cap]:
         del mapping[key]
+    return True
+
+
+@dataclass
+class _Entry:
+    klines: dict[int, list[float]]
+    funding: dict[int, float]
+    funding_seeded: bool = False
+    funding_exhausted: bool = False
+    funding_evicted: bool = False
+    min_exhausted_cutoff_ms: int | None = None
 
 
 class PerpHistoryCache:
     """Thread/async-safe bounded rolling cache of strictly closed USDM klines & funding."""
 
-    def __init__(self, *, max_klines_15m: int = 180, max_klines_1h: int = 200, max_funding: int = 32) -> None:
+    def __init__(self, *, max_klines_15m: int = 512, max_klines_1h: int = 512, max_funding: int = 96) -> None:
         self._max_k = {"15m": int(max_klines_15m), "1h": int(max_klines_1h)}
-        self._max_f, self._lock, self._entries = int(max_funding), threading.Lock(), {}  # (interval, sym) -> [klines, funding, k_win, f_win, seeded]
+        self._max_f, self._lock, self._entries = int(max_funding), threading.Lock(), {}
 
     def clear(self) -> None:
         with self._lock:
             self._entries.clear()
 
+    def _merge_entry(self, interval: str, sym: str, rows: list[list[float]], f_rows: list[tuple[int, float]]) -> tuple[_Entry, int | None]:
+        entry = self._entries.setdefault((interval, sym), _Entry({}, {}))
+        prev_max_f = max(entry.funding) if entry.funding else None
+        entry.klines.update((int(r[0]), r) for r in rows)
+        _trim_oldest(entry.klines, self._max_k.get(interval, 512))
+        entry.funding.update((int(t), float(rate)) for t, rate in f_rows)
+        if _trim_oldest(entry.funding, self._max_f):
+            entry.funding_evicted = True
+        return entry, prev_max_f
+
     def can_incremental(self, interval: str, sym: str, last_open_sec: int) -> bool:
-        bar_sec, full_k, _, _, min_valid = _CFG[interval]
+        bar_sec, full_k, _ = _CFG[interval]
         with self._lock:
             entry = self._entries.get((interval, sym))
-            if entry is None or not entry[4]:
+            if entry is None or not entry.funding_seeded:
                 return False
-            win = [entry[0][t] for t in sorted(entry[0]) if t <= last_open_sec][-entry[2]:]
-        return len(win) >= max(min_valid, full_k - 2) and int(win[-1][0]) >= last_open_sec - 2 * bar_sec and _is_contiguous(win, bar_sec)
+            tail = [t for t in sorted(entry.klines) if t <= last_open_sec][-(full_k - 1):]
+        return len(tail) >= full_k - 1 and tail[-1] >= last_open_sec - 2 * bar_sec and all(tail[i] - tail[i - 1] == bar_sec for i in range(1, len(tail)))
 
-    def merge_and_snapshot(
+    def record_full_seed(
         self, interval: str, sym: str, rows: list[list[float]], f_rows: list[tuple[int, float]], *,
-        is_full: bool, raw_k_len: int, raw_f_len: int, funding_ok: bool, last_open_sec: int, cutoff_ms: int,
-    ) -> tuple[list[list[float]], list[tuple[int, float]]]:
-        _, full_k, full_f, cfg_max_k, min_valid = _CFG[interval]
+        raw_f_len: int, unclosed_f: int, funding_ok: bool, cutoff_ms: int,
+    ) -> None:
+        _, _, full_f = _CFG[interval]
         with self._lock:
-            entry = self._entries.setdefault((interval, sym), [{}, {}, full_k, full_f, False])
-            entry[0].update((int(r[0]), r) for r in rows)
-            _trim_oldest(entry[0], self._max_k.get(interval, cfg_max_k))
-            entry[1].update((int(t), float(rate)) for t, rate in f_rows)
-            _trim_oldest(entry[1], self._max_f)
-            if is_full and len(rows) >= min_valid:
-                entry[2] = len(rows) if raw_k_len == full_k else full_k
-            if is_full and funding_ok:
-                entry[3], entry[4] = (len(f_rows) if (raw_f_len == full_f and f_rows) else full_f), True
-            k_out = [entry[0][t] for t in sorted(entry[0]) if t <= last_open_sec][-entry[2]:]
-            f_out = [(t, entry[1][t]) for t in sorted(entry[1]) if t <= cutoff_ms][-entry[3]:]
-        return k_out, f_out
+            entry, _ = self._merge_entry(interval, sym, rows, f_rows)
+            if funding_ok:
+                entry.funding_seeded = True
+                entry.funding_exhausted = raw_f_len < full_f and unclosed_f == 0
+                if entry.funding_exhausted:
+                    entry.min_exhausted_cutoff_ms = cutoff_ms if entry.min_exhausted_cutoff_ms is None else min(entry.min_exhausted_cutoff_ms, cutoff_ms)
 
-    def is_window_healthy(self, interval: str, sym: str, rows: list[list[float]], last_open_sec: int) -> bool:
-        bar_sec, full_k, _, _, min_valid = _CFG[interval]
+    def try_incremental(
+        self, interval: str, sym: str, rows: list[list[float]], f_rows: list[tuple[int, float]], *,
+        k_ok: bool, raw_k_len: int, unclosed_k: int, funding_ok: bool, raw_f_len: int, unclosed_f: int,
+        last_open_sec: int, cutoff_ms: int,
+    ) -> tuple[tuple[list[list[float]], list[tuple[int, float]]] | None, bool]:
+        bar_sec, full_k, full_f = _CFG[interval]
         with self._lock:
-            entry = self._entries.get((interval, sym))
-            target_k = entry[2] if entry is not None else full_k
-        return bool(rows) and int(rows[-1][0]) == last_open_sec and len(rows) >= max(min_valid, min(target_k, full_k - 1)) and _is_contiguous(rows, bar_sec)
+            entry, prev_max_f = self._merge_entry(interval, sym, rows, f_rows)
+            has_final = last_open_sec in entry.klines
+            if not (k_ok and funding_ok and entry.funding_seeded and has_final):
+                return None, has_final
+            target_closed = len(rows) if raw_k_len > _INC_K_LIM else (max(1, full_k - unclosed_k) if (raw_k_len == _INC_K_LIM and unclosed_k < _INC_K_LIM) else 0)
+            expected_opens = [last_open_sec - i * bar_sec for i in range(target_closed - 1, -1, -1)]
+            if not expected_opens or not all(t in entry.klines for t in expected_opens):
+                return None, has_final
+            if raw_f_len <= _INC_F_LIM and unclosed_f >= _INC_F_LIM:
+                return None, has_final
+            if f_rows and prev_max_f is not None and min(t for t, _ in f_rows) > prev_max_f and raw_f_len == _INC_F_LIM:
+                return None, has_final
+            target_f = len(f_rows) if raw_f_len > _INC_F_LIM else max(0, full_f - unclosed_f)
+            f_elig = [(t, entry.funding[t]) for t in sorted(entry.funding) if t <= cutoff_ms]
+            if target_f == 0:
+                f_out: list[tuple[int, float]] = []
+            elif len(f_elig) >= target_f:
+                f_out = f_elig[-target_f:]
+            elif entry.funding_exhausted and not entry.funding_evicted and (entry.min_exhausted_cutoff_ms is None or cutoff_ms >= entry.min_exhausted_cutoff_ms):
+                f_out = f_elig
+            else:
+                return None, has_final
+            return ([entry.klines[t] for t in expected_opens], f_out), True
 
 
 _DEFAULT_HISTORY_CACHE = PerpHistoryCache()
@@ -87,13 +124,12 @@ def _resolve_cache(history_cache: PerpHistoryCache | None, http_get_json: Callab
 
 async def _fetch_symbol(
     sym: str, interval: str, k_lim: int, f_lim: int, cutoff_ms: int, getter: Callable[[str], Any], sem: asyncio.Semaphore,
-) -> tuple[str, list[list[float]], list[tuple[int, float]], int, int, bool]:
+) -> tuple[str, list[list[float]], list[tuple[int, float]], bool, int, int, bool, int, int]:
     async def _get(path_and_query: str) -> Any:
         async with sem:
             return await asyncio.to_thread(getter, f"{arena.FAPI_BASE}/fapi/v1/{path_and_query}")
 
-    qk = urllib.parse.urlencode({"symbol": sym, "interval": interval, "limit": k_lim})
-    qf = urllib.parse.urlencode({"symbol": sym, "limit": f_lim})
+    qk, qf = urllib.parse.urlencode({"symbol": sym, "interval": interval, "limit": k_lim}), urllib.parse.urlencode({"symbol": sym, "limit": f_lim})
     k_res, f_res = await asyncio.gather(_get(f"klines?{qk}"), _get(f"fundingRate?{qf}"), return_exceptions=True)
     for res in (k_res, f_res):
         if isinstance(res, BaseException) and not isinstance(res, Exception):
@@ -101,37 +137,52 @@ async def _fetch_symbol(
     try:
         if isinstance(k_res, Exception) or not isinstance(k_res, list):
             raise RuntimeError(k_res)
+        valid_k = [x for x in k_res if isinstance(x, list) and len(x) >= 10]
+        unclosed_k = sum(1 for x in valid_k if int(x[6]) > cutoff_ms)
         rows = sorted(([int(x[0]) // 1000, float(x[1]), float(x[2]), float(x[3]), float(x[4]), float(x[5]), float(x[7]), int(x[8]), float(x[9])]
-                       for x in k_res if isinstance(x, list) and len(x) >= 10 and int(x[6]) <= cutoff_ms), key=lambda r: r[0])
+                       for x in valid_k if int(x[6]) <= cutoff_ms), key=lambda r: r[0])
     except Exception as exc:
         LOG.warning("USDM %s klines unavailable for %s: %s", interval, sym, exc)
-        return sym, [], [], 0, 0, False
-    f_rows, funding_ok = [], False
+        return sym, [], [], False, 0, 0, False, 0, 0
+    f_rows, funding_ok, unclosed_f = [], False, 0
     if isinstance(f_res, list):
         with contextlib.suppress(Exception):
-            f_rows, funding_ok = [(int(r["fundingTime"]), float(r["fundingRate"])) for r in f_res if isinstance(r, dict) and int(r.get("fundingTime", 0)) <= cutoff_ms], True
-    return sym, rows, f_rows, len(k_res), len(f_res) if funding_ok else 0, funding_ok
+            valid_f = [r for r in f_res if isinstance(r, dict)]
+            unclosed_f = sum(1 for r in valid_f if int(r.get("fundingTime", 0)) > cutoff_ms)
+            f_rows, funding_ok = [(int(r["fundingTime"]), float(r["fundingRate"])) for r in valid_f if int(r.get("fundingTime", 0)) <= cutoff_ms], True
+    return sym, rows, f_rows, True, len(k_res), unclosed_k, funding_ok, len(f_res) if funding_ok else 0, unclosed_f
 
 
 async def _fetch_all_with_retry(
     symbols: tuple[str, ...], interval: str, last_open_sec: int, cutoff_ms: int,
     http_get_json: Callable[[str], Any] | None, retries: int, delay_sec: float, hc: PerpHistoryCache | None,
 ) -> dict[str, tuple[list[list[float]], list[tuple[int, float]]]]:
-    _, full_k, full_f, _, _ = _CFG[interval]
+    _, full_k, full_f = _CFG[interval]
     getter = http_get_json or (lambda url: arena._default_http_get_json(url, timeout=4.0))
     sem, out, pending, total = asyncio.Semaphore(8), {}, list(symbols), max(0, int(retries)) + 1
     for attempt in range(total):
+        is_last = attempt + 1 >= total
         use_inc = {s: hc is not None and hc.can_incremental(interval, s, last_open_sec) for s in pending}
         batch = await asyncio.gather(*(_fetch_symbol(s, interval, _INC_K_LIM if use_inc[s] else full_k, _INC_F_LIM if use_inc[s] else full_f, cutoff_ms, getter, sem) for s in pending))
         fallback: list[str] = []
-        for sym, rows, f_rows, rk, rf, fok in batch:
-            out[sym] = (rows, f_rows) if hc is None else hc.merge_and_snapshot(interval, sym, rows, f_rows, is_full=not use_inc[sym], raw_k_len=rk, raw_f_len=rf, funding_ok=fok, last_open_sec=last_open_sec, cutoff_ms=cutoff_ms)
-            if hc is not None and use_inc[sym] and out[sym][0] and int(out[sym][0][-1][0]) == last_open_sec and not hc.is_window_healthy(interval, sym, out[sym][0], last_open_sec):
-                fallback.append(sym)
+        for sym, rows, f_rows, k_ok, rk, uk, fok, rf, uf in batch:
+            if hc is None or not use_inc[sym]:
+                if hc is not None:
+                    hc.record_full_seed(interval, sym, rows, f_rows, raw_f_len=rf, unclosed_f=uf, funding_ok=fok, cutoff_ms=cutoff_ms)
+                out[sym] = (rows, f_rows)
+            else:
+                snap, has_final = hc.try_incremental(interval, sym, rows, f_rows, k_ok=k_ok, raw_k_len=rk, unclosed_k=uk, funding_ok=fok, raw_f_len=rf, unclosed_f=uf, last_open_sec=last_open_sec, cutoff_ms=cutoff_ms)
+                if snap is not None:
+                    out[sym] = snap
+                elif has_final or not k_ok or not fok or is_last:
+                    fallback.append(sym)
+                else:
+                    out[sym] = ([], [])
         if fallback and hc is not None:
-            for sym, rows, f_rows, rk, rf, fok in await asyncio.gather(*(_fetch_symbol(s, interval, full_k, full_f, cutoff_ms, getter, sem) for s in fallback)):
-                out[sym] = hc.merge_and_snapshot(interval, sym, rows, f_rows, is_full=True, raw_k_len=rk, raw_f_len=rf, funding_ok=fok, last_open_sec=last_open_sec, cutoff_ms=cutoff_ms)
-        if not (pending := [s for s in pending if not out[s][0] or int(out[s][0][-1][0]) != last_open_sec]) or attempt + 1 >= total:
+            for sym, rows, f_rows, _kok, _rk, _uk, fok, rf, uf in await asyncio.gather(*(_fetch_symbol(s, interval, full_k, full_f, cutoff_ms, getter, sem) for s in fallback)):
+                hc.record_full_seed(interval, sym, rows, f_rows, raw_f_len=rf, unclosed_f=uf, funding_ok=fok, cutoff_ms=cutoff_ms)
+                out[sym] = (rows, f_rows)
+        if not (pending := [s for s in pending if not out[s][0] or int(out[s][0][-1][0]) != last_open_sec]) or is_last:
             break
         await asyncio.sleep(delay_sec)
     return out

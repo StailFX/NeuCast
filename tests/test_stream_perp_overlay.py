@@ -417,3 +417,185 @@ def test_default_cache_production_path_and_mock_isolation(tmp_path: Path, monkey
     finally:
         _DEFAULT_HISTORY_CACHE.clear()
 
+
+def test_replay_1bar_and_240bar_exact_parity_without_dropping_1h_signals(tmp_path: Path) -> None:
+    cache_15 = _setup_15m_bundles(tmp_path)
+    cache_1h = _setup_1h_bundles(tmp_path)
+
+    # --- 15m: 1-bar backward replay and 240-bar backward replay ---
+    start_15 = 1_700_006_400
+    klines_15, funding_15 = _build_full_series(MAJORS, start_open_sec=start_15, bar_seconds=900, n_bars=420, seed=101)
+    http_15, calls_15, state_15 = _make_exchange_http(klines_15, funding_15, bar_seconds=900, include_inflight=True)
+    hc_15 = PerpHistoryCache()
+
+    t_seed_15 = start_15 + 400 * 900
+    state_15["now_close_sec"] = t_seed_15
+    assert asyncio.run(fetch_15m_perp_overlay(cache_15, _spot_bars_from_klines(klines_15, t_seed_15), t_seed_15, http_get_json=http_15, history_cache=hc_15)) is not None
+
+    for offset in (1, 240):
+        t_rep = t_seed_15 - offset * 900
+        state_15["now_close_sec"] = t_rep
+        spot_rep = _spot_bars_from_klines(klines_15, t_rep)
+        got_rep = asyncio.run(fetch_15m_perp_overlay(cache_15, spot_rep, t_rep, http_get_json=http_15, history_cache=hc_15))
+        cold_http, _, cold_state = _make_exchange_http(klines_15, funding_15, bar_seconds=900, include_inflight=True)
+        cold_state["now_close_sec"] = t_rep
+        cold_rep = asyncio.run(fetch_15m_perp_overlay(cache_15, spot_rep, t_rep, http_get_json=cold_http, history_cache=PerpHistoryCache()))
+        _assert_15m_parity(got_rep, cold_rep)
+
+    # Newer cached bars must remain intact so next forward bar still uses incremental limit=4
+    t_next_15 = t_seed_15 + 900
+    state_15["now_close_sec"] = t_next_15
+    spot_next = _spot_bars_from_klines(klines_15, t_next_15)
+    warm_next = asyncio.run(fetch_15m_perp_overlay(cache_15, spot_next, t_next_15, http_get_json=http_15, history_cache=hc_15))
+    assert [c["limit"] for c in calls_15 if c["close_sec"] == t_next_15 and c["path"].endswith("/klines")] == [4, 4, 4]
+    cold_http, _, cold_state = _make_exchange_http(klines_15, funding_15, bar_seconds=900, include_inflight=True)
+    cold_state["now_close_sec"] = t_next_15
+    _assert_15m_parity(warm_next, asyncio.run(fetch_15m_perp_overlay(cache_15, spot_next, t_next_15, http_get_json=cold_http, history_cache=PerpHistoryCache())))
+
+    # --- 1h: 1-bar backward replay and 240-bar backward replay must never drop signals ---
+    start_1h = 1_700_006_400
+    klines_1h, funding_1h = _build_full_series(MAJORS, start_open_sec=start_1h, bar_seconds=3600, n_bars=460, seed=102)
+    http_1h, calls_1h, state_1h = _make_exchange_http(klines_1h, funding_1h, bar_seconds=3600, include_inflight=True)
+    hc_1h = PerpHistoryCache()
+
+    t_seed_1h = start_1h + 440 * 3600
+    state_1h["now_close_sec"] = t_seed_1h
+    assert len(asyncio.run(fetch_1h_perp_signals(cache_1h, t_seed_1h, symbols=MAJORS, http_get_json=http_1h, history_cache=hc_1h))) == 3
+
+    for offset in (1, 240):
+        t_rep = t_seed_1h - offset * 3600
+        state_1h["now_close_sec"] = t_rep
+        got_rep = asyncio.run(fetch_1h_perp_signals(cache_1h, t_rep, symbols=MAJORS, http_get_json=http_1h, history_cache=hc_1h))
+        cold_http, _, cold_state = _make_exchange_http(klines_1h, funding_1h, bar_seconds=3600, include_inflight=True)
+        cold_state["now_close_sec"] = t_rep
+        cold_rep = asyncio.run(fetch_1h_perp_signals(cache_1h, t_rep, symbols=MAJORS, http_get_json=cold_http, history_cache=PerpHistoryCache()))
+        _assert_1h_parity(got_rep, cold_rep)
+
+    # Next forward 1h bar still uses incremental limit=4
+    t_next_1h = t_seed_1h + 3600
+    state_1h["now_close_sec"] = t_next_1h
+    warm_next_1h = asyncio.run(fetch_1h_perp_signals(cache_1h, t_next_1h, symbols=MAJORS, http_get_json=http_1h, history_cache=hc_1h))
+    assert [c["limit"] for c in calls_1h if c["close_sec"] == t_next_1h and c["path"].endswith("/klines")] == [4, 4, 4]
+    cold_http, _, cold_state = _make_exchange_http(klines_1h, funding_1h, bar_seconds=3600, include_inflight=True)
+    cold_state["now_close_sec"] = t_next_1h
+    _assert_1h_parity(warm_next_1h, asyncio.run(fetch_1h_perp_signals(cache_1h, t_next_1h, symbols=MAJORS, http_get_json=cold_http, history_cache=PerpHistoryCache())))
+
+
+def test_changing_inflight_bar_availability_exact_parity_15m_and_1h(tmp_path: Path) -> None:
+    cache_15 = _setup_15m_bundles(tmp_path)
+    cache_1h = _setup_1h_bundles(tmp_path)
+    start_open = 1_700_006_400
+
+    # --- 15m: toggle include_inflight True -> False -> True across consecutive closes + same-bar toggle ---
+    klines_15, funding_15 = _build_full_series(MAJORS, start_open_sec=start_open, bar_seconds=900, n_bars=180, seed=111)
+    hc_15 = PerpHistoryCache()
+    t0 = start_open + 130 * 900
+    for step, inflight in ((0, True), (1, False), (2, True), (2, False), (3, False)):
+        t_cur = t0 + step * 900
+        http, _, state = _make_exchange_http(klines_15, funding_15, bar_seconds=900, include_inflight=inflight)
+        state["now_close_sec"] = t_cur
+        spot = _spot_bars_from_klines(klines_15, t_cur)
+        warm = asyncio.run(fetch_15m_perp_overlay(cache_15, spot, t_cur, http_get_json=http, history_cache=hc_15))
+        cold_http, _, cold_state = _make_exchange_http(klines_15, funding_15, bar_seconds=900, include_inflight=inflight)
+        cold_state["now_close_sec"] = t_cur
+        cold = asyncio.run(fetch_15m_perp_overlay(cache_15, spot, t_cur, http_get_json=cold_http, history_cache=PerpHistoryCache()))
+        _assert_15m_parity(warm, cold)
+
+    # --- 1h: toggle include_inflight False -> True -> False across consecutive closes ---
+    klines_1h, funding_1h = _build_full_series(MAJORS, start_open_sec=start_open, bar_seconds=3600, n_bars=210, seed=112)
+    hc_1h = PerpHistoryCache()
+    t0_1h = start_open + 175 * 3600
+    for step, inflight in ((0, False), (1, True), (2, False), (3, True)):
+        t_cur = t0_1h + step * 3600
+        http, _, state = _make_exchange_http(klines_1h, funding_1h, bar_seconds=3600, include_inflight=inflight)
+        state["now_close_sec"] = t_cur
+        warm = asyncio.run(fetch_1h_perp_signals(cache_1h, t_cur, symbols=MAJORS, http_get_json=http, history_cache=hc_1h))
+        cold_http, _, cold_state = _make_exchange_http(klines_1h, funding_1h, bar_seconds=3600, include_inflight=inflight)
+        cold_state["now_close_sec"] = t_cur
+        cold = asyncio.run(fetch_1h_perp_signals(cache_1h, t_cur, symbols=MAJORS, http_get_json=cold_http, history_cache=PerpHistoryCache()))
+        _assert_1h_parity(warm, cold)
+
+
+def test_missing_final_bar_and_funding_error_on_incremental_triggers_same_call_cold_fallback(tmp_path: Path) -> None:
+    cache_15 = _setup_15m_bundles(tmp_path)
+    cache_1h = _setup_1h_bundles(tmp_path)
+    start_open = 1_700_006_400
+
+    # --- 15m: incremental limit=4 drops final closed bar, full limit=120 returns it ---
+    klines_15, funding_15 = _build_full_series(MAJORS, start_open_sec=start_open, bar_seconds=900, n_bars=160, seed=121)
+    t1 = start_open + 130 * 900
+    t2 = t1 + 900
+    t3 = t2 + 900
+    hc_15 = PerpHistoryCache()
+    base_http, _, base_state = _make_exchange_http(klines_15, funding_15, bar_seconds=900)
+    base_state["now_close_sec"] = t1
+    assert asyncio.run(fetch_15m_perp_overlay(cache_15, _spot_bars_from_klines(klines_15, t1), t1, http_get_json=base_http, history_cache=hc_15)) is not None
+
+    calls_t2: list[int] = []
+
+    def drop_final_on_inc_15(url: str) -> Any:
+        parsed = urllib.parse.urlsplit(url)
+        qs = urllib.parse.parse_qs(parsed.query)
+        limit = int(qs["limit"][0])
+        base_state["now_close_sec"] = t2
+        res = base_http(url)
+        if parsed.path.endswith("/klines"):
+            calls_t2.append(limit)
+            if limit == 4:
+                return [r for r in res if int(r[0]) != (t2 - 900) * 1000]
+        return res
+
+    spot2 = _spot_bars_from_klines(klines_15, t2)
+    healed_15 = asyncio.run(fetch_15m_perp_overlay(cache_15, spot2, t2, http_get_json=drop_final_on_inc_15, retries=0, history_cache=hc_15))
+    assert calls_t2.count(4) == 3 and calls_t2.count(120) == 3
+    cold_http, _, cold_state = _make_exchange_http(klines_15, funding_15, bar_seconds=900)
+    cold_state["now_close_sec"] = t2
+    _assert_15m_parity(healed_15, asyncio.run(fetch_15m_perp_overlay(cache_15, spot2, t2, http_get_json=cold_http, history_cache=PerpHistoryCache())))
+
+    # --- 15m: incremental fundingRate errors on limit=4 -> same-call full cold fallback ---
+    calls_t3: list[tuple[str, int]] = []
+
+    def funding_error_on_inc(url: str) -> Any:
+        parsed = urllib.parse.urlsplit(url)
+        qs = urllib.parse.parse_qs(parsed.query)
+        limit = int(qs["limit"][0])
+        calls_t3.append((parsed.path, limit))
+        if parsed.path.endswith("/fundingRate") and limit == 4:
+            raise RuntimeError("transient funding error")
+        base_state["now_close_sec"] = t3
+        return base_http(url)
+
+    spot3 = _spot_bars_from_klines(klines_15, t3)
+    healed_f = asyncio.run(fetch_15m_perp_overlay(cache_15, spot3, t3, http_get_json=funding_error_on_inc, retries=0, history_cache=hc_15))
+    assert [lim for path, lim in calls_t3 if path.endswith("/klines")].count(120) == 3
+    cold_state["now_close_sec"] = t3
+    _assert_15m_parity(healed_f, asyncio.run(fetch_15m_perp_overlay(cache_15, spot3, t3, http_get_json=cold_http, history_cache=PerpHistoryCache())))
+
+    # --- 1h: incremental limit=4 drops final closed bar with retries=1 -> same-call full limit=168 fallback ---
+    klines_1h, funding_1h = _build_full_series(MAJORS, start_open_sec=start_open, bar_seconds=3600, n_bars=210, seed=122)
+    t1_1h = start_open + 175 * 3600
+    t2_1h = t1_1h + 3600
+    hc_1h = PerpHistoryCache()
+    base_1h, _, state_1h = _make_exchange_http(klines_1h, funding_1h, bar_seconds=3600)
+    state_1h["now_close_sec"] = t1_1h
+    assert len(asyncio.run(fetch_1h_perp_signals(cache_1h, t1_1h, symbols=MAJORS, http_get_json=base_1h, history_cache=hc_1h))) == 3
+
+    calls_1h: list[int] = []
+
+    def drop_final_on_inc_1h(url: str) -> Any:
+        parsed = urllib.parse.urlsplit(url)
+        qs = urllib.parse.parse_qs(parsed.query)
+        limit = int(qs["limit"][0])
+        state_1h["now_close_sec"] = t2_1h
+        res = base_1h(url)
+        if parsed.path.endswith("/klines"):
+            calls_1h.append(limit)
+            if limit == 4:
+                return [r for r in res if int(r[0]) != (t2_1h - 3600) * 1000]
+        return res
+
+    healed_1h = asyncio.run(fetch_1h_perp_signals(cache_1h, t2_1h, symbols=MAJORS, http_get_json=drop_final_on_inc_1h, retries=1, retry_delay_sec=0.005, history_cache=hc_1h))
+    assert calls_1h.count(4) >= 3 and calls_1h.count(168) == 3
+    cold_1h, _, cold_state_1h = _make_exchange_http(klines_1h, funding_1h, bar_seconds=3600)
+    cold_state_1h["now_close_sec"] = t2_1h
+    _assert_1h_parity(healed_1h, asyncio.run(fetch_1h_perp_signals(cache_1h, t2_1h, symbols=MAJORS, http_get_json=cold_1h, history_cache=PerpHistoryCache())))
