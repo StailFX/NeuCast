@@ -51,7 +51,7 @@ Their results remain prerequisites for the corresponding slow decisions.
 - `neucast_stream_feature_seconds{horizon}` times Rust vector computation
   for three symbols, excluding bar cloning, serialization and transport.
 - `neucast_stream_evaluation_seconds{horizon,path}` records the latest
-  successful local Spot evaluation per path (`rust` or `legacy`), including
+  successful local Spot evaluation per path (`rust_model`, `rust`, or `legacy`), including
   validation, toxicity, model lookup, inference and position targets.
   Separate series retain their last values across switches.
 - Use `neucast_stream_decision_lag_seconds` to measure wall-clock delay
@@ -142,3 +142,33 @@ systemd, and restart `neucast-forward-stream.service` alone. Keep
 
 Run `pytest -q tests/test_stream_native.py tests/test_stream_native_contract.py tests/test_stream_execution.py tests/test_stream_day_report.py`
 and `cargo test --locked --manifest-path rust/stream_core/Cargo.toml` for offline verification.
+
+## Sub-25ms opt-in flags (SIM-ONLY)
+
+All Wave A/B Rust and Python fast-path capabilities are opt-in in
+`app/highfreq/stream/daemon.py` (defaulting to off so existing V3 deployments
+and ledgers remain backward compatible until enabled via a systemd drop-in):
+
+- `NEUCAST_COMPACT_BARS=1`: omits full `1m`/`5m` bar history arrays from
+  `bar_closed` IPC payloads once Rust toxicity is attached.
+- `NEUCAST_RUST_MODELS=1`: prepares verified `trees.json` exports, sends
+  `load_models` to `rust/stream_core`, consumes native `predictions` directly in
+  `BundleCache` (recording `neucast_stream_model_seconds` and
+  `evaluation_seconds{path="rust_model"}`), and hot-reloads on `.active.json`
+  pointer rotation while keeping the previous valid registry on any error.
+- `NEUCAST_FAST_FEEDS=1` (with optional `NEUCAST_BOOK_TICKER_STANDALONE=1`):
+  negotiates `start_fast_feeds` (Spot `@bookTicker` + `@depth@100ms`, USDM
+  `@bookTicker` + `@depth@0ms`), seeds all Spot and USDM books via public
+  Binance REST depth snapshots (`book_seeder.py`), and automatically retries /
+  rate-limit reseeds on transient REST failures, `book_seeded(synced=false)`,
+  or `book_desync`.
+- `NEUCAST_AUTO_WATERMARK_MS=20` (`10..1000`): delegates bar/second watermark
+  flushing to Rust's internal timer (`auto_watermark`, armed once `_reader` is
+  active) and disables Python's 250 ms polling loop.
+- `NEUCAST_PERP_WS_KLINES=1`: streams public USDM `@kline_15m`/`@kline_1h`
+  closed bars into a daemon-scoped `PerpHistoryCache` for zero-HTTP warm
+  `15m`/`1h` overlay evaluation.
+- `NEUCAST_RISK_GUARD=1` (requires `NEUCAST_SIM_EXECUTION=1` to filter targets):
+  enables dry-run `PreTradeRiskGuard` pre-dispatch filtering, kill-switch
+  flatten clamping, continuous mark refreshes, full `sim_execution` position
+  reconciliation, and `neucast_stream_risk_*` Prometheus gauges/counters.

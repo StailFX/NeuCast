@@ -89,6 +89,20 @@ class ExecutionJournal:
     def close(self):
         self._file.close()
 
+    def positions_units(self) -> dict[tuple[str, str], float]:
+        """Return durable SIM positions as {(symbol, horizon): units}."""
+        return {key: float(units) for key, (_, units) in self._positions.items() if units != 0.0}
+
+    def would_target(self, signal: dict, decision_ms: int) -> bool:
+        """Return True if signal would produce a new sim_target without mutating pending state."""
+        row = {k: signal.get(k) for k in ("symbol", "horizon", "close_sec", "weight")}
+        row.update(decision_ms=decision_ms, old_units=0.0)
+        if not _valid(row):
+            return False
+        key = row["symbol"], row["horizon"]
+        weight, _ = self._positions.get(key, (0.0, 0.0))
+        return not (key in self._pending or row["close_sec"] <= self._seen.get(key, -1) or _same(row["weight"], weight))
+
     def targets(self, new_signals: list[dict], decision_ms: int) -> list[dict]:
         targets = []
         for signal in new_signals:

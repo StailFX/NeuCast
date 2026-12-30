@@ -13,11 +13,14 @@ from typing import Any
 
 from app.highfreq import forward_runner, multi_horizon_arena as arena
 from app.highfreq.futures_runner import fetch_rest_mark_prices
+from app.highfreq.stream.book_seeder import BookReseedController
 from app.highfreq.stream.bridge import StreamBridge
-from app.highfreq.stream.bundle_cache import BundleCache
+from app.highfreq.stream.bundle_cache import MAJORS, BundleCache
 from app.highfreq.stream.execution import ExecutionJournal
 from app.highfreq.stream.metrics import format_stream_metrics, write_prom_atomic
-from app.highfreq.stream.perp_overlay import fetch_1h_perp_signals, fetch_15m_perp_overlay
+from app.highfreq.stream.perp_overlay import PerpHistoryCache, fetch_1h_perp_signals, fetch_15m_perp_overlay
+from app.highfreq.stream.perp_ws_klines import consume_usdm_kline_feed
+from app.highfreq.stream.risk_guard import PreTradeRiskGuard, RiskLimits
 from app.highfreq.stream.seed import fetch_oi_radar, seed_bridge
 from app.highfreq.stream.store import (
     DEFAULT_ROOT,
@@ -32,18 +35,46 @@ from app.highfreq.stream.ws_feeds import run_feeds
 LOG = logging.getLogger(__name__)
 
 
+def _parse_auto_watermark_ms(raw: str | None) -> int | None:
+    if raw is None or not raw.strip():
+        return None
+    val = int(raw.strip())
+    if not 10 <= val <= 1000:
+        raise ValueError(f"NEUCAST_AUTO_WATERMARK_MS must be in [10, 1000], got {val}")
+    return val
+
+
 class StreamingDaemon:
     def __init__(self, dsn: str, *, root: Path = DEFAULT_ROOT, prom_out: Path | None = None, binary: Path | str | None = None,
                  native_ws: bool = False, sim_execution: bool = False, compact_bars: bool = False,
+                 rust_models: bool = False, fast_feeds: bool = False, book_ticker_standalone: bool = False,
+                 auto_watermark_ms: int | None = None, perp_ws_klines: bool = False, risk_guard: bool = False,
                  hft_weights_root: Path = arena.DEFAULT_HFT_WEIGHTS, perp_weights_root: Path = arena.DEFAULT_PERP_WEIGHTS) -> None:
+        if auto_watermark_ms is not None and (
+            isinstance(auto_watermark_ms, bool) or not isinstance(auto_watermark_ms, int) or not 10 <= auto_watermark_ms <= 1000
+        ):
+            raise ValueError(f"auto_watermark_ms must be an int in [10, 1000], got {auto_watermark_ms!r}")
         self.dsn, self.root, self.prom_out, self.binary = dsn, Path(root), prom_out, binary
         self.native_ws, self.sim_execution, self.compact_bars = native_ws, sim_execution, compact_bars
+        self.rust_models, self.fast_feeds, self.book_ticker_standalone = rust_models, fast_feeds, book_ticker_standalone
+        self.auto_watermark_ms, self.perp_ws_klines, self.risk_guard = auto_watermark_ms, perp_ws_klines, risk_guard
         self.bridge: StreamBridge | None = None
         self.journal: ExecutionJournal | None = None
+        self.risk: PreTradeRiskGuard | None = None
+        self.book_seeder: BookReseedController | None = None
+        self.perp_history_cache: PerpHistoryCache | None = PerpHistoryCache() if perp_ws_klines else None
         self.cache = BundleCache(hft_weights_root, perp_weights_root)
         self.stop = asyncio.Event()
         self._state_lock = asyncio.Lock()
         self._bar_tasks: set[asyncio.Task[None]] = set()
+        self._quote_recv_ms: dict[str, int] = {}
+        self._risk_now_ms = 0
+        self._risk_pending_units: dict[tuple[str, str], float] = {}
+        self._hft_sig: tuple[tuple[str, int, str], ...] = ()
+        self._pending_hft_sig: tuple[tuple[str, int, str], ...] = ()
+        self._staged_hft_bundles: dict[str, Any] | None = None
+        self._models_reload_inflight = False
+        self._auto_wm_ready: asyncio.Future[int] | None = None
         self.db: sqlite3.Connection | None = None
         self.state: dict[str, Any] | None = None
         self.oi_radar: list[dict[str, Any]] = []
@@ -51,7 +82,129 @@ class StreamingDaemon:
     def _metrics(self) -> None:
         if self.prom_out is not None and self.state is not None:
             extra = self.journal.metrics() if self.journal is not None else ""
+            if self.risk is not None:
+                extra += self.risk.format_risk_metrics()
             write_prom_atomic(self.prom_out, format_stream_metrics(self.state) + extra)
+
+    def _sim_equity_usd(self) -> float:
+        if self.state is None:
+            return 10_000.0
+        books = self.state.get("hft", {}).get("books", {})
+        equities = [
+            float(b["equity_usd"]["taker"])
+            for b in books.values()
+            if isinstance(b, dict)
+            and isinstance(b.get("equity_usd"), dict)
+            and isinstance(b["equity_usd"].get("taker"), (int, float))
+            and not isinstance(b["equity_usd"].get("taker"), bool)
+            and math.isfinite(b["equity_usd"]["taker"])
+        ]
+        return min(equities) if equities else 10_000.0
+
+    def _monotonic_risk_ms(self, wall_ms: int) -> int:
+        self._risk_now_ms = max(self._risk_now_ms, int(wall_ms))
+        return self._risk_now_ms
+
+    def _quote_for_risk(self, sym: str, risk_now_ms: int) -> tuple[float, float, int] | None:
+        if self.state is None:
+            return None
+        quotes = self.state.get("hft", {}).get("quotes", {})
+        q = quotes.get(sym) if isinstance(quotes, dict) else None
+        if (
+            not isinstance(q, dict)
+            or type(q.get("microprice")) not in (int, float)
+            or not math.isfinite(q["microprice"])
+            or float(q["microprice"]) <= 0.0
+        ):
+            return None
+        mid_price = float(q["microprice"])
+        raw_spread = q.get("spread_bps", 0.0)
+        spread_bps = float(raw_spread) if type(raw_spread) in (int, float) and math.isfinite(raw_spread) and raw_spread >= 0.0 else 0.0
+        ts_sec = q.get("ts_sec")
+        bucket_end_ms = (int(ts_sec) + 1) * 1000 if type(ts_sec) is int and ts_sec >= 0 else None
+        recv_ms = self._quote_recv_ms.get(sym)
+        if recv_ms is not None and bucket_end_ms is not None:
+            ref_ms = min(recv_ms, bucket_end_ms)
+        elif recv_ms is not None:
+            ref_ms = recv_ms
+        elif bucket_end_ms is not None:
+            ref_ms = bucket_end_ms
+        else:
+            return None
+        return mid_price, spread_bps, max(0, risk_now_ms - ref_ms)
+
+    def _refresh_risk_marks(self, risk_now_ms: int) -> None:
+        if self.risk is None:
+            return
+        for sym in MAJORS:
+            q = self._quote_for_risk(sym, risk_now_ms)
+            if q is not None:
+                self.risk.update_mark(sym, mid_price=q[0], quote_age_ms=q[2], now_ms=risk_now_ms)
+
+    def _risk_filter_signals(
+        self, fresh: list[dict[str, Any]], decision_ms: int,
+    ) -> tuple[list[dict[str, Any]], dict[tuple[str, str], float]]:
+        if self.risk is None or self.journal is None or self.state is None:
+            return fresh, {}
+        equity = self._sim_equity_usd()
+        risk_now_ms = self._monotonic_risk_ms(decision_ms)
+        self._refresh_risk_marks(risk_now_ms)
+        approved: list[dict[str, Any]] = []
+        approved_units: dict[tuple[str, str], float] = {}
+        for signal in fresh:
+            if not self.journal.would_target(signal, decision_ms):
+                continue
+            sym, hz = str(signal["symbol"]), str(signal["horizon"])
+            q = self._quote_for_risk(sym, risk_now_ms)
+            if q is None:
+                mid_price, spread_bps = 1.0, 0.0
+                quote_age_ms = self.risk.limits.max_quote_age_ms + 1
+            else:
+                mid_price, spread_bps, quote_age_ms = q
+            target_units = float(signal["weight"]) * 10_000.0 / mid_price
+            decision = self.risk.evaluate(
+                symbol=sym,
+                horizon=hz,
+                close_sec=int(signal["close_sec"]),
+                target_units=target_units,
+                mid_price=mid_price,
+                quote_age_ms=quote_age_ms,
+                spread_bps=spread_bps,
+                now_ms=risk_now_ms,
+                equity_usd=equity,
+            )
+            if decision.allowed:
+                if decision.approved_units is not None:
+                    approved_units[(sym, hz)] = float(decision.approved_units)
+                approved.append(dict(signal, weight=0.0) if decision.clamped_to_flatten else signal)
+            else:
+                LOG.warning("Risk guard rejected SIM target %s/%s: %s", sym, hz, decision.reason)
+        return approved, approved_units
+
+    async def _maybe_reload_rust_models(self) -> None:
+        if not self.rust_models or self.bridge is None or self._models_reload_inflight or self.stop.is_set():
+            return
+        sig = self.cache.hft_active_signature()
+        if not sig or sig == self._hft_sig:
+            return
+        self._models_reload_inflight = True
+        self._pending_hft_sig = sig
+        try:
+            staged = await asyncio.to_thread(self.cache.stage_hft_bundles)
+            if not self.stop.is_set() and self.bridge is not None:
+                self._staged_hft_bundles = staged
+                await self.bridge.send({"op": "load_models", "root": str(self.cache.hft_weights_root)})
+            else:
+                self._models_reload_inflight = False
+                self._staged_hft_bundles = None
+        except asyncio.CancelledError:
+            self._models_reload_inflight = False
+            self._staged_hft_bundles = None
+            raise
+        except Exception as exc:  # noqa: BLE001
+            self._models_reload_inflight = False
+            self._staged_hft_bundles = None
+            LOG.warning("Rust model hot-reload failed: %s", exc)
 
     def _prepare_fresh_signals(
         self,
@@ -129,32 +282,51 @@ class StreamingDaemon:
             started = time.perf_counter_ns()
             overlay = None
             if event.get("horizon") == "15m":
-                overlay = await fetch_15m_perp_overlay(self.cache, event.get("bars", {}), int(event["close_sec"]))
+                if self.perp_history_cache is not None:
+                    overlay = await fetch_15m_perp_overlay(
+                        self.cache, event.get("bars", {}), int(event["close_sec"]),
+                        history_cache=self.perp_history_cache,
+                    )
+                else:
+                    overlay = await fetch_15m_perp_overlay(self.cache, event.get("bars", {}), int(event["close_sec"]))
             evaluate_start = time.perf_counter_ns()
             rows = self.cache.evaluate_hft_bar_close(event, self.state["hft"], self.oi_radar, perp_15m_data=overlay)
             elapsed = time.perf_counter_ns() - evaluate_start
-            if rows:
-                hz = rows[0]["horizon"]
-                path = "rust" if "features" in event else "legacy"
-                self.state.setdefault("evaluation_ns", {}).setdefault(hz, {})[path] = elapsed
-                if path == "rust":
-                    self.state.setdefault("feature_ns", {})[hz] = event["feature_ns"]
+            timing_hz = rows[0]["horizon"] if rows else None
+            timing_path = "rust_model" if "predictions" in event else ("rust" if "features" in event else "legacy")
             if event.get("horizon") == "15m" and int(event["close_sec"]) % 3600 == 0:
-                rows.extend(await fetch_1h_perp_signals(
-                    self.cache, int(event["close_sec"]),
-                    symbols=("BTCUSDT", "ETHUSDT", "BNBUSDT"),
-                ))
+                if self.perp_history_cache is not None:
+                    rows.extend(await fetch_1h_perp_signals(
+                        self.cache, int(event["close_sec"]),
+                        history_cache=self.perp_history_cache,
+                    ))
+                else:
+                    rows.extend(await fetch_1h_perp_signals(
+                        self.cache, int(event["close_sec"]),
+                    ))
             if not rows:
                 return
             async with self._state_lock:
                 if self.stop.is_set():
                     return
+                if timing_hz is not None:
+                    self.state.setdefault("evaluation_ns", {}).setdefault(timing_hz, {})[timing_path] = elapsed
+                    if "features" in event:
+                        self.state.setdefault("feature_ns", {})[timing_hz] = event["feature_ns"]
+                    if "model_ns" in event:
+                        self.state.setdefault("model_ns", {})[timing_hz] = event["model_ns"]
                 decision_ms = int(time.time() * 1000)
                 infer_ms = (time.perf_counter_ns() - started) / 1_000_000.0
                 dispatched_any = False
                 if self.journal is not None and self.bridge is not None:
                     fresh = self._prepare_fresh_signals(rows, decision_ms, infer_ms)
-                    for target in self.journal.targets(fresh, decision_ms):
+                    target_signals, approved_units = self._risk_filter_signals(fresh, decision_ms)
+                    targets = self.journal.targets(target_signals, decision_ms)
+                    for target in targets:
+                        key = (str(target["symbol"]), str(target["horizon"]))
+                        if key in approved_units:
+                            self._risk_pending_units[key] = approved_units[key]
+                    for target in targets:
                         if self.stop.is_set():
                             return
                         dispatched_any = True
@@ -179,6 +351,7 @@ class StreamingDaemon:
                         self.stop.set()
                     raise
                 self._metrics()
+            await self._maybe_reload_rust_models()
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001
@@ -190,24 +363,76 @@ class StreamingDaemon:
         task.add_done_callback(self._bar_tasks.discard)
 
     async def _on_message(self, message: dict[str, Any]) -> None:
-        if message.get("type") == "sim_execution" and self.journal is not None:
+        mtype = message.get("type")
+        if mtype == "book_desync":
+            if self.book_seeder is not None:
+                self.book_seeder.request_seed(str(message.get("venue", "")), str(message.get("symbol", "")))
+            return
+        if mtype == "book_seeded":
+            if message.get("synced") is not True and self.book_seeder is not None:
+                LOG.warning("Rust book seed unsynced, scheduling retry: %s", message)
+                self.book_seeder.request_seed(str(message.get("venue", "")), str(message.get("symbol", "")))
+            else:
+                LOG.debug("Rust book seeded: %s", message)
+            return
+        if mtype == "auto_watermark_ready":
+            if self._auto_wm_ready is not None and not self._auto_wm_ready.done():
+                ms = message.get("interval_ms")
+                if type(ms) is int:
+                    self._auto_wm_ready.set_result(ms)
+                else:
+                    self._auto_wm_ready.set_exception(RuntimeError(f"Invalid auto_watermark_ready: {message}"))
+            return
+        if mtype == "models_ready":
+            self._models_reload_inflight = False
+            if self._staged_hft_bundles is not None:
+                self.cache.commit_staged_hft_bundles(self._staged_hft_bundles)
+                self._staged_hft_bundles = None
+            if self._pending_hft_sig:
+                self._hft_sig = self._pending_hft_sig
+            LOG.info("Rust models loaded: %s", message.get("loaded"))
+            return
+        if mtype == "models_error":
+            self._models_reload_inflight = False
+            self._staged_hft_bundles = None
+            LOG.warning("Rust model reload rejected (preserving prior models): %s", message.get("error"))
+            return
+        if mtype == "sim_execution" and self.journal is not None:
             observed_ms = int(time.time() * 1000)
             async with self._state_lock:
                 if self.stop.is_set():
                     return
                 self.journal.record(message, observed_ms)
+                if self.risk is not None:
+                    key = (str(message.get("symbol", "")), str(message.get("horizon", "")))
+                    self._risk_pending_units.pop(key, None)
+                    merged = {**self.journal.positions_units(), **self._risk_pending_units}
+                    merged = {k: v for k, v in merged.items() if v != 0.0}
+                    risk_now_ms = self._monotonic_risk_ms(observed_ms)
+                    self._refresh_risk_marks(risk_now_ms)
+                    self.risk.reconcile_positions(
+                        merged,
+                        equity_usd=self._sim_equity_usd(),
+                        now_ms=risk_now_ms,
+                        accept_authoritative=True,
+                    )
                 self._metrics()
             return
-        if message.get("type") == "bar_closed":
+        if mtype == "bar_closed":
             if not self.stop.is_set():
                 self._schedule_bar(message)
             return
-        if message.get("type") != "usdm_quote" or self.db is None or self.state is None:
+        if mtype != "usdm_quote" or self.db is None or self.state is None:
             return
+        recv_ms = int(time.time() * 1000)
         async with self._state_lock:
             if self.stop.is_set():
                 return
+            if isinstance(sym := message.get("symbol"), str):
+                self._quote_recv_ms[sym] = recv_ms
             record_quotes(self.db, self.state, [message], now_sec=int(message["ts_sec"]), flush_snapshot=True)
+            if self.risk is not None:
+                self._refresh_risk_marks(self._monotonic_risk_ms(recv_ms))
             self._metrics()
 
     async def _reader(self, bridge: StreamBridge) -> None:
@@ -219,33 +444,78 @@ class StreamingDaemon:
 
     async def _start_native(self, bridge: StreamBridge) -> None:
         # seed_bridge ends with go_live. There are no producers until ready.
-        commands = [(None, "ready")]
+        commands: list[tuple[dict[str, Any] | None, str]] = [(None, "ready")]
         if self.compact_bars:
-            commands.append(("compact_bars", "compact_ready"))
+            commands.append(({"op": "compact_bars"}, "compact_ready"))
+        if self.rust_models:
+            await asyncio.to_thread(self.cache.ensure_trees_json)
+            self._hft_sig = self.cache.hft_active_signature()
+            commands.append(({"op": "load_models", "root": str(self.cache.hft_weights_root)}, "models_ready"))
         if self.sim_execution:
-            commands.append(("start_execution", "sim_ready"))
-        if self.native_ws:
-            commands.append(("start_feeds", "native_ready"))
-        for op, expected in commands:
-            if op:
-                await bridge.send({"op": op})
+            commands.append(({"op": "start_execution"}, "sim_ready"))
+        if self.fast_feeds:
+            commands.append(
+                ({"op": "start_fast_feeds", "book_ticker_standalone": self.book_ticker_standalone}, "fast_feeds_ready")
+            )
+        elif self.native_ws:
+            commands.append(({"op": "start_feeds"}, "native_ready"))
+        for payload, expected in commands:
+            if payload is not None:
+                await bridge.send(payload)
             result = await asyncio.wait_for(bridge.recv(), timeout=10)
             if not result or result.get("type") != expected:
-                raise RuntimeError(f"stream-core missing {expected}")
+                raise RuntimeError(f"stream-core missing {expected}: {result}")
+            if expected == "models_ready":
+                loaded = result.get("loaded")
+                if type(loaded) is not int or loaded <= 0:
+                    raise RuntimeError(f"stream-core loaded zero models from {self.cache.hft_weights_root}")
+
+    async def _arm_auto_watermark(self, bridge: StreamBridge) -> None:
+        assert self.auto_watermark_ms is not None
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future[int] = loop.create_future()
+        self._auto_wm_ready = fut
+        try:
+            await bridge.send({"op": "auto_watermark", "interval_ms": self.auto_watermark_ms})
+            ms = await asyncio.wait_for(fut, timeout=10)
+            if ms != self.auto_watermark_ms:
+                raise RuntimeError(f"stream-core auto_watermark mismatch: expected {self.auto_watermark_ms}, got {ms}")
+        finally:
+            self._auto_wm_ready = None
 
     async def _serve(self, bridge: StreamBridge) -> None:
-        tasks = [asyncio.create_task(fn(bridge)) for fn in (self._reader, self._watermarks, self._mark_fallback)]
-        if not self.native_ws:
+        tasks = [asyncio.create_task(self._reader(bridge)), asyncio.create_task(self._mark_fallback(bridge))]
+        auto_wm_task: asyncio.Task[None] | None = None
+        if self.auto_watermark_ms is None:
+            tasks.append(asyncio.create_task(self._watermarks(bridge)))
+        else:
+            auto_wm_task = asyncio.create_task(self._arm_auto_watermark(bridge))
+            tasks.append(auto_wm_task)
+        if not (self.native_ws or self.fast_feeds):
             tasks.append(asyncio.create_task(run_feeds(bridge.send_raw_ws, self.stop)))
+        if self.perp_ws_klines and self.perp_history_cache is not None:
+            tasks.append(asyncio.create_task(consume_usdm_kline_feed(self.perp_history_cache, self.stop)))
+        if self.fast_feeds:
+            self.book_seeder = BookReseedController(bridge.send, self.stop)
+            self.book_seeder.request_all(MAJORS)
         tasks.append(asyncio.create_task(self.stop.wait()))
         try:
-            done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
-            for task in done:
-                task.result()
-            if not self.stop.is_set():
+            while not self.stop.is_set():
+                done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+                for task in done:
+                    tasks.remove(task)
+                    task.result()
+                if self.stop.is_set():
+                    break
+                if auto_wm_task is not None and done == {auto_wm_task}:
+                    auto_wm_task = None
+                    continue
                 raise RuntimeError("stream-core task stopped unexpectedly")
         finally:
             self.stop.set()
+            if self.book_seeder is not None:
+                await self.book_seeder.cancel_all()
+                self.book_seeder = None
             for task in tasks + list(self._bar_tasks):
                 task.cancel()
             await asyncio.gather(*tasks, *self._bar_tasks, return_exceptions=True)
@@ -283,6 +553,17 @@ class StreamingDaemon:
             self.state = load_state(self.db)
             if self.sim_execution:
                 self.journal = ExecutionJournal(self.root)
+            if self.risk_guard:
+                if not self.sim_execution:
+                    LOG.warning("NEUCAST_RISK_GUARD=1 enabled without NEUCAST_SIM_EXECUTION=1; risk guard will only export metrics")
+                # 1s usdm_quote buckets require a 2500ms staleness window to cover bucket + grace + bar evaluation lag.
+                self.risk = PreTradeRiskGuard(RiskLimits(max_quote_age_ms=2500), is_dry_run_only=True)
+                self.risk.reconcile_positions(
+                    self.journal.positions_units() if self.journal is not None else {},
+                    equity_usd=self._sim_equity_usd(),
+                    now_ms=self._monotonic_risk_ms(int(time.time() * 1000)),
+                    accept_authoritative=True,
+                )
             async with StreamBridge(self.binary) as bridge:
                 self.bridge = bridge
                 self.oi_radar = await fetch_oi_radar(self.dsn)
@@ -316,6 +597,12 @@ def main() -> None:
             native_ws=os.getenv("NEUCAST_NATIVE_WS") == "1",
             sim_execution=os.getenv("NEUCAST_SIM_EXECUTION") == "1",
             compact_bars=os.getenv("NEUCAST_COMPACT_BARS") == "1",
+            rust_models=os.getenv("NEUCAST_RUST_MODELS") == "1",
+            fast_feeds=os.getenv("NEUCAST_FAST_FEEDS") == "1",
+            book_ticker_standalone=os.getenv("NEUCAST_BOOK_TICKER_STANDALONE") == "1",
+            auto_watermark_ms=_parse_auto_watermark_ms(os.getenv("NEUCAST_AUTO_WATERMARK_MS")),
+            perp_ws_klines=os.getenv("NEUCAST_PERP_WS_KLINES") == "1",
+            risk_guard=os.getenv("NEUCAST_RISK_GUARD") == "1",
         ).run())
     except KeyboardInterrupt:
         pass

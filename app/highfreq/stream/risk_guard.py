@@ -108,6 +108,24 @@ class PreTradeRiskGuard:
         if sum(totals.values()) > limits.max_gross_notional_usd:
             return "gross_notional_cap"
 
+    def update_mark(self, symbol: str, *, mid_price: float, quote_age_ms: int, now_ms: int) -> bool:
+        """Refresh a symbol's mark price/expiry without altering orders or equity."""
+        if (
+            type(symbol) is not str
+            or symbol not in _SYMBOLS
+            or not _finite(mid_price)
+            or mid_price <= 0
+            or type(quote_age_ms) is not int
+            or quote_age_ms < 0
+            or type(now_ms) is not int
+            or now_ms < max(0, self._now)
+        ):
+            return False
+        if quote_age_ms > self.limits.max_quote_age_ms:
+            return False
+        self._marks[symbol] = float(mid_price), now_ms - quote_age_ms + self.limits.max_quote_age_ms
+        return True
+
     def evaluate(self, *, symbol: str, horizon: str, close_sec: int, target_units: float,
                  mid_price: float, quote_age_ms: int, spread_bps: float, now_ms: int,
                  equity_usd: float, attempt: int = 0) -> RiskDecision:
