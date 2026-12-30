@@ -17,6 +17,7 @@ For each (symbol, calendar-day-UTC) pair where the day is at least
        receipt via ``get_object`` + JSON schema (``key``, positive
        ``rows == expected_rows`` when ``expected_rows > 0``,
        ``data_bytes == ContentLength``, valid 64-hex ``sha256``).
+       Hash the stored Parquet bytes and compare with the receipt.
        * If already verified and ``expected_rows == 0`` → clean no-op
          (never overwrite S3 with an empty 0-row Parquet).
        * If already verified and ``expected_rows > 0`` → skip to (6).
@@ -27,21 +28,19 @@ For each (symbol, calendar-day-UTC) pair where the day is at least
        and PUT to S3 with ``rows``, ``bytes``, and ``sha256`` metadata.
     5. Verify the uploaded object via HEAD + ``get_object`` read-back
        (exact byte length AND cryptographic SHA-256 digest match), then PUT
-       the ``.verified.json`` receipt. If verification or receipt write fails,
-       clean up the unverified S3 object (best-effort) and leave Postgres
-       untouched without writing a receipt.
+       and read back the receipt. On failure, clean up the unverified
+       objects (best effort) and leave Postgres untouched.
     6. ONLY THEN: ``DELETE FROM highfreq_l2_snapshots WHERE day=...
-       AND symbol=...`` inside a single statement.
+       AND symbol=...`` in a transaction. Roll back if the deleted count
+       differs from the verified row count.
 
-If step 4 or 5 fails, we skip 6 — data remains in Postgres and no receipt
-is written, so the next run re-uploads and re-verifies rather than deleting
-Postgres on a corrupt object. If step 6 fails mid-DELETE, both the verified
-object and its receipt are in S3 and the next run completes the delete safely.
+If step 4 or 5 fails, data remains in Postgres. Each retry checks the
+stored receipt and Parquet bytes before deciding whether to re-upload.
 
 Safety guarantees
 -----------------
 
-1. **No data loss**: every row is in S3 (verified by HEAD) before being
+1. **No data loss**: every row is in S3 (verified by SHA-256 read-back) before being
    deleted from Postgres.
 2. **Idempotent**: re-running on the same data is safe (skips already-
    archived days).
@@ -191,8 +190,8 @@ def _is_not_found_error(exc: Exception) -> bool:
     return "not found" in msg or "404" in msg or "nosuchkey" in msg
 
 
-def _s3_has_get_object(s3) -> bool:
-    return callable(getattr(s3, "get_object", None))
+def _valid_count(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
 
 
 def _read_s3_object_bytes(s3, bucket: str, key: str) -> Optional[bytes]:
@@ -210,18 +209,14 @@ def _read_s3_object_bytes(s3, bucket: str, key: str) -> Optional[bytes]:
         finally:
             if hasattr(body, "close"):
                 body.close()
-        return bytes(raw)
+        body = raw
     if isinstance(body, (bytes, bytearray)):
         return bytes(body)
     raise TypeError(f"Unexpected S3 get_object Body type: {type(body)!r}")
 
 
 def fetch_day_row_count(conn, symbol: str, day: date) -> Optional[int]:
-    """Return current Postgres row count for one (symbol, day).
-
-    Returns ``None`` only when ``conn`` is a minimal mock whose cursor
-    does not yield a numeric tuple from ``SELECT COUNT(*)``.
-    """
+    """Return the day count, or None if COUNT did not yield a valid integer."""
     next_day = day + timedelta(days=1)
     with conn.cursor() as cur:
         cur.execute(
@@ -232,12 +227,8 @@ def fetch_day_row_count(conn, symbol: str, day: date) -> Optional[int]:
             (symbol, day.isoformat(), next_day.isoformat()),
         )
         row = cur.fetchone()
-    if row is None:
-        return 0
-    if isinstance(row, (tuple, list)) and len(row) >= 1:
-        val = row[0]
-        if isinstance(val, int) and not isinstance(val, bool):
-            return val
+    if isinstance(row, (tuple, list)) and row and _valid_count(row[0]):
+        return row[0]
     return None
 
 
@@ -261,136 +252,56 @@ def s3_object_exists(s3, bucket: str, key: str) -> tuple[bool, int]:
     return exists, size
 
 
+def _read_receipt(
+    s3, bucket: str, key: str, *, expected_size: Optional[int] = None,
+) -> Optional[dict]:
+    """Validate the stored JSON itself, including the types of its numeric fields."""
+    raw = _read_s3_object_bytes(s3, bucket, receipt_key_for(key))
+    if not raw or (expected_size is not None and len(raw) != expected_size):
+        return None
+    try:
+        receipt = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    if not isinstance(receipt, dict) or receipt.get("key") != key:
+        return None
+    for attr in ("rows", "data_bytes"):
+        value = receipt.get(attr)
+        if not _valid_count(value) or value == 0:
+            return None
+    digest = receipt.get("sha256")
+    if not _is_valid_sha256(digest) or digest != digest.lower():
+        return None
+    return receipt
+
+
 def _is_verified_existing_archive(
     s3,
     bucket: str,
     key: str,
     *,
-    expected_rows: Optional[int] = None,
+    expected_rows: int,
     _prefetched_data: Optional[tuple[bool, int, dict[str, str]]] = None,
 ) -> bool:
-    """Return True iff BOTH the Parquet object AND its ``.verified.json``
-    receipt exist with non-zero size, valid SHA-256, consistent byte length,
-    and matching row count against Postgres (when ``expected_rows`` is given)."""
-    if _prefetched_data is not None:
-        data_exists, data_size, data_meta = _prefetched_data
-    else:
-        data_exists, data_size, data_meta = s3_object_info(s3, bucket, key)
-    if not data_exists or data_size <= 0:
+    """Verify receipt and actual Parquet bytes, even when HEAD metadata agrees."""
+    if not _valid_count(expected_rows):
         return False
-    if "bytes" in data_meta:
-        try:
-            if int(data_meta["bytes"]) != data_size:
-                return False
-        except ValueError:
+    exists, size, meta = s3_object_info(s3, bucket, receipt_key_for(key))
+    if not exists or size <= 0:
+        return False
+    receipt = _read_receipt(s3, bucket, key, expected_size=size)
+    if receipt is None or (expected_rows > 0 and receipt["rows"] != expected_rows):
+        return False
+    for attr in ("data_bytes", "rows", "sha256"):
+        if attr in meta and meta[attr] != str(receipt[attr]):
             return False
-
-    receipt_key = receipt_key_for(key)
-    receipt_exists, receipt_size, receipt_meta = s3_object_info(
-        s3, bucket, receipt_key,
+    return _verify_uploaded_object(
+        s3, bucket, key,
+        expected_bytes=receipt["data_bytes"],
+        expected_rows=receipt["rows"],
+        expected_sha256=receipt["sha256"],
+        _prefetched_data=_prefetched_data,
     )
-    if not receipt_exists or receipt_size <= 0:
-        return False
-
-    if _s3_has_get_object(s3):
-        raw_receipt = _read_s3_object_bytes(s3, bucket, receipt_key)
-        if not raw_receipt:
-            return False
-        try:
-            payload = json.loads(raw_receipt.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
-            return False
-        if not isinstance(payload, dict):
-            return False
-        if payload.get("key") != key:
-            return False
-        rec_bytes = payload.get("data_bytes")
-        if (
-            not isinstance(rec_bytes, int)
-            or isinstance(rec_bytes, bool)
-            or rec_bytes <= 0
-            or rec_bytes != data_size
-        ):
-            return False
-        rec_rows = payload.get("rows")
-        if (
-            not isinstance(rec_rows, int)
-            or isinstance(rec_rows, bool)
-            or rec_rows <= 0
-        ):
-            return False
-        rec_sha256 = payload.get("sha256")
-        if not _is_valid_sha256(rec_sha256):
-            return False
-        rec_sha256_norm = rec_sha256.lower()
-
-        if "sha256" in data_meta:
-            if data_meta["sha256"].lower() != rec_sha256_norm:
-                return False
-        else:
-            # Data object metadata lacks sha256 (e.g. stripped by gateway or
-            # overwritten by an unverified writer) — verify actual bytes!
-            raw_data = _read_s3_object_bytes(s3, bucket, key)
-            if (
-                raw_data is None
-                or len(raw_data) != data_size
-                or hashlib.sha256(raw_data).hexdigest() != rec_sha256_norm
-            ):
-                return False
-        if "rows" in data_meta:
-            try:
-                if int(data_meta["rows"]) != rec_rows:
-                    return False
-            except ValueError:
-                return False
-        if "data_bytes" in receipt_meta:
-            try:
-                if int(receipt_meta["data_bytes"]) != data_size:
-                    return False
-            except ValueError:
-                return False
-        if "sha256" in receipt_meta and receipt_meta["sha256"].lower() != rec_sha256_norm:
-            return False
-        if "rows" in receipt_meta:
-            try:
-                if int(receipt_meta["rows"]) != rec_rows:
-                    return False
-            except ValueError:
-                return False
-
-        if expected_rows is not None:
-            if expected_rows < 0:
-                return False
-            if expected_rows > 0 and rec_rows != expected_rows:
-                return False
-        return True
-
-    # Fallback for minimal S3 fakes that do not implement get_object.
-    if "data_bytes" not in receipt_meta:
-        return False
-    try:
-        if int(receipt_meta["data_bytes"]) != data_size:
-            return False
-    except ValueError:
-        return False
-    data_sha = (data_meta.get("sha256") or "").strip().lower()
-    receipt_sha = (receipt_meta.get("sha256") or "").strip().lower()
-    if not data_sha or not receipt_sha or data_sha != receipt_sha:
-        return False
-    if expected_rows is not None:
-        if expected_rows < 0:
-            return False
-        if "rows" not in receipt_meta:
-            return False
-        try:
-            rec_rows_meta = int(receipt_meta["rows"])
-        except ValueError:
-            return False
-        if rec_rows_meta <= 0:
-            return False
-        if expected_rows > 0 and rec_rows_meta != expected_rows:
-            return False
-    return True
 
 
 def write_archive_receipt(
@@ -429,6 +340,8 @@ def write_archive_receipt(
         ContentType="application/json",
         Metadata=meta,
     )
+    if _read_receipt(s3, bucket, key) != payload:
+        raise RuntimeError(f"Stored receipt does not match upload for {key}")
 
 
 def _cleanup_unverified_object(s3, bucket: str, key: str) -> None:
@@ -488,9 +401,14 @@ def _verify_uploaded_object(
     expected_bytes: int,
     expected_rows: int,
     expected_sha256: str,
+    _prefetched_data: Optional[tuple[bool, int, dict[str, str]]] = None,
 ) -> bool:
-    """Verify just-uploaded S3 object by HEAD metadata AND get_object SHA-256 read-back."""
-    verified_exists, verified_size, verified_meta = s3_object_info(s3, bucket, key)
+    """Check HEAD metadata and hash the full body on both upload and retry."""
+    if not _valid_count(expected_rows) or expected_rows == 0:
+        return False
+    verified_exists, verified_size, verified_meta = (
+        _prefetched_data if _prefetched_data is not None else s3_object_info(s3, bucket, key)
+    )
     if not verified_exists or verified_size <= 0 or verified_size != expected_bytes:
         return False
     if "bytes" in verified_meta and verified_meta["bytes"] != str(expected_bytes):
@@ -499,29 +417,43 @@ def _verify_uploaded_object(
         return False
     if "sha256" in verified_meta and verified_meta["sha256"].lower() != expected_sha256:
         return False
-    if _s3_has_get_object(s3):
-        remote_bytes = _read_s3_object_bytes(s3, bucket, key)
-        if remote_bytes is None or len(remote_bytes) != expected_bytes:
-            return False
-        remote_sha256 = hashlib.sha256(remote_bytes).hexdigest()
-        if remote_sha256 != expected_sha256:
-            return False
-    return True
+    remote_bytes = _read_s3_object_bytes(s3, bucket, key)
+    return (
+        remote_bytes is not None
+        and len(remote_bytes) == expected_bytes
+        and hashlib.sha256(remote_bytes).hexdigest() == expected_sha256
+    )
 
 
-def delete_day_from_postgres(conn, symbol: str, day: date) -> int:
-    """DELETE all rows for (symbol, day). Returns row count deleted."""
+class _PruneCountMismatch(RuntimeError):
+    """The day changed after the archive row count was established."""
+
+
+def delete_day_from_postgres(conn, symbol: str, day: date, *, expected_rows: int) -> int:
+    """Commit a day prune only if DELETE matches the verified archive count."""
+    if not _valid_count(expected_rows) or expected_rows == 0:
+        raise ValueError("Pruning requires a positive integer archived row count")
+    if conn.autocommit:
+        raise RuntimeError("Cannot safely prune with autocommit enabled")
     next_day = day + timedelta(days=1)
-    with conn.cursor() as cur:
-        cur.execute(
-            "DELETE FROM highfreq_l2_snapshots "
-            " WHERE symbol = %s "
-            "   AND ts >= %s::timestamptz "
-            "   AND ts <  %s::timestamptz",
-            (symbol, day.isoformat(), next_day.isoformat()),
-        )
-        deleted = cur.rowcount
-    conn.commit()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "DELETE FROM highfreq_l2_snapshots "
+                " WHERE symbol = %s "
+                "   AND ts >= %s::timestamptz "
+                "   AND ts <  %s::timestamptz",
+                (symbol, day.isoformat(), next_day.isoformat()),
+            )
+            deleted = cur.rowcount
+        if deleted != expected_rows:
+            raise _PruneCountMismatch(
+                f"Refusing to commit prune: archived {expected_rows} rows but DELETE matched {deleted}"
+            )
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
     return deleted
 
 
@@ -555,6 +487,11 @@ def archive_one(
         stats.days_failed += 1
         return
 
+    if not callable(getattr(s3, "get_object", None)):
+        logger.warning("Cannot verify %s without S3 get_object", key)
+        stats.days_failed += 1
+        return
+
     already_verified = False
     expected_rows: Optional[int] = None
     if data_exists:
@@ -566,28 +503,17 @@ def archive_one(
             stats.days_failed += 1
             return
 
-        if expected_rows is None and _s3_has_get_object(s3):
-            logger.warning(
-                "%s %s: could not determine Postgres row count — refusing blind delete",
-                symbol, day,
+        if not _valid_count(expected_rows):
+            logger.warning("Unknown or invalid Postgres count for %s %s", symbol, day)
+            stats.days_failed += 1
+            return
+        try:
+            already_verified = _is_verified_existing_archive(
+                s3, bucket, key, expected_rows=expected_rows,
+                _prefetched_data=(data_exists, data_size, data_meta),
             )
-            already_verified = False
-        else:
-            try:
-                already_verified = _is_verified_existing_archive(
-                    s3,
-                    bucket,
-                    key,
-                    expected_rows=expected_rows,
-                    _prefetched_data=(data_exists, data_size, data_meta),
-                )
-            except Exception as exc:
-                logger.warning(
-                    "S3 receipt check failed for %s: %s — skipping this (symbol, day)",
-                    key, exc,
-                )
-                stats.days_failed += 1
-                return
+        except Exception as exc:
+            logger.warning("S3 archive verification failed for %s: %s", key, exc)
 
     if already_verified:
         if expected_rows == 0:
@@ -608,10 +534,12 @@ def archive_one(
             stats.days_already_archived += 1
             return
         try:
-            deleted = delete_day_from_postgres(conn, symbol, day)
+            deleted = delete_day_from_postgres(conn, symbol, day, expected_rows=expected_rows)
+        except _PruneCountMismatch:
+            stats.days_failed += 1
+            raise
         except Exception as exc:
             logger.warning("DELETE failed for %s %s: %s", symbol, day, exc)
-            conn.rollback()
             stats.days_failed += 1
             return
         logger.info(
@@ -629,6 +557,7 @@ def archive_one(
             "refusing to overwrite S3 with an empty Parquet",
             symbol, day,
         )
+        stats.days_failed += 1
         return
 
     # Step 3: SELECT data.
@@ -654,12 +583,13 @@ def archive_one(
         )
         return
 
+    expected_rows = len(df)
     try:
         raw, local_sha256 = serialize_dataframe_to_parquet(df)
         if not raw:
             raise ValueError("Serialized Parquet payload is empty")
         bytes_uploaded = upload_parquet_bytes(
-            s3, bucket, key, raw, rows=len(df), sha256=local_sha256,
+            s3, bucket, key, raw, rows=expected_rows, sha256=local_sha256,
         )
     except Exception as exc:
         logger.warning("PUT failed for %s %s: %s", symbol, day, exc)
@@ -673,7 +603,7 @@ def archive_one(
             bucket,
             key,
             expected_bytes=bytes_uploaded,
-            expected_rows=len(df),
+            expected_rows=expected_rows,
             expected_sha256=local_sha256,
         )
     except Exception as exc:
@@ -703,12 +633,12 @@ def archive_one(
             bucket,
             key,
             data_bytes=bytes_uploaded,
-            rows=len(df),
+            rows=expected_rows,
             sha256=local_sha256,
         )
     except Exception as exc:
         logger.warning(
-            "Receipt PUT failed for %s %s: %s — cleaning up and leaving Postgres untouched",
+            "Receipt write or read-back failed for %s %s: %s — cleaning up and leaving Postgres untouched",
             symbol, day, exc,
         )
         _cleanup_unverified_object(s3, bucket, key)
@@ -721,7 +651,10 @@ def archive_one(
 
     # Step 6: DELETE from Postgres (only after S3 confirmed + receipt written).
     try:
-        deleted = delete_day_from_postgres(conn, symbol, day)
+        deleted = delete_day_from_postgres(conn, symbol, day, expected_rows=expected_rows)
+    except _PruneCountMismatch:
+        stats.days_failed += 1
+        raise
     except Exception as exc:
         # Upload succeeded, delete failed → next run will see verified data + receipt
         # in S3, take the verified fast path, and complete the delete then.
@@ -730,7 +663,6 @@ def archive_one(
             "next run will retry the DELETE",
             symbol, day, exc,
         )
-        conn.rollback()
         stats.days_failed += 1
         return
     stats.days_deleted += 1

@@ -14,6 +14,7 @@ import hashlib
 import io
 import json
 from datetime import date, timedelta
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pandas as pd
@@ -23,6 +24,7 @@ from tools.archive_l2_to_s3 import (
     ArchiveStats,
     archive_one,
     days_to_archive,
+    delete_day_from_postgres,
     receipt_key_for,
     s3_key_for,
 )
@@ -86,7 +88,9 @@ class _FakeS3:
         self.fail_put: bool = False
         self.fail_delete: bool = False
         self.fail_receipt_put: bool = False
+        self.corrupt_receipt_put: bool = False
         self.fail_get_object: bool = False
+        self.fail_receipt_get: bool = False
         self.head_calls: list[str] = []
         self.get_calls: list[str] = []
         self.put_calls: list[str] = []
@@ -104,6 +108,8 @@ class _FakeS3:
 
     def get_object(self, Bucket: str, Key: str) -> dict:
         self.get_calls.append(Key)
+        if self.fail_receipt_get and Key.endswith(".verified.json"):
+            raise RuntimeError("S3 receipt get_object failure")
         if self.fail_get_object and not Key.endswith(".verified.json"):
             raise RuntimeError("S3 get_object read failure")
         if Key not in self.objects:
@@ -120,8 +126,9 @@ class _FakeS3:
         if Key.endswith(".verified.json"):
             if self.fail_receipt_put:
                 raise RuntimeError("receipt PUT failed")
+            receipt_body = b"{corrupt-truncated" if self.corrupt_receipt_put else bytes(Body)
             self.objects[Key] = {
-                "body": bytes(Body),
+                "body": receipt_body,
                 "metadata": dict(kwargs.get("Metadata") or {}),
             }
             return {}
@@ -155,9 +162,18 @@ class _FakeS3:
 class _FakePgConn:
     """In-memory Postgres connection mock tracking day row counts and deletes."""
 
-    def __init__(self, initial_rows: int = 100, *, fail_delete: bool = False) -> None:
+    def __init__(
+        self,
+        initial_rows: int = 100,
+        *,
+        fail_delete: bool = False,
+        extra_rows_on_delete: int = 0,
+        autocommit: bool = False,
+    ) -> None:
         self.rows_remaining = initial_rows
         self.fail_delete = fail_delete
+        self.extra_rows_on_delete = extra_rows_on_delete
+        self.autocommit = autocommit
         self.delete_calls = 0
         self.commits = 0
         self.rollbacks = 0
@@ -185,6 +201,9 @@ class _FakePgConn:
                     conn.delete_calls += 1
                     if conn.fail_delete:
                         raise RuntimeError("PG delete failure")
+                    if conn.extra_rows_on_delete:
+                        conn.rows_remaining += conn.extra_rows_on_delete
+                        conn.extra_rows_on_delete = 0
                     conn._pending_delete = conn.rows_remaining
                     self.rowcount = conn.rows_remaining
                 else:
@@ -650,6 +669,7 @@ def test_post_prune_expected_rows_zero_is_idempotent_noop():
         day=day, dry_run=False, stats=stats,
     )
 
+    assert key in s3.get_calls
     assert s3.put_calls == []
     assert s3.objects[key]["body"] == original_body
     assert conn.delete_calls == 0
@@ -658,3 +678,172 @@ def test_post_prune_expected_rows_zero_is_idempotent_noop():
     assert stats.days_uploaded == 0
     assert stats.days_deleted == 0
     assert stats.days_failed == 0
+
+
+# ───────────── RC2 cross-review fault-injection regressions ─────────────
+
+
+def test_retry_corrupt_same_length_parquet_with_matching_stale_receipt_never_deletes():
+    """RC2 hole #2: S3 holds corrupt same-length Parquet bytes alongside a
+    stale receipt whose data_bytes, rows, key, AND data metadata sha256 all
+    appear to match. Run 2 MUST hash actual Parquet bytes via get_object,
+    detect the mismatch, and refuse blind deletion."""
+    day = date(2026, 4, 19)
+    key = s3_key_for("BTCUSDT", day)
+    original_body = b"PAR1original_valid_parquet_bytes"
+    corrupt_same_len = b"X" * len(original_body)
+    assert len(corrupt_same_len) == len(original_body)
+    s3 = _FakeS3()
+    _seed_verified_s3(s3, key, body=original_body, rows=5)
+    s3.objects[key]["body"] = corrupt_same_len
+
+    s3.fail_put = True
+    conn = _FakePgConn(initial_rows=5)
+    df = _mock_df(5)
+    stats1 = ArchiveStats()
+    with patch("tools.archive_l2_to_s3.fetch_day_dataframe", return_value=df):
+        archive_one(
+            conn, s3, bucket="b", symbol="BTCUSDT",
+            day=day, dry_run=False, stats=stats1,
+        )
+    assert key in s3.get_calls
+    assert stats1.days_already_archived == 0
+    assert stats1.days_deleted == 0
+    assert stats1.days_failed == 1
+    assert conn.delete_calls == 0
+    assert conn.rows_remaining == 5
+
+    # Once S3 recovers, re-uploads clean Parquet, verifies SHA-256 + receipt, then deletes.
+    s3.fail_put = False
+    stats2 = ArchiveStats()
+    with patch("tools.archive_l2_to_s3.fetch_day_dataframe", return_value=df):
+        archive_one(
+            conn, s3, bucket="b", symbol="BTCUSDT",
+            day=day, dry_run=False, stats=stats2,
+        )
+    assert stats2.days_already_archived == 0
+    assert stats2.days_uploaded == 1
+    assert stats2.days_deleted == 1
+    receipt = json.loads(s3.objects[receipt_key_for(key)]["body"])
+    assert receipt["sha256"] == hashlib.sha256(s3.objects[key]["body"]).hexdigest()
+    assert s3.objects[key]["body"] != corrupt_same_len
+    assert stats2.days_failed == 0
+    assert conn.rows_remaining == 0
+
+
+def test_corrupt_receipt_on_put_or_get_or_missing_get_object_refuses_delete():
+    """RC2 holes #1 & #2: unreadable receipt after PUT, failed receipt GET, or
+    an S3 client without get_object MUST fail verification with 0 DB deletes."""
+    day = date(2026, 4, 19)
+    key = s3_key_for("BTCUSDT", day)
+
+    # Case A: receipt PUT silently stores corrupt JSON -> post-PUT get_object catches it.
+    s3_bad_put = _FakeS3()
+    s3_bad_put.corrupt_receipt_put = True
+    conn_a = _FakePgConn(initial_rows=5)
+    stats_a = ArchiveStats()
+    with patch("tools.archive_l2_to_s3.fetch_day_dataframe", return_value=_mock_df(5)):
+        archive_one(
+            conn_a, s3_bad_put, bucket="b", symbol="BTCUSDT",
+            day=day, dry_run=False, stats=stats_a,
+        )
+    assert receipt_key_for(key) in s3_bad_put.put_calls
+    assert stats_a.days_failed == 1
+    assert stats_a.days_uploaded == 0
+    assert stats_a.days_deleted == 0
+    assert conn_a.delete_calls == 0
+    assert conn_a.rows_remaining == 5
+    assert receipt_key_for(key) in s3_bad_put.get_calls
+
+    # Case B: receipt GET raises on Run 2 -> fails safely, 0 DB deletes.
+    s3_bad_get = _FakeS3()
+    _seed_verified_s3(s3_bad_get, key, rows=5)
+    s3_bad_get.fail_receipt_get = True
+    conn_b = _FakePgConn(initial_rows=5)
+    stats_b = ArchiveStats()
+    with patch("tools.archive_l2_to_s3.fetch_day_dataframe", return_value=_mock_df(5)):
+        archive_one(
+            conn_b, s3_bad_get, bucket="b", symbol="BTCUSDT",
+            day=day, dry_run=False, stats=stats_b,
+        )
+    assert receipt_key_for(key) in s3_bad_get.get_calls
+    assert stats_b.days_failed == 1
+    assert stats_b.days_deleted == 0
+    assert conn_b.delete_calls == 0
+    assert conn_b.rows_remaining == 5
+
+    # Case C: S3 client lacking get_object completely -> NEVER bypasses verification!
+    backing = _FakeS3()
+    s3_no_get = SimpleNamespace(
+        head_object=backing.head_object,
+        put_object=backing.put_object,
+        delete_object=backing.delete_object,
+    )
+    conn_c = _FakePgConn(initial_rows=5)
+    stats_c = ArchiveStats()
+    with patch("tools.archive_l2_to_s3.fetch_day_dataframe", return_value=_mock_df(5)):
+        archive_one(
+            conn_c, s3_no_get, bucket="b", symbol="BTCUSDT",
+            day=day, dry_run=False, stats=stats_c,
+        )
+    assert stats_c.days_failed == 1
+    assert stats_c.days_uploaded == 0
+    assert stats_c.days_deleted == 0
+    assert conn_c.delete_calls == 0
+    assert conn_c.rows_remaining == 5
+
+
+@pytest.mark.parametrize("retry", [False, True])
+def test_late_row_inserted_between_select_and_delete_rolls_back_and_raises(retry):
+    """RC2 hole #3: if a 6th row lands between SELECT (5 rows archived) and
+    DELETE (6 rows matched), the transaction MUST roll back, commit 0 deletes,
+    and raise RuntimeError."""
+    day = date(2026, 4, 19)
+    s3 = _FakeS3()
+    if retry:
+        _seed_verified_s3(s3, s3_key_for("BTCUSDT", day), rows=5)
+    conn = _FakePgConn(initial_rows=5, extra_rows_on_delete=1)
+    stats = ArchiveStats()
+
+    with patch("tools.archive_l2_to_s3.fetch_day_dataframe", return_value=_mock_df(5)):
+        with pytest.raises(RuntimeError, match="archived 5 rows but DELETE matched 6"):
+            archive_one(
+                conn, s3, bucket="b", symbol="BTCUSDT",
+                day=day, dry_run=False, stats=stats,
+            )
+
+    assert conn.commits == 0
+    assert conn.rollbacks == 1
+    assert conn.rows_remaining == 6
+    assert stats.days_deleted == 0
+    assert stats.days_failed == 1
+
+
+def test_delete_refuses_autocommit_connection():
+    """Transactional rollback guard must reject autocommit=True connections."""
+    conn = _FakePgConn(initial_rows=5, autocommit=True)
+    with pytest.raises(RuntimeError, match="autocommit"):
+        delete_day_from_postgres(conn, "BTCUSDT", date(2026, 4, 19), expected_rows=5)
+    assert conn.delete_calls == 0
+    assert conn.rows_remaining == 5
+
+
+@pytest.mark.parametrize("count", [None, True, False, -1, 5.0, "5"])
+def test_invalid_postgres_count_cannot_authorize_retry(count):
+    day = date(2026, 4, 19)
+    s3 = _FakeS3()
+    _seed_verified_s3(s3, s3_key_for("BTCUSDT", day), rows=5)
+    conn = _FakePgConn(initial_rows=5)
+    stats = ArchiveStats()
+    with (
+        patch("tools.archive_l2_to_s3.fetch_day_row_count", return_value=count),
+        patch("tools.archive_l2_to_s3.fetch_day_dataframe", return_value=_mock_df(5)),
+    ):
+        archive_one(
+            conn, s3, bucket="b", symbol="BTCUSDT",
+            day=day, dry_run=False, stats=stats,
+        )
+    assert stats.days_failed == 1
+    assert not s3.put_calls
+    assert conn.delete_calls == 0
+    assert conn.rows_remaining == 5

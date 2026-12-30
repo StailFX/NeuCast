@@ -12,6 +12,8 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import io
 import json
 from datetime import date
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -449,11 +451,17 @@ class _StatefulFakeS3:
             "Metadata": dict(obj["metadata"]),
         }
 
+    def get_object(self, Bucket: str, Key: str) -> dict:
+        if Key not in self.objects:
+            raise Exception("404 NoSuchKey")
+        body = self.objects[Key]["body"]
+        return {"Body": io.BytesIO(body), "ContentLength": len(body)}
+
     def put_object(self, Bucket: str, Key: str, Body: bytes, **kwargs) -> dict:
         self.put_calls.append(Key)
         if self.fail_receipt_put and Key.endswith(".verified.json"):
             raise RuntimeError("receipt PUT failed")
-        body = Body
+        body = bytes(Body)
         if self.corrupt_next_put_bytes is not None and not Key.endswith(".verified.json"):
             body = Body[: self.corrupt_next_put_bytes]
             self.corrupt_next_put_bytes = None
@@ -471,12 +479,13 @@ class _StatefulFakeS3:
         return {}
 
 
-def _make_pg_mock(*, fail_delete: bool = False):
-    conn = MagicMock()
+def _make_pg_mock(*, rows: int = 0, fail_delete: bool = False):
+    conn = MagicMock(autocommit=False)
     cur = MagicMock()
     cur.__enter__ = MagicMock(return_value=cur)
     cur.__exit__ = MagicMock(return_value=False)
-    cur.rowcount = 42
+    cur.fetchone.return_value = (rows,)
+    cur.rowcount = rows
     if fail_delete:
         cur.execute.side_effect = RuntimeError("PG delete lock timeout")
     conn.cursor.return_value = cur
@@ -522,7 +531,7 @@ def test_archive_two_runs_corrupt_upload_never_deletes_postgres_on_retry(mod, df
     s3 = _StatefulFakeS3()
     s3.corrupt_next_put_bytes = 50  # truncated Parquet!
     s3.fail_delete = True           # corrupt object remains stranded in S3!
-    conn = _make_pg_mock()
+    conn = _make_pg_mock(rows=20)
     day = date(2026, 4, 19)
     key = mod.s3_key_for("BTCUSDT", day)
 
@@ -572,7 +581,7 @@ def test_archive_two_runs_resumes_pg_delete_only_with_matching_receipt(mod, df_f
     key = mod.s3_key_for("BTCUSDT", day)
 
     # Run 1: PG delete fails after verified upload + receipt.
-    conn1 = _make_pg_mock(fail_delete=True)
+    conn1 = _make_pg_mock(rows=15, fail_delete=True)
     stats1 = mod.ArchiveStats()
     with patch.object(mod, "fetch_day_dataframe", return_value=df_factory(15)):
         mod.archive_one(
@@ -587,7 +596,7 @@ def test_archive_two_runs_resumes_pg_delete_only_with_matching_receipt(mod, df_f
     puts_after_run1 = len(s3.put_calls)
 
     # Run 2: PG healthy -> takes verified fast path (no new PUT) and deletes PG!
-    conn2 = _make_pg_mock(fail_delete=False)
+    conn2 = _make_pg_mock(rows=15, fail_delete=False)
     stats2 = mod.ArchiveStats()
     with patch.object(mod, "fetch_day_dataframe", return_value=df_factory(15)):
         mod.archive_one(
@@ -617,7 +626,7 @@ def test_archive_mismatched_receipt_or_zero_byte_object_triggers_reupload(mod, d
     s3.objects[key] = {"body": b"0123456789", "metadata": {"bytes": "999"}}
     s3.objects[receipt] = {"body": b"{}", "metadata": {"data_bytes": "999"}}
 
-    conn = _make_pg_mock()
+    conn = _make_pg_mock(rows=12)
     stats = mod.ArchiveStats()
     with patch.object(mod, "fetch_day_dataframe", return_value=df_factory(12)):
         mod.archive_one(
@@ -638,7 +647,7 @@ def test_archive_receipt_put_failure_skips_postgres_delete(mod, df_factory):
     """If writing the .verified.json receipt fails, Postgres must remain untouched."""
     s3 = _StatefulFakeS3()
     s3.fail_receipt_put = True
-    conn = _make_pg_mock()
+    conn = _make_pg_mock(rows=10)
     day = date(2026, 4, 19)
     stats = mod.ArchiveStats()
     with patch.object(mod, "fetch_day_dataframe", return_value=df_factory(10)):
@@ -866,22 +875,27 @@ def test_archive_asymmetric_sha256_or_missing_receipt_data_bytes_rejected(mod):
     s3 = _StatefulFakeS3()
     s3.objects[key] = {"body": b"x" * 100, "metadata": {"bytes": "100", "sha256": "abc"}}
     s3.objects[receipt] = {"body": b"{}", "metadata": {"data_bytes": "100"}}
-    assert mod._is_verified_existing_archive(s3, "b", key) is False
+    assert mod._is_verified_existing_archive(s3, "b", key, expected_rows=5) is False
 
     # Case 2: receipt has sha256, data omits it -> NOT verified.
     s3.objects[key] = {"body": b"x" * 100, "metadata": {"bytes": "100"}}
     s3.objects[receipt] = {"body": b"{}", "metadata": {"data_bytes": "100", "sha256": "abc"}}
-    assert mod._is_verified_existing_archive(s3, "b", key) is False
+    assert mod._is_verified_existing_archive(s3, "b", key, expected_rows=5) is False
 
     # Case 3: data has bytes metadata, receipt omits data_bytes -> NOT verified.
     s3.objects[key] = {"body": b"x" * 100, "metadata": {"bytes": "100"}}
     s3.objects[receipt] = {"body": b"{}", "metadata": {}}
-    assert mod._is_verified_existing_archive(s3, "b", key) is False
+    assert mod._is_verified_existing_archive(s3, "b", key, expected_rows=5) is False
 
-    # Case 4: matching bytes + sha256 -> verified!
+    # Matching metadata without a valid receipt and digest is insufficient.
     s3.objects[key] = {"body": b"x" * 100, "metadata": {"bytes": "100", "sha256": "abc"}}
     s3.objects[receipt] = {"body": b"{}", "metadata": {"data_bytes": "100", "sha256": "abc"}}
-    assert mod._is_verified_existing_archive(s3, "b", key) is True
+    assert mod._is_verified_existing_archive(s3, "b", key, expected_rows=5) is False
+
+    digest = hashlib.sha256(s3.objects[key]["body"]).hexdigest()
+    s3.objects[key]["metadata"]["sha256"] = digest
+    mod.write_archive_receipt(s3, "b", key, data_bytes=100, rows=5, sha256=digest)
+    assert mod._is_verified_existing_archive(s3, "b", key, expected_rows=5) is True
 
 
 def test_runners_wire_include_inflight_shutdown_and_safe_sync_counter():
