@@ -3,7 +3,10 @@ use serde_json::{json, Value};
 use std::io::{self, Write};
 use std::sync::mpsc::SyncSender;
 use stream_core::{
-    engine::StreamEngine, execution::Execution, orderbook::BookUpdate, types::Venue,
+    engine::StreamEngine,
+    execution::Execution,
+    orderbook::BookUpdate,
+    types::{Symbol, Venue},
 };
 
 pub enum Input {
@@ -206,7 +209,13 @@ impl Runtime {
                 Some(BookUpdate::Ignored) => {}
                 None => {
                     if let (Venue::Usdm, Some(sim)) = (venue, &mut self.execution) {
-                        emit(out, sim.depth(msg, recv, now))?;
+                        if msg["data"]["s"]
+                            .as_str()
+                            .and_then(Symbol::from_exact)
+                            .is_some_and(|sym| self.engine.legacy_depth_allowed(venue, sym))
+                        {
+                            emit(out, sim.depth(msg, recv, now))?;
+                        }
                     }
                     emit(out, self.engine.legacy_frame(venue, recv, obj))?;
                 }

@@ -179,6 +179,15 @@ impl StreamEngine {
         self.apply_snapshot(venue, book.symbol, book.snapshot)
     }
 
+    // Legacy-only feeds need no seed, but a partial snapshot cannot repair a gap.
+    pub fn legacy_depth_allowed(&self, venue: Venue, sym: Symbol) -> bool {
+        let books = match venue {
+            Venue::Spot => &self.spot_books,
+            Venue::Usdm => &self.usdm_books,
+        };
+        !books[sym.index()].desynced()
+    }
+
     pub fn legacy_frame(&mut self, venue: Venue, recv_ms: i64, msg: &Map<String, Value>) -> Vec<OutputEvent> {
         let stream = msg.get("stream").and_then(Value::as_str).unwrap_or("");
         let data = match msg.get("data") {
@@ -203,6 +212,9 @@ impl StreamEngine {
             let Some((sym, snap)) = parse_ws_depth(data, stream, recv_ms) else {
                 return Vec::new();
             };
+            if !self.legacy_depth_allowed(venue, sym) {
+                return Vec::new();
+            }
             return self.apply_snapshot(venue, sym, snap);
         }
         if stream.contains("@trade") || data.get("e").and_then(Value::as_str) == Some("trade") {
@@ -349,4 +361,31 @@ fn parse_ws_trade(data: &Map<String, Value>) -> Option<(Symbol, i64, f64, bool)>
         None => false,
     };
     Some((sym, ev_ms, qty, maker))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn spot_gap_blocks_spot_partial_depth_but_preserves_usdm() {
+        let mut engine = StreamEngine::new();
+        let seed = json!({"op":"seed_book","venue":"spot","symbol":"ETHUSDT",
+                          "last_update_id":10,"bids":[[99,1]],"asks":[[101,1]]});
+        engine.command(seed.as_object().unwrap());
+        let gap = json!({"stream":"ethusdt@depth@100ms",
+                         "data":{"s":"ETHUSDT","U":15,"u":16,"b":[],"a":[]}});
+        assert!(matches!(
+            engine.fast_frame(Venue::Spot, 1000, gap.as_object().unwrap()),
+            Some(BookUpdate::Desync(Symbol::Eth))
+        ));
+        let partial = json!({"stream":"ethusdt@depth20@100ms",
+                             "data":{"bids":[[99,1]],"asks":[[101,1]]}});
+        let msg = partial.as_object().unwrap();
+        engine.frame(Venue::Spot, 2000, msg);
+        engine.frame(Venue::Usdm, 2000, msg);
+        assert_eq!(engine.spot.watermark_ms(Symbol::Eth), None);
+        assert_eq!(engine.usdm.watermark_ms(Symbol::Eth), Some(1000));
+    }
 }

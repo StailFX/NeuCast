@@ -128,3 +128,38 @@ def test_gap_suppresses_queued_quote_on_watermark():
     events = _run_ops([LIVE, SEED, ticker(1000, 11), diff(1010, 15, 16, 14),
                        dict(op="watermark", now_ms=3000)])
     assert [e["type"] for e in events] == ["ready", "book_seeded", "book_desync"]
+
+
+def partial(ts, update, symbol="ETHUSDT"):
+    msg = frame(ts, "depth20@100ms", e="depthUpdate", s=symbol, u=update,
+                b=[[999, 5]], a=[[1001, 5]])
+    msg["msg"]["stream"] = f"{symbol.lower()}@depth20@100ms"
+    return msg
+
+
+def test_gap_blocks_partial_sim_until_valid_reseed_and_isolates_symbols():
+    _binary()
+    now = time.time_ns() // 1_000_000
+    intent = target(now - 100)
+    events = _run_ops([
+        LIVE, SEED, {"op": "start_execution"}, intent, dict(intent, symbol="BTCUSDT"),
+        diff(now - 80, 15, 16, 14), partial(now - 70, 17),
+        dict(SEED, last_update_id=17, asks=[]), partial(now - 60, 18),
+        partial(now - 50, 17, "BTCUSDT"),
+        dict(SEED, last_update_id=19), partial(now - 40, 20),
+    ])
+    assert [e["synced"] for e in events if e["type"] == "book_seeded"] == [True, False, True]
+    fills = [(e["symbol"], e["update_id"], e["status"])
+             for e in events if e["type"] == "sim_execution"]
+    assert fills == [("BTCUSDT", 17, "filled"), ("ETHUSDT", 20, "filled")]
+
+
+def test_gap_blocks_partial_quote_ingestion_across_seconds_until_reseed():
+    events = _run_ops([
+        LIVE, SEED, diff(1000, 15, 16, 14), partial(1100, 17), partial(2100, 18),
+        partial(2200, 17, "BTCUSDT"), partial(3100, 19), partial(3200, 18, "BTCUSDT"),
+        dict(SEED, last_update_id=20), partial(4100, 21), dict(op="watermark", now_ms=6000),
+    ])
+    assert events[2] == dict(type="book_desync", venue="usdm", symbol="ETHUSDT")
+    quotes = [(e["symbol"], e["ts_sec"]) for e in events if e["type"] == "usdm_quote"]
+    assert sorted(quotes) == [("BTCUSDT", 2), ("BTCUSDT", 3), ("ETHUSDT", 4)]
