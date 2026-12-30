@@ -298,11 +298,16 @@ class FuturesAggregator:
     async def on_mark_price(self, mp: MarkPriceUpdate) -> None:
         """Update the latest-mark cache and freshness timestamp for ``mp.symbol``.
 
-        We don't bucket these — the row write samples the latest
-        value at emit time, bounded by ``_mark_ttl_ms`` and the 8h
-        funding settlement boundary guard.
+        Ignores stale out-of-order updates whose effective timestamp regresses
+        below the symbol's already-cached mark timestamp (e.g. a delayed REST
+        ``/fapi/v1/premiumIndex`` response returning after a newer live WS
+        ``@markPrice@1s`` frame). Same-millisecond or advancing timestamps
+        (``mark_ts_ms >= prev_ts_ms``) apply normally.
         """
         mark_ts_ms = mp.event_time_ms if mp.event_time_ms > 0 else mp.local_recv_ms
+        prev_ts_ms = self._latest_mark_ts_ms.get(mp.symbol)
+        if prev_ts_ms is not None and mark_ts_ms < prev_ts_ms:
+            return
         self._latest_mark[mp.symbol] = mp
         self._latest_mark_ts_ms[mp.symbol] = mark_ts_ms
         self.mark_frames_seen += 1

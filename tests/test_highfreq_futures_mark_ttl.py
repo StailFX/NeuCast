@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import logging
+import threading
 from pathlib import Path
 
 import pytest
@@ -12,7 +14,12 @@ import pytest
 from app.highfreq import metrics as M
 from app.highfreq.futures_aggregator import FuturesAggregator, _SecondBucket
 from app.highfreq.futures_l2_consumer import FuturesL2Consumer, MarkPriceUpdate
-from app.highfreq.futures_runner import run_mark_fallback_loop
+from app.highfreq.futures_runner import (
+    _parse_mark_poll_seconds,
+    _shutdown_background_tasks,
+    apply_rest_mark_fallback,
+    run_mark_fallback_loop,
+)
 from app.highfreq.l2_consumer import L2Snapshot
 from app.highfreq.ofi_features import FrameFeatures
 
@@ -348,6 +355,237 @@ def test_settlement_rollover_ignores_unset_zero_next_funding_ms() -> None:
     assert row.next_funding_ms == 0
 
 
+# ─── Out-of-order timestamp regression & in-flight REST vs WS race ───
+
+
+def test_on_mark_price_ignores_stale_out_of_order_timestamp_regression() -> None:
+    agg = FuturesAggregator(
+        database_url="postgres://stub",
+        symbols=["BTCUSDT"],
+        mark_ttl_ms=65_000,
+    )
+    settlement_ms = 1_700_006_400_000
+    next_settlement_ms = settlement_ms + 28_800_000
+
+    async def _run() -> None:
+        # Newer live WS post-settlement mark arrives first.
+        await agg.on_mark_price(
+            MarkPriceUpdate(
+                event_time_ms=settlement_ms + 2_000,
+                local_recv_ms=settlement_ms + 2_005,
+                symbol="BTCUSDT",
+                mark_price=102.0,
+                index_price=101.9,
+                funding_rate=-0.00005,
+                next_funding_ms=next_settlement_ms,
+            )
+        )
+        assert agg.mark_frames_seen == 1
+
+        # Delayed pre-settlement mark with older timestamp must be ignored.
+        await agg.on_mark_price(
+            MarkPriceUpdate(
+                event_time_ms=settlement_ms - 1_000,
+                local_recv_ms=settlement_ms + 2_500,
+                symbol="BTCUSDT",
+                mark_price=100.0,
+                index_price=99.9,
+                funding_rate=0.00025,
+                next_funding_ms=settlement_ms,
+            )
+        )
+        assert agg.mark_frames_seen == 1
+        assert agg._latest_mark["BTCUSDT"].mark_price == pytest.approx(102.0)
+        assert agg._latest_mark["BTCUSDT"].funding_rate == pytest.approx(-0.00005)
+        assert agg._latest_mark["BTCUSDT"].next_funding_ms == next_settlement_ms
+
+        # Same-millisecond update (ts_ms == prev_ts_ms) is accepted.
+        await agg.on_mark_price(
+            MarkPriceUpdate(
+                event_time_ms=settlement_ms + 2_000,
+                local_recv_ms=settlement_ms + 2_010,
+                symbol="BTCUSDT",
+                mark_price=102.5,
+                index_price=102.4,
+                funding_rate=-0.00004,
+                next_funding_ms=next_settlement_ms,
+            )
+        )
+        assert agg.mark_frames_seen == 2
+        assert agg._latest_mark["BTCUSDT"].mark_price == pytest.approx(102.5)
+
+        # Advancing timestamp (ts_ms > prev_ts_ms) is accepted.
+        await agg.on_mark_price(
+            MarkPriceUpdate(
+                event_time_ms=settlement_ms + 3_000,
+                local_recv_ms=settlement_ms + 3_005,
+                symbol="BTCUSDT",
+                mark_price=103.0,
+                index_price=102.9,
+                funding_rate=-0.00003,
+                next_funding_ms=next_settlement_ms,
+            )
+        )
+        assert agg.mark_frames_seen == 3
+        assert agg._latest_mark["BTCUSDT"].mark_price == pytest.approx(103.0)
+
+    asyncio.run(_run())
+
+
+def test_in_flight_delayed_rest_response_does_not_overwrite_newer_ws_mark() -> None:
+    """While REST /fapi/v1/premiumIndex is in flight carrying pre-settlement data,
+    a newer live WS @markPrice@1s frame arrives for BTCUSDT. When REST returns,
+    BTCUSDT must keep the newer WS mark/funding (even if REST server clock were
+    ahead), while ETHUSDT (still missing WS) receives the REST update.
+    """
+    M.reset_for_tests()
+    symbols = ["BTCUSDT", "ETHUSDT"]
+    consumer = FuturesL2Consumer(symbols=symbols)
+    agg = FuturesAggregator("postgresql://unused", symbols=symbols)
+    settlement_ms = 1_700_006_400_000
+    next_settlement_ms = settlement_ms + 28_800_000
+
+    rest_started = threading.Event()
+    allow_rest_finish = threading.Event()
+
+    def slow_rest_http(_url: str) -> list[dict[str, object]]:
+        rest_started.set()
+        assert allow_rest_finish.wait(timeout=2.0)
+        return [
+            {
+                "symbol": "BTCUSDT",
+                "markPrice": "100.00",
+                "indexPrice": "99.95",
+                "lastFundingRate": "0.00025000",
+                "nextFundingTime": settlement_ms,
+                # Deliberately give REST a >= timestamp to prove the in-flight WS
+                # counter guard protects BTCUSDT independently of clock skew.
+                "time": settlement_ms + 2_500,
+            },
+            {
+                "symbol": "ETHUSDT",
+                "markPrice": "3000.00",
+                "indexPrice": "2999.00",
+                "lastFundingRate": "0.00010000",
+                "nextFundingTime": next_settlement_ms,
+                "time": settlement_ms + 2_500,
+            },
+        ]
+
+    async def _scenario() -> int:
+        rest_task = asyncio.create_task(
+            apply_rest_mark_fallback(
+                agg,
+                symbols,
+                http_get_json=slow_rest_http,
+                consumer=consumer,
+            )
+        )
+        # Wait until the worker thread has entered slow_rest_http.
+        await asyncio.to_thread(rest_started.wait, 2.0)
+
+        # Live WS post-settlement mark arrives for BTCUSDT while REST is in flight.
+        consumer.mark_price_per_symbol["BTCUSDT"] += 1
+        await agg.on_mark_price(
+            MarkPriceUpdate(
+                event_time_ms=settlement_ms + 2_000,
+                local_recv_ms=settlement_ms + 2_005,
+                symbol="BTCUSDT",
+                mark_price=102.0,
+                index_price=101.95,
+                funding_rate=-0.00005,
+                next_funding_ms=next_settlement_ms,
+            )
+        )
+
+        # Let the delayed REST response complete.
+        allow_rest_finish.set()
+        return await asyncio.wait_for(rest_task, timeout=2.0)
+
+    applied = asyncio.run(_scenario())
+    # Only ETHUSDT should have been applied from REST; BTCUSDT was skipped.
+    assert applied == 1
+    assert agg._latest_mark["BTCUSDT"].mark_price == pytest.approx(102.0)
+    assert agg._latest_mark["BTCUSDT"].funding_rate == pytest.approx(-0.00005)
+    assert agg._latest_mark["BTCUSDT"].next_funding_ms == next_settlement_ms
+    assert agg._latest_mark["ETHUSDT"].mark_price == pytest.approx(3000.0)
+
+    # Emitted post-settlement 1s row preserves fresh WS mark & funding.
+    row = agg._finalize(_make_bucket("BTCUSDT", settlement_ms + 2_000), jitter=(0, 0))
+    assert row.mark_price == pytest.approx(102.0)
+    assert row.funding_rate == pytest.approx(-0.00005)
+    assert row.next_funding_ms == next_settlement_ms
+
+
+def test_run_mark_fallback_loop_skips_in_flight_ws_override() -> None:
+    """End-to-end check through run_mark_fallback_loop: a delayed pre-settlement
+    REST response returning after a live WS mark arrived mid-request must not
+    overwrite the WS mark/funding.
+    """
+    M.reset_for_tests()
+    symbols = ["BTCUSDT"]
+    consumer = FuturesL2Consumer(symbols=symbols)
+    agg = FuturesAggregator("postgresql://unused", symbols=symbols)
+    stop_event = asyncio.Event()
+    settlement_ms = 1_700_006_400_000
+    next_settlement_ms = settlement_ms + 28_800_000
+
+    rest_started = threading.Event()
+    allow_rest_finish = threading.Event()
+
+    async def _scenario() -> int:
+        loop = asyncio.get_running_loop()
+
+        def slow_rest_http(_url: str) -> list[dict[str, object]]:
+            rest_started.set()
+            assert allow_rest_finish.wait(timeout=2.0)
+            loop.call_soon_threadsafe(stop_event.set)
+            return [
+                {
+                    "symbol": "BTCUSDT",
+                    "markPrice": "100.00",
+                    "indexPrice": "99.90",
+                    "lastFundingRate": "0.00025000",
+                    "nextFundingTime": settlement_ms,
+                    "time": settlement_ms - 1_000,
+                }
+            ]
+
+        task = asyncio.create_task(
+            run_mark_fallback_loop(
+                consumer,
+                agg,
+                symbols,
+                stop_event,
+                poll_interval_sec=0.01,
+                http_get_json=slow_rest_http,
+            )
+        )
+        await asyncio.to_thread(rest_started.wait, 2.0)
+
+        # Live WS mark arrives mid-flight.
+        consumer.mark_price_per_symbol["BTCUSDT"] += 1
+        await agg.on_mark_price(
+            MarkPriceUpdate(
+                event_time_ms=settlement_ms + 1_000,
+                local_recv_ms=settlement_ms + 1_005,
+                symbol="BTCUSDT",
+                mark_price=102.0,
+                index_price=101.9,
+                funding_rate=-0.00005,
+                next_funding_ms=next_settlement_ms,
+            )
+        )
+        allow_rest_finish.set()
+        return await asyncio.wait_for(task, timeout=2.0)
+
+    applied = asyncio.run(_scenario())
+    assert applied == 0
+    assert agg._latest_mark["BTCUSDT"].mark_price == pytest.approx(102.0)
+    assert agg._latest_mark["BTCUSDT"].funding_rate == pytest.approx(-0.00005)
+    assert agg._latest_mark["BTCUSDT"].next_funding_ms == next_settlement_ms
+
+
 # ─── 5s REST premiumIndex fallback polling loop ───
 
 
@@ -375,6 +613,59 @@ def test_run_mark_fallback_loop_rejects_invalid_poll_interval(bad_interval: obje
         )
 
 
+@pytest.mark.parametrize("bad_raw", ["0", "0.0", "-1", "nan", "inf", "-inf", "abc", ""])
+def test_parse_mark_poll_seconds_rejects_invalid_env_values(
+    monkeypatch: pytest.MonkeyPatch,
+    bad_raw: str,
+) -> None:
+    monkeypatch.setenv("HIGHFREQ_FUTURES_MARK_POLL_SECONDS", bad_raw)
+    with pytest.raises(ValueError):
+        _parse_mark_poll_seconds()
+
+
+def test_parse_mark_poll_seconds_accepts_valid_values(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("HIGHFREQ_FUTURES_MARK_POLL_SECONDS", raising=False)
+    assert _parse_mark_poll_seconds() == pytest.approx(5.0)
+    monkeypatch.setenv("HIGHFREQ_FUTURES_MARK_POLL_SECONDS", "2.5")
+    assert _parse_mark_poll_seconds() == pytest.approx(2.5)
+
+
+def test_shutdown_background_tasks_surfaces_unexpected_errors(caplog: pytest.LogCaptureFixture) -> None:
+    log = logging.getLogger("test.futures_runner.shutdown")
+
+    async def _normal_worker() -> None:
+        await asyncio.sleep(60)
+
+    async def _failing_worker() -> None:
+        raise RuntimeError("background boom")
+
+    # Cancelled tasks shut down silently without error.
+    async def _run_clean() -> None:
+        t1 = asyncio.create_task(_normal_worker())
+        t2 = asyncio.create_task(_normal_worker())
+        await asyncio.sleep(0)
+        await _shutdown_background_tasks([("t1", t1), ("t2", t2)], logger=log)
+
+    asyncio.run(_run_clean())
+
+    # An unexpected task exception is logged and re-raised (never swallowed).
+    async def _run_failing() -> None:
+        t_ok = asyncio.create_task(_normal_worker())
+        t_bad = asyncio.create_task(_failing_worker())
+        await asyncio.sleep(0)
+        await _shutdown_background_tasks(
+            [("mark_fallback_task", t_bad), ("health_task", t_ok)],
+            logger=log,
+        )
+
+    with caplog.at_level(logging.ERROR, logger="test.futures_runner.shutdown"):
+        with pytest.raises(RuntimeError, match="background boom"):
+            asyncio.run(_run_failing())
+
+    assert "mark_fallback_task" in caplog.text
+    assert "background boom" in caplog.text
+
+
 def test_run_mark_fallback_loop_polls_only_missing_ws_symbols_and_stops_cleanly() -> None:
     M.reset_for_tests()
     symbols = ["BTCUSDT", "ETHUSDT"]
@@ -388,18 +679,22 @@ def test_run_mark_fallback_loop_polls_only_missing_ws_symbols_and_stops_cleanly(
     async def _scenario() -> int:
         loop = asyncio.get_running_loop()
 
+        orig_on_mark_price = agg.on_mark_price
+
+        async def _tracking_on_mark_price(mp: MarkPriceUpdate) -> None:
+            await orig_on_mark_price(mp)
+            if poll_calls == 1 and mp.symbol == "ETHUSDT":
+                # After poll 1 finishes applying ETHUSDT, simulate ETHUSDT WS
+                # recovering before poll 2 while BTCUSDT WS stalls.
+                consumer.mark_price_per_symbol["ETHUSDT"] += 1
+
+        agg.on_mark_price = _tracking_on_mark_price  # type: ignore[method-assign]
+
         def fake_http_get_json(_url: str) -> list[dict[str, object]]:
             nonlocal poll_calls, payload_time
             poll_calls += 1
             payload_time += 5_000
-            if poll_calls == 1:
-                # For poll 2: ETHUSDT WS recovers while BTCUSDT WS stalls.
-                loop.call_soon_threadsafe(
-                    consumer.mark_price_per_symbol.__setitem__,
-                    "ETHUSDT",
-                    consumer.mark_price_per_symbol["ETHUSDT"] + 1,
-                )
-            elif poll_calls == 2:
+            if poll_calls == 2:
                 # Stop cleanly right after poll 2 applies its update.
                 loop.call_soon_threadsafe(stop_event.set)
             return [

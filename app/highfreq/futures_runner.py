@@ -184,14 +184,94 @@ class FuturesMetricsSynchronizer:
                     M.futures_next_funding_timestamp_seconds.labels(symbol=sym).set(mp.next_funding_ms / 1000.0)
 
 
+def _validate_poll_interval_sec(poll_interval_sec: float) -> float:
+    if (
+        isinstance(poll_interval_sec, bool)
+        or not isinstance(poll_interval_sec, (int, float))
+        or not math.isfinite(poll_interval_sec)
+        or poll_interval_sec <= 0.0
+    ):
+        raise ValueError(
+            "poll_interval_sec must be a finite positive number, "
+            f"got {poll_interval_sec!r}"
+        )
+    return float(poll_interval_sec)
+
+
+def _parse_mark_poll_seconds(raw: str | None = None) -> float:
+    val_str = (
+        os.getenv("HIGHFREQ_FUTURES_MARK_POLL_SECONDS", "5.0")
+        if raw is None
+        else raw
+    )
+    try:
+        parsed = float(val_str)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            "HIGHFREQ_FUTURES_MARK_POLL_SECONDS must be a finite positive number, "
+            f"got {val_str!r}"
+        ) from exc
+    return _validate_poll_interval_sec(parsed)
+
+
+async def _shutdown_background_tasks(
+    named_tasks: Iterable[tuple[str, asyncio.Task[Any]]],
+    *,
+    logger: logging.Logger | None = None,
+) -> None:
+    """Cancel background tasks and surface any unexpected non-cancellation error."""
+    items = list(named_tasks)
+    for _, task in items:
+        if not task.done():
+            task.cancel()
+
+    results = await asyncio.gather(
+        *(task for _, task in items),
+        return_exceptions=True,
+    )
+    first_error: BaseException | None = None
+    for (name, _), result in zip(items, results):
+        if isinstance(result, asyncio.CancelledError):
+            continue
+        if isinstance(result, BaseException):
+            if logger is not None:
+                logger.error(
+                    "background task %s failed unexpectedly: %s",
+                    name,
+                    result,
+                    exc_info=(type(result), result, result.__traceback__),
+                )
+            if first_error is None:
+                first_error = result
+
+    if first_error is not None:
+        raise first_error
+
+
 async def apply_rest_mark_fallback(
     aggregator: FuturesAggregator,
     symbols: list[str],
     *,
     http_get_json: Callable[[str], Any] | None = None,
     logger: logging.Logger | None = None,
+    consumer: FuturesL2Consumer | None = None,
 ) -> int:
-    """Poll REST ``/fapi/v1/premiumIndex`` in a worker thread and seed ``aggregator``."""
+    """Poll REST ``/fapi/v1/premiumIndex`` in a worker thread and seed ``aggregator``.
+
+    When ``consumer`` is provided, snapshots per-symbol live WS mark counters
+    before issuing the HTTP call and skips applying any REST update for a
+    symbol whose WS counter advanced while the REST request was in flight.
+    """
+    before_counts: dict[str, int] | None = None
+    if consumer is not None:
+        before_counts = {
+            sym.strip().upper(): consumer.mark_price_per_symbol.get(
+                sym.strip().upper(), 0
+            )
+            for sym in symbols
+            if sym and sym.strip()
+        }
+
     try:
         updates = await asyncio.to_thread(
             fetch_rest_mark_prices, symbols, http_get_json=http_get_json,
@@ -201,10 +281,21 @@ async def apply_rest_mark_fallback(
             logger.warning("REST premiumIndex mark fallback failed: %s", exc)
         return 0
 
+    applied = 0
     for mp in updates:
+        if (
+            consumer is not None
+            and before_counts is not None
+            and consumer.mark_price_per_symbol.get(mp.symbol, 0)
+            > before_counts.get(mp.symbol, 0)
+        ):
+            continue
+        before_seen = aggregator.mark_frames_seen
         await aggregator.on_mark_price(mp)
-        M.futures_mark_updates_total.labels(symbol=mp.symbol, source="rest").inc()
-    return len(updates)
+        if aggregator.mark_frames_seen > before_seen:
+            M.futures_mark_updates_total.labels(symbol=mp.symbol, source="rest").inc()
+            applied += 1
+    return applied
 
 
 async def run_mark_fallback_loop(
@@ -222,15 +313,7 @@ async def run_mark_fallback_loop(
 
     Returns the total number of REST mark updates applied before ``stop_event`` is set.
     """
-    if (
-        isinstance(poll_interval_sec, bool)
-        or not isinstance(poll_interval_sec, (int, float))
-        or not math.isfinite(poll_interval_sec)
-        or poll_interval_sec <= 0.0
-    ):
-        raise ValueError(
-            f"poll_interval_sec must be a positive finite number, got {poll_interval_sec!r}"
-        )
+    poll_interval_sec = _validate_poll_interval_sec(poll_interval_sec)
 
     tracked_symbols = [s.strip().upper() for s in symbols if s and s.strip()]
     if not tracked_symbols:
@@ -266,6 +349,7 @@ async def run_mark_fallback_loop(
                 missing_ws,
                 http_get_json=http_get_json,
                 logger=logger,
+                consumer=consumer,
             )
 
     return total_applied
@@ -305,9 +389,7 @@ async def _main() -> None:
     depth_levels = int(os.getenv("HIGHFREQ_FUTURES_DEPTH_LEVELS", "20"))
     update_speed_ms = int(os.getenv("HIGHFREQ_FUTURES_UPDATE_SPEED_MS", "100"))
     flush_batch = int(os.getenv("HIGHFREQ_FUTURES_FLUSH_BATCH", "5"))
-    mark_poll_seconds = float(
-        os.getenv("HIGHFREQ_FUTURES_MARK_POLL_SECONDS", "5.0")
-    )
+    mark_poll_seconds = _parse_mark_poll_seconds()
     mark_ttl_ms = int(os.getenv("HIGHFREQ_FUTURES_MARK_TTL_MS", "65000"))
 
     logger.info(
@@ -428,19 +510,28 @@ async def _main() -> None:
         await consumer_task
     finally:
         stop_event.set()
-        mark_fallback_task.cancel()
-        health_task.cancel()
-        await asyncio.gather(
-            mark_fallback_task, health_task, return_exceptions=True,
-        )
-        await aggregator.flush(include_inflight=True)
-        await aggregator.close()
-        logger.info(
-            "stopped: frames=%d marks=%d rows_written=%d",
-            consumer.frames_received,
-            consumer.mark_price_dispatched,
-            aggregator.rows_written,
-        )
+        bg_error: Exception | None = None
+        try:
+            await _shutdown_background_tasks(
+                [
+                    ("mark_fallback_task", mark_fallback_task),
+                    ("health_task", health_task),
+                ],
+                logger=logger,
+            )
+        except Exception as exc:  # noqa: BLE001
+            bg_error = exc
+        finally:
+            await aggregator.flush(include_inflight=True)
+            await aggregator.close()
+            logger.info(
+                "stopped: frames=%d marks=%d rows_written=%d",
+                consumer.frames_received,
+                consumer.mark_price_dispatched,
+                aggregator.rows_written,
+            )
+        if bg_error is not None:
+            raise bg_error
 
 
 def main() -> None:
