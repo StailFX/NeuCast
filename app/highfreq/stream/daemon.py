@@ -105,9 +105,23 @@ class StreamingDaemon:
                 key,
             ).fetchone():
                 continue
+            # Only fresh rows reach forward_hft._queue, where JSON null is not numeric.
+            gated_weight = signal.get("gated_weight", signal["weight"])
+            if (
+                isinstance(gated_weight, bool)
+                or not isinstance(gated_weight, (int, float))
+                or not math.isfinite(gated_weight)
+            ):
+                raise ValueError("gated_weight must be a finite number")
             seen.add(key)
             fresh.append(signal)
         return fresh
+
+    async def _send_target(self, target: dict[str, Any]) -> None:
+        # Stop may have been requested between scheduling this task and running it.
+        if not self.stop.is_set():
+            assert self.bridge is not None
+            await self.bridge.send(target)
 
     async def _on_bar(self, event: dict[str, Any]) -> None:
         try:
@@ -141,12 +155,23 @@ class StreamingDaemon:
                 if self.journal is not None and self.bridge is not None:
                     fresh = self._prepare_fresh_signals(rows, decision_ms, infer_ms)
                     for target in self.journal.targets(fresh, decision_ms):
+                        if self.stop.is_set():
+                            return
                         dispatched_any = True
+                        # Python 3.10 wait_for can swallow cancellation if the send just finished.
+                        send = asyncio.create_task(self._send_target(target))
                         try:
-                            await asyncio.wait_for(self.bridge.send(target), timeout=1)
+                            done, _ = await asyncio.wait({send}, timeout=1)
+                            if not done:
+                                raise asyncio.TimeoutError("sim_target send timed out")
+                            send.result()
                         except BaseException:
                             self.stop.set()  # No replay of uncertain in-flight targets.
+                            send.cancel()
+                            await asyncio.gather(send, return_exceptions=True)
                             raise
+                if self.stop.is_set():
+                    return
                 try:
                     record_decisions(self.db, self.state, rows, [], decision_wall_ms=decision_ms, infer_ms=infer_ms)
                 except BaseException:
@@ -220,6 +245,7 @@ class StreamingDaemon:
             if not self.stop.is_set():
                 raise RuntimeError("stream-core task stopped unexpectedly")
         finally:
+            self.stop.set()
             for task in tasks + list(self._bar_tasks):
                 task.cancel()
             await asyncio.gather(*tasks, *self._bar_tasks, return_exceptions=True)

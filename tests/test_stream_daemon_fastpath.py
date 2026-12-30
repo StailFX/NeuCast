@@ -4,7 +4,7 @@ import asyncio
 import sqlite3
 import sys
 import time
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -204,6 +204,77 @@ def _make_filled_exec(target: dict, *, fill_price: float = 50_000.0) -> dict:
         "turnover_usd": abs(new_units - target["old_units"]) * fill_price,
         "fill_price": fill_price,
     }
+
+
+@pytest.fixture
+def sim_batch(tmp_path, monkeypatch):
+    d = daemon.StreamingDaemon("unused", root=tmp_path, native_ws=True, sim_execution=True)
+    d.db = open_db(tmp_path / "stream.sqlite3")
+    d.state = load_state(d.db)
+    d.journal = daemon.ExecutionJournal(tmp_path)
+    d.bridge = AsyncMock()
+    close = 1_800_000_000
+    monkeypatch.setattr(daemon.time, "time", lambda: close + 0.125)
+    rows = [_make_signal(close, symbol=symbol) for symbol in ("BTCUSDT", "ETHUSDT")]
+    d.cache.evaluate_hft_bar_close = lambda *a, **k: rows
+    try:
+        yield d, {"type": "bar_closed", "horizon": "1m", "close_sec": close}, rows
+    finally:
+        d.journal.close()
+        d.db.close()
+
+
+def test_serve_shutdown_preserves_bar_cancellation_at_send_completion(sim_batch, tmp_path):
+    d, bar, _ = sim_batch
+    messages = asyncio.Queue()
+    messages.put_nowait(bar)
+    d.bridge.recv.side_effect = messages.get
+    bars = []
+
+    async def idle(bridge):
+        await asyncio.Event().wait()
+
+    async def send(target):
+        if target["symbol"] == "BTCUSDT":
+            bars.extend(d._bar_tasks)
+            messages.put_nowait(_make_filled_exec(target))
+            d.stop.set()
+            await asyncio.sleep(0)  # Complete as _serve cancels the waiting bar.
+
+    d._watermarks = d._mark_fallback = idle
+    d.bridge.send.side_effect = send
+    asyncio.run(asyncio.wait_for(d._serve(d.bridge), timeout=2))
+    assert [call.args[0]["symbol"] for call in d.bridge.send.await_args_list] == ["BTCUSDT"]
+    assert len(bars) == 1 and bars[0].cancelled()
+    assert d.db.execute("SELECT COUNT(*) FROM signals").fetchone()[0] == 0
+    assert (tmp_path / "sim_execution.jsonl").read_bytes() == b""
+
+
+@pytest.mark.parametrize("stop_after", [1, 2])
+def test_stop_during_send_aborts_batch_before_next_send_or_commit(sim_batch, stop_after):
+    d, bar, _ = sim_batch
+
+    async def send(target):
+        if d.bridge.send.await_count == stop_after:
+            d.stop.set()
+
+    d.bridge.send.side_effect = send
+    asyncio.run(d._on_bar(bar))
+    assert d.bridge.send.await_count == stop_after
+    assert d.db.execute("SELECT COUNT(*) FROM signals").fetchone()[0] == 0
+
+
+@pytest.mark.parametrize("invalid", [None, "0.1", False])
+def test_invalid_gated_weight_rejects_batch_before_reserving_targets(sim_batch, invalid):
+    d, bar, rows = sim_batch
+    rows[1]["gated_weight"] = invalid
+    d.journal.targets = Mock(wraps=d.journal.targets)
+
+    asyncio.run(d._on_bar(bar))
+    d.bridge.send.assert_not_awaited()
+    d.journal.targets.assert_not_called()
+    assert d.db.execute("SELECT COUNT(*) FROM signals").fetchone()[0] == 0
+    assert not d.stop.is_set()
 
 
 def test_multi_target_partial_send_failure_discards_concurrent_sim_execution(tmp_path, monkeypatch):
