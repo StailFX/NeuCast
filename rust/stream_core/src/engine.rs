@@ -1,6 +1,7 @@
 use serde_json::{Map, Value};
 
 use crate::bar_ring::SpotBarRings;
+use crate::model::ModelRegistry;
 use crate::ofi::L2Snapshot;
 use crate::orderbook::{reconstruct, BookSnapshot, BookUpdate, LocalBook};
 use crate::second_bucket::VenueBucketer;
@@ -33,6 +34,19 @@ impl StreamEngine {
 
     pub fn command(&mut self, obj: &Map<String, Value>) -> Vec<OutputEvent> {
         match obj.get("op").and_then(Value::as_str) {
+            Some("load_models") => {
+                let Some(root) = obj.get("root").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+                    return vec![OutputEvent::ModelsError { error: "missing model root".into() }];
+                };
+                match ModelRegistry::load(root.as_ref()) {
+                    Ok(models) => {
+                        let loaded = models.count();
+                        self.bars.models = models;
+                        vec![OutputEvent::ModelsReady { loaded }]
+                    }
+                    Err(err) => vec![OutputEvent::ModelsError { error: err.to_string() }],
+                }
+            }
             Some("seed_book") => {
                 self.seed_book(obj);
                 Vec::new()

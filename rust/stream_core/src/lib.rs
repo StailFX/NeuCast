@@ -2,6 +2,7 @@ pub mod bar_ring;
 pub mod engine;
 pub mod execution;
 pub mod hybrid_features;
+pub mod model;
 pub mod ofi;
 pub mod orderbook;
 pub mod second_bucket;

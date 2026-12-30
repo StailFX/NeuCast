@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub const MAX_SPREAD_BPS: f64 = 10_000.0;
@@ -136,17 +136,150 @@ pub struct SymbolToxicity {
     pub bnbusdt: bool,
 }
 
+#[derive(Deserialize)]
+pub(crate) struct Pointer {
+    pub bundle_relpath: String,
+    pub manifest_sha256: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct Manifest {
+    pub files: BTreeMap<String, String>,
+}
+
+pub(crate) fn invalid_model(msg: impl Into<String>) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidData, msg.into())
+}
+
+fn wire_columns(symbol: Symbol) -> Vec<String> {
+    let mut names: Vec<_> = "ofi_sum ofi_mean ofi_3bar ofi_10bar depth_last depth_mean depth_3bar \
+        depth_diff trd_sum trd_ratio trd_ratio_3bar trd_accel spread_mean n_upd_z bar_ret bar_range \
+        body_ratio close_pos ret_1 ret_3 ret_10 ret_30 ema5_dist ema20_dist rv_10 rv_60 vol_ratio \
+        bb_z20 hr_sin hr_cos".split_whitespace().map(str::to_owned).collect();
+    for peer in [Symbol::Bnb, Symbol::Btc, Symbol::Eth] {
+        if peer != symbol {
+            let prefix = peer.as_str()[..3].to_ascii_lowercase();
+            names.extend(["ret1", "ret3", "rel1", "depth", "ofi"].map(|s| format!("{prefix}_{s}")));
+        }
+    }
+    names
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct BundleSpec {
+    pub schema: String,
+    pub symbol: String,
+    pub bar_minutes: i64,
+    pub feature_columns: Vec<String>,
+    pub scaler_mean: Vec<f64>,
+    pub scaler_std: Vec<f64>,
+    pub logreg_coef: Vec<f64>,
+    pub logreg_intercept: f64,
+    pub blend_w_cb: f64,
+    pub isotonic_x: Vec<f64>,
+    pub isotonic_y: Vec<f64>,
+    pub mean_abs_move_bps: f64,
+}
+
+impl BundleSpec {
+    pub fn wire_order(&self, symbol: Symbol, minutes: i64) -> std::io::Result<[usize; 40]> {
+        if self.schema != "neucast.portable_hft_bundle.v1"
+            || self.symbol != symbol.as_str()
+            || self.bar_minutes != minutes
+            || self.feature_columns.len() != 40
+            || self.scaler_mean.len() != 40
+            || self.scaler_std.len() != 40
+            || self.logreg_coef.len() != 40
+            || !(0.0..=1.0).contains(&self.blend_w_cb)
+            || self.isotonic_x.is_empty()
+            || self.isotonic_x.len() != self.isotonic_y.len()
+            || self.isotonic_x.windows(2).any(|p| p[0] > p[1])
+        {
+            return Err(invalid_model("invalid portable bundle"));
+        }
+        let wire = wire_columns(symbol);
+        let mut order = [0; 40];
+        for (i, name) in self.feature_columns.iter().enumerate() {
+            let j = wire
+                .iter()
+                .position(|v| v == name)
+                .ok_or_else(|| invalid_model(format!("unknown column {name}")))?;
+            if order[..i].contains(&j) {
+                return Err(invalid_model(format!("duplicate column {name}")));
+            }
+            order[i] = j;
+        }
+        Ok(order)
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct Split {
+    pub float_feature_index: usize,
+    pub border: f32,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct Tree {
+    pub splits: Vec<Split>,
+    pub leaf_values: Vec<f64>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+pub(crate) enum Bias {
+    Scalar(f64),
+    Single([f64; 1]),
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct CatBoost {
+    pub schema: String,
+    pub scale_and_bias: (f64, Bias),
+    pub oblivious_trees: Vec<Tree>,
+}
+
+impl CatBoost {
+    pub fn validate(&self) -> std::io::Result<()> {
+        if self.schema != "neucast.catboost_oblivious.v1"
+            || self.oblivious_trees.is_empty()
+            || self.oblivious_trees.iter().any(|tree| {
+                1usize.checked_shl(tree.splits.len() as u32) != Some(tree.leaf_values.len())
+                    || tree
+                        .splits
+                        .iter()
+                        .any(|s| s.float_feature_index >= 40 || !s.border.is_finite())
+            })
+        {
+            return Err(invalid_model("invalid CatBoost trees"));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct Prediction {
+    pub prob_up: f64,
+    pub pred_bps: f64,
+}
+
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct BarEnrichment {
     pub feature_schema: u8,
     pub feature_ns: u64,
     pub features: BTreeMap<&'static str, Vec<f64>>,
     pub toxicity: SymbolToxicity,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub predictions: Option<BTreeMap<&'static str, Prediction>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model_ns: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum OutputEvent {
+    ModelsReady { loaded: usize },
+    ModelsError { error: String },
     CompactReady,
     Ready { bars_1m: usize, bars_5m: usize, bars_15m: usize },
     UsdmQuote {

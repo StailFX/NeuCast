@@ -8,9 +8,9 @@ risks by serializing ONLY:
                         split-conformal return-bps bounds, hysteresis thresholds,
                         and 101-quantile reference feature ECDFs for ``median_ks``
                         drift monitoring.
-  3. ``manifest.json``— Cryptographic SHA-256 digests of ``model.cbm`` and
-                        ``bundle.json`` verified prior to model load, plus
-                        out-of-sample evaluation metrics.
+  3. ``trees.json``   — Compact float splits and leaves for native SIM inference.
+  4. ``manifest.json``— SHA-256 digests verified before loading (trees optional
+                        for legacy bundles), plus out-of-sample metrics.
 """
 from __future__ import annotations
 
@@ -19,6 +19,7 @@ import json
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
 import numpy as np
@@ -32,6 +33,36 @@ QUANTILE_GRID: np.ndarray = np.linspace(0.0, 1.0, 101)
 
 def _sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
+
+
+def export_catboost_trees_json(cb_model: CatBoostClassifier, out_path: Path) -> str:
+    """Atomically publish only the binary float-tree data needed by stream-core."""
+    with TemporaryDirectory(dir=out_path.parent) as temp:
+        raw = Path(temp) / "catboost.json"
+        cb_model.save_model(str(raw), format="json")
+        doc = json.loads(raw.read_bytes())
+        trees = []
+        for tree in doc.get("oblivious_trees", []):
+            splits = []
+            # CatBoost can serialize a constant tree with null splits.
+            for split in tree.get("splits") or []:
+                if split.get("split_type") != "FloatFeature":
+                    raise ValueError("Only FloatFeature splits are supported")
+                splits.append({
+                    "float_feature_index": int(split["float_feature_index"]),
+                    "border": float(split["border"]),
+                })
+            trees.append({"splits": splits, "leaf_values": [float(v) for v in tree["leaf_values"]]})
+        compact = {
+            "schema": "neucast.catboost_oblivious.v1",
+            "scale_and_bias": doc.get("scale_and_bias", [1.0, [0.0]]),
+            "oblivious_trees": trees,
+        }
+        data = json.dumps(compact, allow_nan=False, separators=(",", ":")).encode("utf-8")
+        staged = Path(temp) / "trees.json"
+        staged.write_bytes(data)
+        staged.replace(out_path)
+        return _sha256_bytes(data)
 
 
 def _expected_calibration_error(y_true: np.ndarray, prob: np.ndarray, n_bins: int = 10) -> float:
@@ -181,11 +212,24 @@ class PortableHFTBundle:
             raise ValueError(f"SHA-256 mismatch on {bdir / 'model.cbm'}")
         if _sha256_bytes(spec_bytes) != manifest["files"]["bundle_json_sha256"]:
             raise ValueError(f"SHA-256 mismatch on {bdir / 'bundle.json'}")
+        if "trees_json_sha256" in manifest["files"]:
+            trees = bdir / "trees.json"
+            if _sha256_bytes(trees.read_bytes()) != manifest["files"]["trees_json_sha256"]:
+                raise ValueError(f"SHA-256 mismatch on {trees}")
 
         spec = json.loads(spec_bytes.decode("utf-8"))
         cb = CatBoostClassifier()
         cb.load_model(str(bdir / "model.cbm"))
         return cls(bundle_dir=bdir, manifest=manifest, spec=spec, cb_model=cb)
+
+    @classmethod
+    def ensure_trees_json(cls, bundle_dir: str | Path) -> Path:
+        """Backfill a verified legacy bundle without changing its manifest."""
+        bundle = cls.load(bundle_dir)
+        path = bundle.bundle_dir / "trees.json"
+        if not path.exists():
+            export_catboost_trees_json(bundle.cb_model, path)
+        return path
 
     @property
     def feature_columns(self) -> list[str]:
@@ -438,6 +482,7 @@ def train_portable_hft_bundle(
     bdir.mkdir(parents=True, exist_ok=True)
     cbm_path = bdir / "model.cbm"
     cb.save_model(str(cbm_path))
+    trees_sha = export_catboost_trees_json(cb, bdir / "trees.json")
 
     bundle_spec = {
         "schema": "neucast.portable_hft_bundle.v1",
@@ -494,6 +539,7 @@ def train_portable_hft_bundle(
         "files": {
             "model_cbm_sha256": cbm_sha,
             "bundle_json_sha256": spec_sha,
+            "trees_json_sha256": trees_sha,
         },
         "metrics": metrics,
     }

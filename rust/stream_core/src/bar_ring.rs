@@ -1,6 +1,7 @@
 use std::collections::VecDeque;
 use std::time::Instant;
 
+use crate::model::ModelRegistry;
 use crate::types::{BarEnrichment, ClosedBar, CompSum, OutputEvent, SecondRow, Symbol, SymbolBars};
 use crate::{hybrid_features, toxicity};
 
@@ -175,7 +176,12 @@ impl HorizonRing {
         }
     }
 
-    fn try_emit(&mut self, watermarks_ms: &[Option<i64>; 3], compact: bool) -> Option<OutputEvent> {
+    fn try_emit(
+        &mut self,
+        watermarks_ms: &[Option<i64>; 3],
+        compact: bool,
+        models: &ModelRegistry,
+    ) -> Option<OutputEvent> {
         let min_wm_ms = watermarks_ms
             .iter()
             .copied()
@@ -217,12 +223,25 @@ impl HorizonRing {
         let started = Instant::now();
         let enrichment = toxicity::latest(&bars, last_bucket, self.step_sec).map(|toxicity| {
             let features = hybrid_features::latest(&bars);
-            BarEnrichment {
+            let feature_ns = started.elapsed().as_nanos() as u64;
+            let mut enrichment = BarEnrichment {
                 feature_schema: hybrid_features::SCHEMA,
-                feature_ns: started.elapsed().as_nanos() as u64,
+                feature_ns,
+                model_ns: None,
+                predictions: None,
                 features,
                 toxicity,
+            };
+            if models.complete(self.bar_minutes) {
+                let started = Instant::now();
+                enrichment.predictions = Symbol::ALL.into_iter().map(|symbol| {
+                    let name = symbol.as_str();
+                    let row = enrichment.features.get(name)?.as_slice().try_into().ok()?;
+                    Some((name, models.score(symbol, self.bar_minutes, row)?))
+                }).collect::<Option<_>>();
+                enrichment.model_ns = enrichment.predictions.as_ref().map(|_| started.elapsed().as_nanos() as u64);
             }
+            enrichment
         });
         Some(OutputEvent::BarClosed {
             horizon: self.horizon,
@@ -239,6 +258,7 @@ impl HorizonRing {
 pub struct SpotBarRings {
     horizons: [HorizonRing; 3],
     compact: bool,
+    pub(crate) models: ModelRegistry,
 }
 
 impl Default for SpotBarRings {
@@ -251,6 +271,7 @@ impl SpotBarRings {
     pub fn new() -> Self {
         Self {
             compact: false,
+            models: ModelRegistry::default(),
             horizons: [
                 HorizonRing::new("1m", 1, 120),
                 HorizonRing::new("5m", 5, 96),
@@ -292,7 +313,7 @@ impl SpotBarRings {
     pub fn collect_ready_events(&mut self, watermarks_ms: &[Option<i64>; 3]) -> Vec<OutputEvent> {
         self.horizons
             .iter_mut()
-            .filter_map(|h| h.try_emit(watermarks_ms, self.compact))
+            .filter_map(|h| h.try_emit(watermarks_ms, self.compact, &self.models))
             .collect()
     }
 }
