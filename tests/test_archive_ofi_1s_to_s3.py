@@ -113,6 +113,8 @@ class _FakeS3:
         self.fail_receipt_put: bool = False
         self.corrupt_receipt_put: bool = False
         self.fail_receipt_get: bool = False
+        self.fail_receipt_get_once: bool = False
+        self.flip_data_on_receipt_put: bool = False
         self.head_calls: list[str] = []
         self.get_calls: list[str] = []
         self.put_calls: list[str] = []
@@ -131,6 +133,9 @@ class _FakeS3:
     def get_object(self, Bucket: str, Key: str) -> dict:
         self.get_calls.append(Key)
         if self.fail_receipt_get and Key.endswith(".verified.json"):
+            if self.fail_receipt_get_once:
+                self.fail_receipt_get = False
+                self.fail_receipt_get_once = False
             raise RuntimeError("S3 receipt get_object failure")
         if Key not in self.objects:
             raise Exception("404 NoSuchKey")
@@ -151,6 +156,12 @@ class _FakeS3:
                 "body": receipt_body,
                 "metadata": dict(kwargs.get("Metadata") or {}),
             }
+            if self.flip_data_on_receipt_put:
+                data_key = Key[: -len(".verified.json")]
+                if data_key in self.objects and len(self.objects[data_key]["body"]) > 0:
+                    mutated = bytearray(self.objects[data_key]["body"])
+                    mutated[len(mutated) // 2] ^= 0xFF
+                    self.objects[data_key]["body"] = bytes(mutated)
             return {}
         if self.fail_put:
             raise RuntimeError("S3 PUT failed")
@@ -179,23 +190,43 @@ class _FakeS3:
         return {}
 
 
+_UNSET = object()
+
+
 class _FakePgConn:
     def __init__(
         self,
         initial_rows: int = 100,
         *,
+        df: pd.DataFrame | None = None,
         fail_delete: bool = False,
         extra_rows_on_delete: int = 0,
+        replacement_df_on_delete: pd.DataFrame | None = None,
+        reverse_returning: bool = False,
+        forced_rowcount: object = _UNSET,
         autocommit: bool = False,
     ) -> None:
-        self.rows_remaining = initial_rows
+        if df is not None:
+            self.df = df.copy()
+        else:
+            self.df = _ofi_df(initial_rows)
+        self.rows_remaining = len(self.df)
         self.fail_delete = fail_delete
         self.extra_rows_on_delete = extra_rows_on_delete
+        self.replacement_df_on_delete = (
+            replacement_df_on_delete.copy() if replacement_df_on_delete is not None else None
+        )
+        self.reverse_returning = reverse_returning
+        self.forced_rowcount = forced_rowcount
         self.autocommit = autocommit
         self.delete_calls = 0
         self.commits = 0
         self.rollbacks = 0
         self._pending_delete = 0
+
+    def set_df(self, df: pd.DataFrame) -> None:
+        self.df = df.copy()
+        self.rows_remaining = len(self.df)
 
     def cursor(self):
         conn = self
@@ -204,6 +235,7 @@ class _FakePgConn:
             def __init__(self) -> None:
                 self.rowcount = 0
                 self._result = None
+                self._rows: list[tuple] = []
 
             def __enter__(self):
                 return self
@@ -219,22 +251,44 @@ class _FakePgConn:
                     conn.delete_calls += 1
                     if conn.fail_delete:
                         raise RuntimeError("PG delete failure")
+                    if conn.replacement_df_on_delete is not None:
+                        conn.df = conn.replacement_df_on_delete.copy()
+                        conn.rows_remaining = len(conn.df)
+                        conn.replacement_df_on_delete = None
                     if conn.extra_rows_on_delete:
-                        conn.rows_remaining += conn.extra_rows_on_delete
+                        extra = _ofi_df(
+                            conn.extra_rows_on_delete,
+                            start="2026-04-19 03:00:00",
+                        )
+                        conn.df = pd.concat([conn.df, extra], ignore_index=True)
+                        conn.rows_remaining = len(conn.df)
                         conn.extra_rows_on_delete = 0
                     conn._pending_delete = conn.rows_remaining
-                    self.rowcount = conn.rows_remaining
+                    self.rowcount = (
+                        conn.forced_rowcount
+                        if conn.forced_rowcount is not _UNSET
+                        else conn.rows_remaining
+                    )
+                    rows = list(conn.df.itertuples(index=False, name=None))
+                    if conn.reverse_returning:
+                        rows = list(reversed(rows))
+                    self._rows = rows
                 else:
                     raise AssertionError(f"Unexpected SQL: {sql}")
 
             def fetchone(self):
                 return self._result
 
+            def fetchall(self):
+                return list(self._rows)
+
         return _Cur()
 
     def commit(self) -> None:
         self.commits += 1
         self.rows_remaining -= self._pending_delete
+        if self._pending_delete > 0:
+            self.df = self.df.iloc[0:0].copy()
         self._pending_delete = 0
 
     def rollback(self) -> None:
@@ -242,11 +296,16 @@ class _FakePgConn:
         self._pending_delete = 0
 
 
-def _ofi_df(n_rows: int) -> pd.DataFrame:
+def _ofi_df(
+    n_rows: int,
+    *,
+    start: str = "2026-04-19",
+    ofi_val: float = 0.5,
+) -> pd.DataFrame:
     return pd.DataFrame({
-        "ts": pd.date_range("2026-04-19", periods=n_rows, freq="s", tz="UTC"),
+        "ts": pd.date_range(start, periods=n_rows, freq="s", tz="UTC"),
         "symbol": ["BTCUSDT"] * n_rows,
-        "ofi": [0.5] * n_rows,
+        "ofi": [ofi_val] * n_rows,
         "microprice": [100.25] * n_rows,
         "depth_imb": [0.1] * n_rows,
         "spread_bps": [0.8] * n_rows,
@@ -257,7 +316,23 @@ def _ofi_df(n_rows: int) -> pd.DataFrame:
     })
 
 
-def _seed_verified_s3(s3: _FakeS3, key: str, *, body: bytes = b"PAR1valid_ofi_parquet", rows: int = 100) -> str:
+def _seed_verified_s3(
+    s3: _FakeS3,
+    key: str,
+    *,
+    body: bytes | None = None,
+    df: pd.DataFrame | None = None,
+    rows: int = 100,
+) -> str:
+    if body is None:
+        frame = df if df is not None else _ofi_df(rows)
+        rows = len(frame)
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
+        buf = io.BytesIO()
+        pq.write_table(pa.Table.from_pandas(frame, preserve_index=False), buf, compression="snappy")
+        body = buf.getvalue()
     sha = hashlib.sha256(body).hexdigest()
     s3.objects[key] = {
         "body": body,
@@ -521,8 +596,8 @@ def test_post_prune_expected_rows_zero_is_idempotent_noop():
     day = date(2026, 4, 19)
     key = s3_key_for("BTCUSDT", day)
     s3 = _FakeS3()
-    original_body = b"PAR1original_ofi_archive"
-    _seed_verified_s3(s3, key, body=original_body, rows=55)
+    _seed_verified_s3(s3, key, df=_ofi_df(55))
+    original_body = s3.objects[key]["body"]
     conn = _FakePgConn(initial_rows=0)
     stats = ArchiveStats()
 
@@ -552,15 +627,15 @@ def test_retry_corrupt_same_length_parquet_with_matching_stale_receipt_never_del
     blind deletion."""
     day = date(2026, 4, 19)
     key = s3_key_for("BTCUSDT", day)
-    original_body = b"PAR1original_valid_ofi_bytes"
-    corrupt_same_len = b"Y" * len(original_body)
+    df = _ofi_df(5)
     s3 = _FakeS3()
-    _seed_verified_s3(s3, key, body=original_body, rows=5)
+    _seed_verified_s3(s3, key, df=df)
+    original_body = s3.objects[key]["body"]
+    corrupt_same_len = b"Y" * len(original_body)
     s3.objects[key]["body"] = corrupt_same_len
 
     s3.fail_put = True
-    conn = _FakePgConn(initial_rows=5)
-    df = _ofi_df(5)
+    conn = _FakePgConn(df=df)
     stats1 = ArchiveStats()
     with patch("tools.archive_ofi_1s_to_s3.fetch_day_dataframe", return_value=df):
         archive_one(
@@ -708,3 +783,265 @@ def test_invalid_postgres_count_cannot_authorize_retry(count):
     assert not s3.put_calls
     assert conn.delete_calls == 0
     assert conn.rows_remaining == 5
+
+
+# ───── B2 recovery regressions (content identity, divergence, post-receipt, DELETE) ─────
+
+
+def test_after_prune_five_new_rows_one_hour_later_halts_without_deleting_or_overwriting():
+    """After a successful 5-row prune, supplying 5 NEW rows one hour later on
+    the same day MUST NOT delete the new rows and MUST NOT overwrite the
+    existing valid S3 archive or receipt."""
+    day = date(2026, 4, 19)
+    key = s3_key_for("BTCUSDT", day)
+    rkey = receipt_key_for(key)
+    s3 = _FakeS3()
+    df_first = _ofi_df(5, start="2026-04-19 00:00:00")
+    conn = _FakePgConn(df=df_first)
+
+    stats1 = ArchiveStats()
+    with patch("tools.archive_ofi_1s_to_s3.fetch_day_dataframe", return_value=df_first):
+        archive_one(
+            conn, s3, bucket="b", symbol="BTCUSDT",
+            day=day, dry_run=False, stats=stats1,
+        )
+    assert stats1.days_uploaded == 1
+    assert stats1.days_deleted == 1
+    assert conn.rows_remaining == 0
+
+    original_data = s3.objects[key]["body"]
+    original_receipt = s3.objects[rkey]["body"]
+    puts_after_run1 = len(s3.put_calls)
+    deletes_after_run1 = len(s3.delete_calls)
+
+    df_later = _ofi_df(5, start="2026-04-19 01:00:00")
+    conn.set_df(df_later)
+    stats2 = ArchiveStats()
+    with patch("tools.archive_ofi_1s_to_s3.fetch_day_dataframe", return_value=df_later):
+        archive_one(
+            conn, s3, bucket="b", symbol="BTCUSDT",
+            day=day, dry_run=False, stats=stats2,
+        )
+
+    assert stats2.days_failed == 1
+    assert stats2.failed_days == [("BTCUSDT", day)]
+    assert stats2.days_already_archived == 0
+    assert stats2.days_uploaded == 0
+    assert stats2.days_deleted == 0
+    assert conn.rows_remaining == 5
+    assert conn.delete_calls == 1
+    assert conn.commits == 1
+    assert len(s3.put_calls) == puts_after_run1
+    assert len(s3.delete_calls) == deletes_after_run1
+    assert s3.objects[key]["body"] == original_data
+    assert s3.objects[rkey]["body"] == original_receipt
+
+
+def test_after_prune_single_late_row_halts_without_overwriting_existing_archive():
+    """After a successful 5-row prune, a single late row on the same day MUST
+    halt safely without overwriting the prior 5-row S3 archive or deleting the
+    late row from Postgres."""
+    day = date(2026, 4, 19)
+    key = s3_key_for("BTCUSDT", day)
+    rkey = receipt_key_for(key)
+    s3 = _FakeS3()
+    df_first = _ofi_df(5, start="2026-04-19 00:00:00")
+    conn = _FakePgConn(df=df_first)
+
+    stats1 = ArchiveStats()
+    with patch("tools.archive_ofi_1s_to_s3.fetch_day_dataframe", return_value=df_first):
+        archive_one(
+            conn, s3, bucket="b", symbol="BTCUSDT",
+            day=day, dry_run=False, stats=stats1,
+        )
+    assert stats1.days_uploaded == 1
+    assert stats1.days_deleted == 1
+    assert conn.rows_remaining == 0
+
+    original_data = s3.objects[key]["body"]
+    original_receipt = s3.objects[rkey]["body"]
+    puts_after_run1 = len(s3.put_calls)
+
+    df_late = _ofi_df(1, start="2026-04-19 02:00:00")
+    conn.set_df(df_late)
+    stats2 = ArchiveStats()
+    with patch("tools.archive_ofi_1s_to_s3.fetch_day_dataframe", return_value=df_late):
+        archive_one(
+            conn, s3, bucket="b", symbol="BTCUSDT",
+            day=day, dry_run=False, stats=stats2,
+        )
+
+    assert stats2.days_failed == 1
+    assert stats2.failed_days == [("BTCUSDT", day)]
+    assert stats2.days_already_archived == 0
+    assert stats2.days_uploaded == 0
+    assert stats2.days_deleted == 0
+    assert conn.rows_remaining == 1
+    assert conn.delete_calls == 1
+    assert len(s3.put_calls) == puts_after_run1
+    assert s3.objects[key]["body"] == original_data
+    assert s3.objects[rkey]["body"] == original_receipt
+
+
+def test_after_prune_same_timestamps_changed_values_halts_without_deleting_or_overwriting():
+    """Five rows under the exact same timestamps with changed column values
+    MUST be treated as divergent: preserve both S3 archive and Postgres rows."""
+    day = date(2026, 4, 19)
+    key = s3_key_for("BTCUSDT", day)
+    rkey = receipt_key_for(key)
+    s3 = _FakeS3()
+    df_orig = _ofi_df(5, start="2026-04-19 00:00:00", ofi_val=0.5)
+    conn = _FakePgConn(df=df_orig)
+
+    stats1 = ArchiveStats()
+    with patch("tools.archive_ofi_1s_to_s3.fetch_day_dataframe", return_value=df_orig):
+        archive_one(
+            conn, s3, bucket="b", symbol="BTCUSDT",
+            day=day, dry_run=False, stats=stats1,
+        )
+    assert stats1.days_uploaded == 1
+    assert stats1.days_deleted == 1
+
+    original_data = s3.objects[key]["body"]
+    original_receipt = s3.objects[rkey]["body"]
+    puts_after_run1 = len(s3.put_calls)
+
+    df_changed = _ofi_df(5, start="2026-04-19 00:00:00", ofi_val=0.9)
+    conn.set_df(df_changed)
+    stats2 = ArchiveStats()
+    with patch("tools.archive_ofi_1s_to_s3.fetch_day_dataframe", return_value=df_changed):
+        archive_one(
+            conn, s3, bucket="b", symbol="BTCUSDT",
+            day=day, dry_run=False, stats=stats2,
+        )
+
+    assert stats2.days_failed == 1
+    assert stats2.failed_days == [("BTCUSDT", day)]
+    assert stats2.days_already_archived == 0
+    assert stats2.days_uploaded == 0
+    assert stats2.days_deleted == 0
+    assert conn.rows_remaining == 5
+    assert conn.delete_calls == 1
+    assert len(s3.put_calls) == puts_after_run1
+    assert s3.objects[key]["body"] == original_data
+    assert s3.objects[rkey]["body"] == original_receipt
+
+
+@pytest.mark.parametrize("retry", [False, True])
+@pytest.mark.parametrize("mutation", ["new_timestamps", "changed_values"])
+def test_equivalent_count_replacement_at_prune_rolls_back_and_raises(retry: bool, mutation: str):
+    """If 5 rows are replaced with 5 DIFFERENT rows between SELECT and DELETE
+    (same rowcount=5), transactional DELETE RETURNING comparison MUST roll back
+    and raise RuntimeError without committing any deletion."""
+    day = date(2026, 4, 19)
+    df_orig = _ofi_df(5, start="2026-04-19 00:00:00", ofi_val=0.5)
+    if mutation == "new_timestamps":
+        df_replacement = _ofi_df(5, start="2026-04-19 01:00:00", ofi_val=0.5)
+    else:
+        df_replacement = _ofi_df(5, start="2026-04-19 00:00:00", ofi_val=0.95)
+
+    s3 = _FakeS3()
+    if retry:
+        _seed_verified_s3(s3, s3_key_for("BTCUSDT", day), df=df_orig)
+    conn = _FakePgConn(df=df_orig, replacement_df_on_delete=df_replacement)
+    stats = ArchiveStats()
+
+    with patch("tools.archive_ofi_1s_to_s3.fetch_day_dataframe", return_value=df_orig):
+        with pytest.raises(RuntimeError, match="content"):
+            archive_one(
+                conn, s3, bucket="b", symbol="BTCUSDT",
+                day=day, dry_run=False, stats=stats,
+            )
+
+    assert conn.commits == 0
+    assert conn.rollbacks == 1
+    assert conn.rows_remaining == 5
+    assert stats.days_deleted == 0
+    assert stats.days_failed == 1
+    assert stats.failed_days == [("BTCUSDT", day)]
+
+
+@pytest.mark.parametrize("path", ["fresh", "repair"])
+def test_data_byte_flipped_during_receipt_put_aborts_before_delete(path: str):
+    """Flipping a data byte during receipt PUT on either fresh or repair paths
+    MUST be caught by final combined data+receipt revalidation before DELETE."""
+    day = date(2026, 4, 19)
+    key = s3_key_for("BTCUSDT", day)
+    df = _ofi_df(5)
+    s3 = _FakeS3()
+    if path == "repair":
+        s3.objects[key] = {"body": b"truncated-incomplete", "metadata": {"bytes": "999"}}
+    s3.flip_data_on_receipt_put = True
+    conn = _FakePgConn(df=df)
+    stats = ArchiveStats()
+
+    with patch("tools.archive_ofi_1s_to_s3.fetch_day_dataframe", return_value=df):
+        archive_one(
+            conn, s3, bucket="b", symbol="BTCUSDT",
+            day=day, dry_run=False, stats=stats,
+        )
+
+    assert stats.days_failed == 1
+    assert stats.failed_days == [("BTCUSDT", day)]
+    assert stats.days_uploaded == 0
+    assert stats.days_deleted == 0
+    assert conn.delete_calls == 0
+    assert conn.commits == 0
+    assert conn.rows_remaining == 5
+
+
+@pytest.mark.parametrize(
+    ("expected_rows", "bad_rowcount"),
+    [(1, True), (5, 5.0), (5, None), (5, -1), (5, "5")],
+)
+def test_delete_rolls_back_on_non_integral_or_bool_rowcount(
+    expected_rows: int, bad_rowcount: object,
+):
+    """DELETE rowcount must pass _valid_count before comparing; True/1 and
+    5.0/5 must roll back and raise."""
+    conn = _FakePgConn(initial_rows=expected_rows, forced_rowcount=bad_rowcount)
+    with pytest.raises(RuntimeError, match="Refusing to commit prune"):
+        delete_day_from_postgres(
+            conn, "BTCUSDT", date(2026, 4, 19), expected_rows=expected_rows,
+        )
+    assert conn.commits == 0
+    assert conn.rollbacks == 1
+    assert conn.rows_remaining == expected_rows
+
+
+def test_retry_prune_with_reversed_returning_and_transient_get_error_preserves_s3():
+    """Retry prune succeeds when RETURNING rows arrive out of order, and a
+    transient S3 GET error on an existing valid archive never overwrites S3."""
+    day = date(2026, 4, 19)
+    key = s3_key_for("BTCUSDT", day)
+    df = _ofi_df(5)
+    s3 = _FakeS3()
+    _seed_verified_s3(s3, key, df=df)
+    original_data = s3.objects[key]["body"]
+
+    s3.fail_receipt_get = True
+    s3.fail_receipt_get_once = True
+    conn = _FakePgConn(df=df, reverse_returning=True)
+    stats1 = ArchiveStats()
+    with patch("tools.archive_ofi_1s_to_s3.fetch_day_dataframe", return_value=df):
+        archive_one(
+            conn, s3, bucket="b", symbol="BTCUSDT",
+            day=day, dry_run=False, stats=stats1,
+        )
+    assert stats1.days_failed == 1
+    assert stats1.failed_days == [("BTCUSDT", day)]
+    assert s3.put_calls == []
+    assert s3.objects[key]["body"] == original_data
+    assert conn.delete_calls == 0
+
+    stats2 = ArchiveStats()
+    with patch("tools.archive_ofi_1s_to_s3.fetch_day_dataframe", return_value=df):
+        archive_one(
+            conn, s3, bucket="b", symbol="BTCUSDT",
+            day=day, dry_run=False, stats=stats2,
+        )
+    assert stats2.days_failed == 0
+    assert stats2.days_already_archived == 1
+    assert stats2.days_deleted == 1
+    assert s3.put_calls == []
+    assert conn.rows_remaining == 0

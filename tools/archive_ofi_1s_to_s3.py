@@ -55,7 +55,9 @@ import hashlib
 import io
 import json
 import logging
+import math
 import os
+import struct
 import sys
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
@@ -153,6 +155,137 @@ def fetch_day_dataframe(conn, symbol: str, day: date):
 
 
 _HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
+_UTC_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+_OFI_COLUMN_TYPES: tuple[tuple[str, str], ...] = (
+    ("ts", "ts"),
+    ("symbol", "str"),
+    ("ofi", "float"),
+    ("microprice", "float"),
+    ("depth_imb", "float"),
+    ("spread_bps", "float"),
+    ("trade_imb", "float"),
+    ("vpin", "float"),
+    ("n_updates", "int"),
+    ("local_recv_ms", "int"),
+)
+_OFI_COLUMNS: tuple[str, ...] = tuple(name for name, _ in _OFI_COLUMN_TYPES)
+
+
+def _encode_float(value: object, *, np_mod) -> bytes:
+    if value is None:
+        return b"\x00"
+    if isinstance(value, (bool, np_mod.bool_)):
+        raise TypeError(f"Boolean is not a valid float value: {value!r}")
+    f = float(value)
+    if math.isnan(f):
+        return b"\x00"
+    if f == 0.0:
+        f = 0.0
+    return b"F" + struct.pack("!d", f)
+
+
+def _encode_field(kind: str, value: object, *, pd_mod, np_mod) -> bytes:
+    if value is None or value is pd_mod.NA:
+        return b"\x00"
+    if kind == "ts":
+        if isinstance(value, pd_mod.Timestamp):
+            if pd_mod.isna(value):
+                return b"\x00"
+            ts = value.tz_localize("UTC") if value.tzinfo is None else value.tz_convert("UTC")
+            ns = int(ts.as_unit("ns").value)
+        elif isinstance(value, datetime):
+            dt = value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value.astimezone(timezone.utc)
+            delta = dt - _UTC_EPOCH
+            ns = ((delta.days * 86400 + delta.seconds) * 1_000_000 + delta.microseconds) * 1_000
+        else:
+            ts = pd_mod.Timestamp(value)
+            if pd_mod.isna(ts):
+                return b"\x00"
+            ts = ts.tz_localize("UTC") if ts.tzinfo is None else ts.tz_convert("UTC")
+            ns = int(ts.as_unit("ns").value)
+        encoded = str(ns).encode("ascii")
+        return b"T" + struct.pack("!I", len(encoded)) + encoded
+    if kind == "str":
+        if isinstance(value, (float, np_mod.floating)) and math.isnan(float(value)):
+            return b"\x00"
+        if pd_mod.isna(value):
+            return b"\x00"
+        if not isinstance(value, str):
+            raise TypeError(f"Expected str, got {type(value)!r}")
+        encoded = value.encode("utf-8")
+        return b"S" + struct.pack("!I", len(encoded)) + encoded
+    if kind == "float":
+        return _encode_float(value, np_mod=np_mod)
+    if kind == "int":
+        if isinstance(value, (bool, np_mod.bool_)):
+            raise TypeError(f"Boolean is not a valid int value: {value!r}")
+        if isinstance(value, (int, np_mod.integer)):
+            encoded = str(int(value)).encode("ascii")
+            return b"I" + struct.pack("!I", len(encoded)) + encoded
+        if isinstance(value, (float, np_mod.floating)):
+            f = float(value)
+            if math.isnan(f):
+                return b"\x00"
+            if math.isfinite(f) and f.is_integer():
+                encoded = str(int(f)).encode("ascii")
+                return b"I" + struct.pack("!I", len(encoded)) + encoded
+            raise TypeError(f"Non-integral float in int column: {value!r}")
+        if pd_mod.isna(value):
+            return b"\x00"
+        raise TypeError(f"Expected int, got {type(value)!r}")
+    raise ValueError(f"Unsupported column kind: {kind!r}")
+
+
+def compute_rows_content_sha256(rows) -> str:
+    """Compute an order-independent, multiplicity-preserving canonical SHA-256
+    over all OFI row fields so any timestamp or value divergence is detected."""
+    import numpy as np  # noqa: WPS433
+    import pandas as pd  # noqa: WPS433
+
+    row_digests: list[bytes] = []
+    expected_width = len(_OFI_COLUMN_TYPES)
+    for row in rows:
+        if len(row) != expected_width:
+            raise ValueError(
+                f"Expected {expected_width} OFI columns, got {len(row)}"
+            )
+        row_hasher = hashlib.sha256()
+        for (_col, kind), val in zip(_OFI_COLUMN_TYPES, row):
+            row_hasher.update(_encode_field(kind, val, pd_mod=pd, np_mod=np))
+        row_digests.append(row_hasher.digest())
+    row_digests.sort()
+    total = hashlib.sha256()
+    total.update(struct.pack("!Q", len(row_digests)))
+    for digest in row_digests:
+        total.update(digest)
+    return total.hexdigest()
+
+
+def compute_dataframe_content_sha256(df) -> str:
+    """Compute canonical content SHA-256 for an OFI DataFrame."""
+    cols = list(df.columns)
+    if len(cols) != len(_OFI_COLUMNS) or set(cols) != set(_OFI_COLUMNS):
+        raise ValueError(f"Unexpected OFI DataFrame columns: {cols!r}")
+    ordered = df.loc[:, list(_OFI_COLUMNS)]
+    return compute_rows_content_sha256(ordered.itertuples(index=False, name=None))
+
+
+def _parse_parquet_content_sha256(raw: bytes, *, expected_rows: int) -> Optional[str]:
+    """Deserialize Parquet bytes and return canonical content SHA-256, or None
+    if the bytes are not a valid Parquet table matching schema and row count."""
+    import pyarrow.parquet as pq  # noqa: WPS433
+
+    try:
+        table = pq.read_table(io.BytesIO(raw))
+        df = table.to_pandas()
+    except Exception:  # noqa: BLE001
+        return None
+    if len(df) != expected_rows:
+        return None
+    try:
+        return compute_dataframe_content_sha256(df)
+    except Exception:  # noqa: BLE001
+        return None
 
 
 def _is_valid_sha256(value: object) -> bool:
@@ -267,7 +400,64 @@ def _read_receipt(
     digest = receipt.get("sha256")
     if not _is_valid_sha256(digest) or digest != digest.lower():
         return None
+    if "content_sha256" in receipt:
+        content_digest = receipt.get("content_sha256")
+        if not _is_valid_sha256(content_digest) or content_digest != content_digest.lower():
+            return None
     return receipt
+
+
+@dataclass(frozen=True)
+class _ExistingArchive:
+    """Result of inspecting an existing S3 Parquet object + receipt pair."""
+    valid: bool
+    receipt: Optional[dict] = None
+    content_sha256: Optional[str] = None
+
+
+def _inspect_existing_archive(
+    s3,
+    bucket: str,
+    key: str,
+    *,
+    _prefetched_data: Optional[tuple[bool, int, dict[str, str]]] = None,
+) -> _ExistingArchive:
+    """Check whether S3 holds a self-consistent, readable Parquet archive and
+    matching receipt. Non-404 S3 I/O errors propagate so callers halt safely."""
+    exists, size, meta = s3_object_info(s3, bucket, receipt_key_for(key))
+    if not exists or size <= 0:
+        return _ExistingArchive(valid=False)
+    receipt = _read_receipt(s3, bucket, key, expected_size=size)
+    if receipt is None:
+        return _ExistingArchive(valid=False)
+    for attr in ("data_bytes", "rows", "sha256"):
+        if attr in meta and meta[attr] != str(receipt[attr]):
+            return _ExistingArchive(valid=False)
+    if "content_sha256" in meta:
+        if "content_sha256" not in receipt or meta["content_sha256"] != receipt["content_sha256"]:
+            return _ExistingArchive(valid=False)
+    remote_bytes = _read_verified_object_bytes(
+        s3, bucket, key,
+        expected_bytes=receipt["data_bytes"],
+        expected_rows=receipt["rows"],
+        expected_sha256=receipt["sha256"],
+        expected_content_sha256=receipt.get("content_sha256"),
+        _prefetched_data=_prefetched_data,
+    )
+    if remote_bytes is None:
+        return _ExistingArchive(valid=False)
+    remote_content_sha256 = _parse_parquet_content_sha256(
+        remote_bytes, expected_rows=receipt["rows"],
+    )
+    if remote_content_sha256 is None:
+        return _ExistingArchive(valid=False)
+    if "content_sha256" in receipt and receipt["content_sha256"] != remote_content_sha256:
+        return _ExistingArchive(valid=False)
+    return _ExistingArchive(
+        valid=True,
+        receipt=receipt,
+        content_sha256=remote_content_sha256,
+    )
 
 
 def _is_verified_existing_archive(
@@ -276,26 +466,57 @@ def _is_verified_existing_archive(
     key: str,
     *,
     expected_rows: int,
+    expected_content_sha256: Optional[str] = None,
     _prefetched_data: Optional[tuple[bool, int, dict[str, str]]] = None,
 ) -> bool:
-    """Verify receipt and actual Parquet bytes, even when HEAD metadata agrees."""
+    """Verify receipt, actual Parquet bytes, and content identity (not count alone)."""
     if not _valid_count(expected_rows):
         return False
-    exists, size, meta = s3_object_info(s3, bucket, receipt_key_for(key))
-    if not exists or size <= 0:
+    if expected_rows > 0 and not _is_valid_sha256(expected_content_sha256):
         return False
-    receipt = _read_receipt(s3, bucket, key, expected_size=size)
-    if receipt is None or (expected_rows > 0 and receipt["rows"] != expected_rows):
+    existing = _inspect_existing_archive(
+        s3, bucket, key, _prefetched_data=_prefetched_data,
+    )
+    if not existing.valid or existing.receipt is None:
         return False
-    for attr in ("data_bytes", "rows", "sha256"):
-        if attr in meta and meta[attr] != str(receipt[attr]):
-            return False
-    return _verify_uploaded_object(
-        s3, bucket, key,
-        expected_bytes=receipt["data_bytes"],
-        expected_rows=receipt["rows"],
-        expected_sha256=receipt["sha256"],
-        _prefetched_data=_prefetched_data,
+    if expected_rows == 0:
+        return True
+    return (
+        existing.receipt["rows"] == expected_rows
+        and existing.content_sha256 == expected_content_sha256.lower()
+    )
+
+
+def _revalidate_final_archive_before_delete(
+    s3,
+    bucket: str,
+    key: str,
+    *,
+    expected_bytes: int,
+    expected_rows: int,
+    expected_sha256: str,
+    expected_content_sha256: str,
+    require_receipt_content_sha256: bool,
+) -> bool:
+    """Freshly revalidate BOTH final data and receipt together immediately
+    before executing Postgres DELETE (no cached HEAD metadata)."""
+    if not _valid_count(expected_rows) or expected_rows == 0:
+        return False
+    if not _is_valid_sha256(expected_sha256) or not _is_valid_sha256(expected_content_sha256):
+        return False
+    sha_norm = expected_sha256.lower()
+    content_norm = expected_content_sha256.lower()
+    existing = _inspect_existing_archive(s3, bucket, key)
+    if not existing.valid or existing.receipt is None:
+        return False
+    receipt = existing.receipt
+    if require_receipt_content_sha256 and receipt.get("content_sha256") != content_norm:
+        return False
+    return (
+        receipt["data_bytes"] == expected_bytes
+        and receipt["rows"] == expected_rows
+        and receipt["sha256"] == sha_norm
+        and existing.content_sha256 == content_norm
     )
 
 
@@ -307,6 +528,7 @@ def write_archive_receipt(
     data_bytes: int,
     rows: int,
     sha256: str,
+    content_sha256: Optional[str] = None,
 ) -> None:
     """Persist verification receipt after post-upload integrity check passes."""
     if not isinstance(data_bytes, int) or isinstance(data_bytes, bool) or data_bytes <= 0:
@@ -315,6 +537,10 @@ def write_archive_receipt(
         raise ValueError(f"rows must be a positive int, got {rows!r}")
     if not _is_valid_sha256(sha256):
         raise ValueError(f"sha256 must be a 64-char hex digest, got {sha256!r}")
+    if content_sha256 is not None and not _is_valid_sha256(content_sha256):
+        raise ValueError(
+            f"content_sha256 must be a 64-char hex digest, got {content_sha256!r}"
+        )
     sha256_norm = sha256.lower()
     payload = {
         "key": key,
@@ -328,6 +554,10 @@ def write_archive_receipt(
         "rows": str(rows),
         "sha256": sha256_norm,
     }
+    if content_sha256 is not None:
+        content_norm = content_sha256.lower()
+        payload["content_sha256"] = content_norm
+        meta["content_sha256"] = content_norm
     s3.put_object(
         Bucket=bucket,
         Key=receipt_key_for(key),
@@ -371,18 +601,22 @@ def upload_parquet_bytes(
     *,
     rows: int,
     sha256: str,
+    content_sha256: Optional[str] = None,
 ) -> int:
     """PUT pre-serialised Parquet bytes + integrity metadata to S3."""
+    metadata = {
+        "uploaded_at": datetime.now(tz=timezone.utc).isoformat(),
+        "source": "tokyo-highfreq-ofi-archive",
+        "rows": str(rows),
+        "bytes": str(len(raw)),
+        "sha256": sha256,
+    }
+    if content_sha256 is not None:
+        metadata["content_sha256"] = content_sha256.lower()
     s3.put_object(
         Bucket=bucket, Key=key, Body=raw,
         ContentType="application/x-parquet",
-        Metadata={
-            "uploaded_at": datetime.now(tz=timezone.utc).isoformat(),
-            "source": "tokyo-highfreq-ofi-archive",
-            "rows": str(rows),
-            "bytes": str(len(raw)),
-            "sha256": sha256,
-        },
+        Metadata=metadata,
     )
     return len(raw)
 
@@ -393,6 +627,47 @@ def upload_dataframe_as_parquet(s3, bucket: str, key: str, df) -> int:
     return upload_parquet_bytes(s3, bucket, key, body, rows=len(df), sha256=sha256)
 
 
+def _read_verified_object_bytes(
+    s3,
+    bucket: str,
+    key: str,
+    *,
+    expected_bytes: int,
+    expected_rows: int,
+    expected_sha256: str,
+    expected_content_sha256: Optional[str] = None,
+    _prefetched_data: Optional[tuple[bool, int, dict[str, str]]] = None,
+) -> Optional[bytes]:
+    """Check HEAD metadata and hash the full body, returning raw bytes on match."""
+    if not _valid_count(expected_rows) or expected_rows == 0:
+        return None
+    verified_exists, verified_size, verified_meta = (
+        _prefetched_data if _prefetched_data is not None else s3_object_info(s3, bucket, key)
+    )
+    if not verified_exists or verified_size <= 0 or verified_size != expected_bytes:
+        return None
+    if "bytes" in verified_meta and verified_meta["bytes"] != str(expected_bytes):
+        return None
+    if "rows" in verified_meta and verified_meta["rows"] != str(expected_rows):
+        return None
+    if "sha256" in verified_meta and verified_meta["sha256"].lower() != expected_sha256:
+        return None
+    if "content_sha256" in verified_meta:
+        if (
+            expected_content_sha256 is None
+            or verified_meta["content_sha256"].lower() != expected_content_sha256.lower()
+        ):
+            return None
+    remote_bytes = _read_s3_object_bytes(s3, bucket, key)
+    if (
+        remote_bytes is not None
+        and len(remote_bytes) == expected_bytes
+        and hashlib.sha256(remote_bytes).hexdigest() == expected_sha256
+    ):
+        return remote_bytes
+    return None
+
+
 def _verify_uploaded_object(
     s3,
     bucket: str,
@@ -401,38 +676,43 @@ def _verify_uploaded_object(
     expected_bytes: int,
     expected_rows: int,
     expected_sha256: str,
+    expected_content_sha256: Optional[str] = None,
     _prefetched_data: Optional[tuple[bool, int, dict[str, str]]] = None,
 ) -> bool:
     """Check HEAD metadata and hash the full body on both upload and retry."""
-    if not _valid_count(expected_rows) or expected_rows == 0:
-        return False
-    verified_exists, verified_size, verified_meta = (
-        _prefetched_data if _prefetched_data is not None else s3_object_info(s3, bucket, key)
-    )
-    if not verified_exists or verified_size <= 0 or verified_size != expected_bytes:
-        return False
-    if "bytes" in verified_meta and verified_meta["bytes"] != str(expected_bytes):
-        return False
-    if "rows" in verified_meta and verified_meta["rows"] != str(expected_rows):
-        return False
-    if "sha256" in verified_meta and verified_meta["sha256"].lower() != expected_sha256:
-        return False
-    remote_bytes = _read_s3_object_bytes(s3, bucket, key)
     return (
-        remote_bytes is not None
-        and len(remote_bytes) == expected_bytes
-        and hashlib.sha256(remote_bytes).hexdigest() == expected_sha256
+        _read_verified_object_bytes(
+            s3, bucket, key,
+            expected_bytes=expected_bytes,
+            expected_rows=expected_rows,
+            expected_sha256=expected_sha256,
+            expected_content_sha256=expected_content_sha256,
+            _prefetched_data=_prefetched_data,
+        )
+        is not None
     )
 
 
 class _PruneCountMismatch(RuntimeError):
-    """The day changed after the archive row count was established."""
+    """The day changed after the archive row count or content was established."""
 
 
-def delete_day_from_postgres(conn, symbol: str, day: date, *, expected_rows: int) -> int:
-    """Commit a day prune only if DELETE matches the verified archive count."""
+def delete_day_from_postgres(
+    conn,
+    symbol: str,
+    day: date,
+    *,
+    expected_rows: int,
+    expected_content_sha256: Optional[str] = None,
+) -> int:
+    """Commit a day prune only if DELETE matches both verified row count and
+    actual returned row content identity."""
     if not _valid_count(expected_rows) or expected_rows == 0:
         raise ValueError("Pruning requires a positive integer archived row count")
+    if expected_content_sha256 is not None and not _is_valid_sha256(expected_content_sha256):
+        raise ValueError(
+            f"expected_content_sha256 must be a 64-char hex digest, got {expected_content_sha256!r}"
+        )
     if conn.autocommit:
         raise RuntimeError("Cannot safely prune with autocommit enabled")
     next_day = day + timedelta(days=1)
@@ -441,14 +721,30 @@ def delete_day_from_postgres(conn, symbol: str, day: date, *, expected_rows: int
             cur.execute(
                 "DELETE FROM highfreq_ofi_1s "
                 " WHERE symbol = %s AND ts >= %s::timestamptz "
-                "                  AND ts <  %s::timestamptz",
+                "                  AND ts <  %s::timestamptz "
+                "RETURNING ts, symbol, ofi, microprice, depth_imb, spread_bps, "
+                "          trade_imb, vpin, n_updates, local_recv_ms",
                 (symbol, day.isoformat(), next_day.isoformat()),
             )
             deleted = cur.rowcount
-        if deleted != expected_rows:
-            raise _PruneCountMismatch(
-                f"Refusing to commit prune: archived {expected_rows} rows but DELETE matched {deleted}"
-            )
+            if not _valid_count(deleted) or deleted != expected_rows:
+                raise _PruneCountMismatch(
+                    f"Refusing to commit prune: archived {expected_rows} rows "
+                    f"but DELETE matched {deleted!r}"
+                )
+            if expected_content_sha256 is not None:
+                deleted_rows = cur.fetchall()
+                if not isinstance(deleted_rows, (list, tuple)) or len(deleted_rows) != expected_rows:
+                    raise _PruneCountMismatch(
+                        f"Refusing to commit prune: expected {expected_rows} returned rows "
+                        f"for content check, got {len(deleted_rows) if isinstance(deleted_rows, (list, tuple)) else type(deleted_rows).__name__}"
+                    )
+                deleted_content_sha256 = compute_rows_content_sha256(deleted_rows)
+                if deleted_content_sha256 != expected_content_sha256.lower():
+                    raise _PruneCountMismatch(
+                        "Refusing to commit prune: DELETE content digest mismatch "
+                        f"(archived={expected_content_sha256.lower()} deleted={deleted_content_sha256})"
+                    )
         conn.commit()
     except Exception:
         conn.rollback()
@@ -487,8 +783,9 @@ def archive_one(
         stats.failed_days.append((symbol, day))
         return
 
-    already_verified = False
+    existing = _ExistingArchive(valid=False)
     expected_rows: Optional[int] = None
+    verified_content_sha256: Optional[str] = None
     if data_exists:
         try:
             expected_rows = fetch_day_row_count(conn, symbol, day)
@@ -505,14 +802,20 @@ def archive_one(
             stats.failed_days.append((symbol, day))
             return
         try:
-            already_verified = _is_verified_existing_archive(
-                s3, bucket, key, expected_rows=expected_rows,
+            existing = _inspect_existing_archive(
+                s3, bucket, key,
                 _prefetched_data=(data_exists, data_size, data_meta),
             )
         except Exception as exc:
-            logger.warning("S3 archive verification failed for %s: %s", key, exc)
+            logger.warning(
+                "S3 archive verification error for %s: %s — halting without modifying S3 or Postgres",
+                key, exc,
+            )
+            stats.days_failed += 1
+            stats.failed_days.append((symbol, day))
+            return
 
-    if already_verified:
+    if existing.valid and existing.receipt is not None and existing.content_sha256 is not None:
         if expected_rows == 0:
             logger.info(
                 "already verified in S3 and 0 rows remain in Postgres: s3://%s/%s",
@@ -520,6 +823,78 @@ def archive_one(
             )
             stats.days_already_archived += 1
             return
+        if expected_rows != existing.receipt["rows"]:
+            logger.error(
+                "%s %s: archive divergence — valid S3 archive has %d rows but Postgres has %d rows; "
+                "halting without overwriting S3 or deleting Postgres",
+                symbol, day, existing.receipt["rows"], expected_rows,
+            )
+            stats.days_failed += 1
+            stats.failed_days.append((symbol, day))
+            return
+        try:
+            df = fetch_day_dataframe(conn, symbol, day)
+        except Exception as exc:
+            logger.warning("SELECT failed for %s %s: %s", symbol, day, exc)
+            conn.rollback()
+            stats.days_failed += 1
+            stats.failed_days.append((symbol, day))
+            return
+        if len(df) != existing.receipt["rows"]:
+            logger.error(
+                "%s %s: archive divergence — valid S3 archive has %d rows but SELECT returned %d rows; "
+                "halting without overwriting S3 or deleting Postgres",
+                symbol, day, existing.receipt["rows"], len(df),
+            )
+            stats.days_failed += 1
+            stats.failed_days.append((symbol, day))
+            return
+        try:
+            db_content_sha256 = compute_dataframe_content_sha256(df)
+        except Exception as exc:
+            logger.warning("Content digest failed for %s %s: %s", symbol, day, exc)
+            stats.days_failed += 1
+            stats.failed_days.append((symbol, day))
+            return
+        if db_content_sha256 != existing.content_sha256:
+            logger.error(
+                "%s %s: archive content divergence — S3 content_sha256=%s != Postgres content_sha256=%s; "
+                "halting without overwriting S3 or deleting Postgres",
+                symbol, day, existing.content_sha256, db_content_sha256,
+            )
+            stats.days_failed += 1
+            stats.failed_days.append((symbol, day))
+            return
+        if dry_run:
+            logger.info("(dry-run) already verified in S3 (content matched), would DELETE rows for %s %s", symbol, day)
+            stats.days_already_archived += 1
+            return
+        try:
+            final_ok = _revalidate_final_archive_before_delete(
+                s3, bucket, key,
+                expected_bytes=existing.receipt["data_bytes"],
+                expected_rows=existing.receipt["rows"],
+                expected_sha256=existing.receipt["sha256"],
+                expected_content_sha256=db_content_sha256,
+                require_receipt_content_sha256=False,
+            )
+        except Exception as exc:
+            logger.warning(
+                "Final pre-delete archive revalidation error for %s %s: %s — leaving Postgres untouched",
+                symbol, day, exc,
+            )
+            stats.days_failed += 1
+            stats.failed_days.append((symbol, day))
+            return
+        if not final_ok:
+            logger.warning(
+                "Final pre-delete archive revalidation mismatch for %s %s — leaving Postgres untouched",
+                symbol, day,
+            )
+            stats.days_failed += 1
+            stats.failed_days.append((symbol, day))
+            return
+        verified_content_sha256 = db_content_sha256
         logger.info("already verified in S3: s3://%s/%s", bucket, key)
         stats.days_already_archived += 1
     else:
@@ -552,11 +927,15 @@ def archive_one(
             return
         expected_rows = len(df)
         try:
+            local_content_sha256 = compute_dataframe_content_sha256(df)
             raw, local_sha256 = serialize_dataframe_to_parquet(df)
             if not raw:
                 raise ValueError("Serialized Parquet payload is empty")
             n_bytes = upload_parquet_bytes(
-                s3, bucket, key, raw, rows=expected_rows, sha256=local_sha256,
+                s3, bucket, key, raw,
+                rows=expected_rows,
+                sha256=local_sha256,
+                content_sha256=local_content_sha256,
             )
         except Exception as exc:
             logger.warning("upload failed for s3://%s/%s: %s", bucket, key, exc)
@@ -572,6 +951,7 @@ def archive_one(
                 expected_bytes=n_bytes,
                 expected_rows=expected_rows,
                 expected_sha256=local_sha256,
+                expected_content_sha256=local_content_sha256,
             )
         except Exception as exc:
             logger.warning(
@@ -601,6 +981,7 @@ def archive_one(
                 data_bytes=n_bytes,
                 rows=expected_rows,
                 sha256=local_sha256,
+                content_sha256=local_content_sha256,
             )
         except Exception as exc:
             logger.warning(
@@ -611,6 +992,39 @@ def archive_one(
             stats.days_failed += 1
             stats.failed_days.append((symbol, day))
             return
+        # Revalidate final data AND receipt together immediately before DELETE.
+        try:
+            final_ok = _revalidate_final_archive_before_delete(
+                s3,
+                bucket,
+                key,
+                expected_bytes=n_bytes,
+                expected_rows=expected_rows,
+                expected_sha256=local_sha256,
+                expected_content_sha256=local_content_sha256,
+                require_receipt_content_sha256=True,
+            )
+        except Exception as exc:
+            logger.warning(
+                "final pre-delete verification error for s3://%s/%s: %s — "
+                "cleaning up and leaving Postgres untouched",
+                bucket, key, exc,
+            )
+            _cleanup_unverified_object(s3, bucket, key)
+            stats.days_failed += 1
+            stats.failed_days.append((symbol, day))
+            return
+        if not final_ok:
+            logger.warning(
+                "final pre-delete data+receipt verification mismatch for s3://%s/%s — "
+                "cleaning up and leaving Postgres untouched",
+                bucket, key,
+            )
+            _cleanup_unverified_object(s3, bucket, key)
+            stats.days_failed += 1
+            stats.failed_days.append((symbol, day))
+            return
+        verified_content_sha256 = local_content_sha256
         stats.days_uploaded += 1
         stats.rows_uploaded += len(df)
         stats.bytes_uploaded += n_bytes
@@ -619,12 +1033,16 @@ def archive_one(
             len(df), n_bytes // 1024, bucket, key,
         )
 
-    # Delete from Postgres now that S3 has a verified copy + receipt.
+    # Delete from Postgres now that S3 has a revalidated copy + receipt.
     if dry_run:
         logger.info("(dry-run) would DELETE rows for %s %s", symbol, day)
         return
     try:
-        deleted = delete_day_from_postgres(conn, symbol, day, expected_rows=expected_rows)
+        deleted = delete_day_from_postgres(
+            conn, symbol, day,
+            expected_rows=expected_rows,
+            expected_content_sha256=verified_content_sha256,
+        )
     except _PruneCountMismatch:
         stats.days_failed += 1
         stats.failed_days.append((symbol, day))

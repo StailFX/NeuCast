@@ -12,7 +12,6 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import io
 import json
 from datetime import date
@@ -479,13 +478,23 @@ class _StatefulFakeS3:
         return {}
 
 
-def _make_pg_mock(*, rows: int = 0, fail_delete: bool = False):
+def _make_pg_mock(
+    *,
+    rows: int = 0,
+    df: pd.DataFrame | None = None,
+    fail_delete: bool = False,
+):
+    if df is not None:
+        rows = len(df)
     conn = MagicMock(autocommit=False)
     cur = MagicMock()
     cur.__enter__ = MagicMock(return_value=cur)
     cur.__exit__ = MagicMock(return_value=False)
     cur.fetchone.return_value = (rows,)
     cur.rowcount = rows
+    cur.fetchall.return_value = (
+        list(df.itertuples(index=False, name=None)) if df is not None else []
+    )
     if fail_delete:
         cur.execute.side_effect = RuntimeError("PG delete lock timeout")
     conn.cursor.return_value = cur
@@ -531,13 +540,14 @@ def test_archive_two_runs_corrupt_upload_never_deletes_postgres_on_retry(mod, df
     s3 = _StatefulFakeS3()
     s3.corrupt_next_put_bytes = 50  # truncated Parquet!
     s3.fail_delete = True           # corrupt object remains stranded in S3!
-    conn = _make_pg_mock(rows=20)
+    df = df_factory(20)
+    conn = _make_pg_mock(df=df)
     day = date(2026, 4, 19)
     key = mod.s3_key_for("BTCUSDT", day)
 
     # Run 1: truncated upload detected -> MUST NOT delete Postgres or write receipt!
     stats1 = mod.ArchiveStats()
-    with patch.object(mod, "fetch_day_dataframe", return_value=df_factory(20)):
+    with patch.object(mod, "fetch_day_dataframe", return_value=df):
         mod.archive_one(
             conn, s3, bucket="b", symbol="BTCUSDT", day=day, dry_run=False, stats=stats1,
         )
@@ -554,7 +564,7 @@ def test_archive_two_runs_corrupt_upload_never_deletes_postgres_on_retry(mod, df
     # MUST NOT blindly delete Postgres! Must re-upload full Parquet, verify, write receipt, THEN delete!
     s3.fail_delete = False
     stats2 = mod.ArchiveStats()
-    with patch.object(mod, "fetch_day_dataframe", return_value=df_factory(20)):
+    with patch.object(mod, "fetch_day_dataframe", return_value=df):
         mod.archive_one(
             conn, s3, bucket="b", symbol="BTCUSDT", day=day, dry_run=False, stats=stats2,
         )
@@ -581,9 +591,10 @@ def test_archive_two_runs_resumes_pg_delete_only_with_matching_receipt(mod, df_f
     key = mod.s3_key_for("BTCUSDT", day)
 
     # Run 1: PG delete fails after verified upload + receipt.
-    conn1 = _make_pg_mock(rows=15, fail_delete=True)
+    df = df_factory(15)
+    conn1 = _make_pg_mock(df=df, fail_delete=True)
     stats1 = mod.ArchiveStats()
-    with patch.object(mod, "fetch_day_dataframe", return_value=df_factory(15)):
+    with patch.object(mod, "fetch_day_dataframe", return_value=df):
         mod.archive_one(
             conn1, s3, bucket="b", symbol="BTCUSDT", day=day, dry_run=False, stats=stats1,
         )
@@ -596,9 +607,9 @@ def test_archive_two_runs_resumes_pg_delete_only_with_matching_receipt(mod, df_f
     puts_after_run1 = len(s3.put_calls)
 
     # Run 2: PG healthy -> takes verified fast path (no new PUT) and deletes PG!
-    conn2 = _make_pg_mock(rows=15, fail_delete=False)
+    conn2 = _make_pg_mock(df=df, fail_delete=False)
     stats2 = mod.ArchiveStats()
-    with patch.object(mod, "fetch_day_dataframe", return_value=df_factory(15)):
+    with patch.object(mod, "fetch_day_dataframe", return_value=df):
         mod.archive_one(
             conn2, s3, bucket="b", symbol="BTCUSDT", day=day, dry_run=False, stats=stats2,
         )
@@ -626,9 +637,10 @@ def test_archive_mismatched_receipt_or_zero_byte_object_triggers_reupload(mod, d
     s3.objects[key] = {"body": b"0123456789", "metadata": {"bytes": "999"}}
     s3.objects[receipt] = {"body": b"{}", "metadata": {"data_bytes": "999"}}
 
-    conn = _make_pg_mock(rows=12)
+    df = df_factory(12)
+    conn = _make_pg_mock(df=df)
     stats = mod.ArchiveStats()
-    with patch.object(mod, "fetch_day_dataframe", return_value=df_factory(12)):
+    with patch.object(mod, "fetch_day_dataframe", return_value=df):
         mod.archive_one(
             conn, s3, bucket="b", symbol="BTCUSDT", day=day, dry_run=False, stats=stats,
         )
@@ -892,10 +904,29 @@ def test_archive_asymmetric_sha256_or_missing_receipt_data_bytes_rejected(mod):
     s3.objects[receipt] = {"body": b"{}", "metadata": {"data_bytes": "100", "sha256": "abc"}}
     assert mod._is_verified_existing_archive(s3, "b", key, expected_rows=5) is False
 
-    digest = hashlib.sha256(s3.objects[key]["body"]).hexdigest()
-    s3.objects[key]["metadata"]["sha256"] = digest
-    mod.write_archive_receipt(s3, "b", key, data_bytes=100, rows=5, sha256=digest)
-    assert mod._is_verified_existing_archive(s3, "b", key, expected_rows=5) is True
+    df = _l2_df(5) if mod is l2_arc else _ofi_df(5)
+    raw, digest = mod.serialize_dataframe_to_parquet(df)
+    content_sha256 = mod.compute_dataframe_content_sha256(df)
+    s3.objects[key] = {
+        "body": raw,
+        "metadata": {
+            "bytes": str(len(raw)),
+            "rows": "5",
+            "sha256": digest,
+            "content_sha256": content_sha256,
+        },
+    }
+    mod.write_archive_receipt(
+        s3, "b", key,
+        data_bytes=len(raw),
+        rows=5,
+        sha256=digest,
+        content_sha256=content_sha256,
+    )
+    assert mod._is_verified_existing_archive(s3, "b", key, expected_rows=5) is False
+    assert mod._is_verified_existing_archive(
+        s3, "b", key, expected_rows=5, expected_content_sha256=content_sha256,
+    ) is True
 
 
 def test_runners_wire_include_inflight_shutdown_and_safe_sync_counter():
