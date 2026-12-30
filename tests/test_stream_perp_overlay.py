@@ -599,3 +599,69 @@ def test_missing_final_bar_and_funding_error_on_incremental_triggers_same_call_c
     cold_1h, _, cold_state_1h = _make_exchange_http(klines_1h, funding_1h, bar_seconds=3600)
     cold_state_1h["now_close_sec"] = t2_1h
     _assert_1h_parity(healed_1h, asyncio.run(fetch_1h_perp_signals(cache_1h, t2_1h, symbols=MAJORS, http_get_json=cold_1h, history_cache=PerpHistoryCache())))
+
+
+def test_precached_final_bar_omitted_by_rest_escalates_and_matches_cold_15m_and_1h(tmp_path: Path) -> None:
+    cache_15 = _setup_15m_bundles(tmp_path)
+    cache_1h = _setup_1h_bundles(tmp_path)
+    start_open = 1_700_006_400
+
+    # --- 15m: seed T -> T+1 -> T+2 (normal forward uses limit=4), then replay T with REST omitting T's final bar ---
+    klines_15, funding_15 = _build_full_series(MAJORS, start_open_sec=start_open, bar_seconds=900, n_bars=180, seed=131)
+    http_15, calls_15, state_15 = _make_exchange_http(klines_15, funding_15, bar_seconds=900, include_inflight=False)
+    hc_15 = PerpHistoryCache()
+    t0_15 = start_open + 130 * 900
+    for step in (0, 1, 2):
+        t_cur = t0_15 + step * 900
+        state_15["now_close_sec"] = t_cur
+        assert asyncio.run(fetch_15m_perp_overlay(cache_15, _spot_bars_from_klines(klines_15, t_cur), t_cur, http_get_json=http_15, history_cache=hc_15)) is not None
+    assert [c["limit"] for c in calls_15 if c["close_sec"] == t0_15 + 900 and c["path"].endswith("/klines")] == [4, 4, 4]
+    assert [c["limit"] for c in calls_15 if c["close_sec"] == t0_15 + 2 * 900 and c["path"].endswith("/klines")] == [4, 4, 4]
+
+    omit_calls_15: list[tuple[str, int]] = []
+
+    def rest_preceding_t0_15(url: str) -> Any:
+        parsed = urllib.parse.urlsplit(url)
+        qs = urllib.parse.parse_qs(parsed.query)
+        sym, limit = qs["symbol"][0], int(qs["limit"][0])
+        omit_calls_15.append((parsed.path, limit))
+        if parsed.path.endswith("/klines"):
+            # Only bars strictly preceding t0_15 - 900 (omits last_open_sec!)
+            return [r for r in klines_15[sym] if int(r[0]) < (t0_15 - 900) * 1000][-limit:]
+        return [r for r in funding_15[sym] if int(r["fundingTime"]) <= t0_15 * 1000][-limit:]
+
+    spot_t0 = _spot_bars_from_klines(klines_15, t0_15)
+    warm_15 = asyncio.run(fetch_15m_perp_overlay(cache_15, spot_t0, t0_15, http_get_json=rest_preceding_t0_15, retries=1, retry_delay_sec=0.005, history_cache=hc_15))
+    assert [lim for path, lim in omit_calls_15 if path.endswith("/klines")].count(120) == 3
+    assert [lim for path, lim in omit_calls_15 if path.endswith("/fundingRate")].count(16) == 3
+    cold_15 = asyncio.run(fetch_15m_perp_overlay(cache_15, spot_t0, t0_15, http_get_json=rest_preceding_t0_15, retries=0, history_cache=PerpHistoryCache()))
+    assert warm_15 is None and cold_15 is None
+
+    # --- 1h: seed T -> T+1 -> T+2 (normal forward uses limit=4), then replay T with REST omitting T's final bar ---
+    klines_1h, funding_1h = _build_full_series(MAJORS, start_open_sec=start_open, bar_seconds=3600, n_bars=220, seed=132)
+    http_1h, calls_1h, state_1h = _make_exchange_http(klines_1h, funding_1h, bar_seconds=3600, include_inflight=False)
+    hc_1h = PerpHistoryCache()
+    t0_1h = start_open + 175 * 3600
+    for step in (0, 1, 2):
+        t_cur = t0_1h + step * 3600
+        state_1h["now_close_sec"] = t_cur
+        assert len(asyncio.run(fetch_1h_perp_signals(cache_1h, t_cur, symbols=MAJORS, http_get_json=http_1h, history_cache=hc_1h))) == 3
+    assert [c["limit"] for c in calls_1h if c["close_sec"] == t0_1h + 3600 and c["path"].endswith("/klines")] == [4, 4, 4]
+    assert [c["limit"] for c in calls_1h if c["close_sec"] == t0_1h + 2 * 3600 and c["path"].endswith("/klines")] == [4, 4, 4]
+
+    omit_calls_1h: list[tuple[str, int]] = []
+
+    def rest_preceding_t0_1h(url: str) -> Any:
+        parsed = urllib.parse.urlsplit(url)
+        qs = urllib.parse.parse_qs(parsed.query)
+        sym, limit = qs["symbol"][0], int(qs["limit"][0])
+        omit_calls_1h.append((parsed.path, limit))
+        if parsed.path.endswith("/klines"):
+            return [r for r in klines_1h[sym] if int(r[0]) < (t0_1h - 3600) * 1000][-limit:]
+        return [r for r in funding_1h[sym] if int(r["fundingTime"]) <= t0_1h * 1000][-limit:]
+
+    warm_1h = asyncio.run(fetch_1h_perp_signals(cache_1h, t0_1h, symbols=MAJORS, http_get_json=rest_preceding_t0_1h, retries=1, retry_delay_sec=0.005, history_cache=hc_1h))
+    assert [lim for path, lim in omit_calls_1h if path.endswith("/klines")].count(168) == 3
+    assert [lim for path, lim in omit_calls_1h if path.endswith("/fundingRate")].count(24) == 3
+    cold_1h = asyncio.run(fetch_1h_perp_signals(cache_1h, t0_1h, symbols=MAJORS, http_get_json=rest_preceding_t0_1h, retries=0, history_cache=PerpHistoryCache()))
+    assert warm_1h == [] and cold_1h == []

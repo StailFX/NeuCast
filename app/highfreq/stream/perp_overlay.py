@@ -91,7 +91,7 @@ class PerpHistoryCache:
         bar_sec, full_k, full_f = _CFG[interval]
         with self._lock:
             entry, prev_max_f = self._merge_entry(interval, sym, rows, f_rows)
-            has_final = last_open_sec in entry.klines
+            has_final = any(int(r[0]) == last_open_sec for r in rows)
             if not (k_ok and funding_ok and entry.funding_seeded and has_final):
                 return None, has_final
             target_closed = len(rows) if raw_k_len > _INC_K_LIM else (max(1, full_k - unclosed_k) if (raw_k_len == _INC_K_LIM and unclosed_k < _INC_K_LIM) else 0)
