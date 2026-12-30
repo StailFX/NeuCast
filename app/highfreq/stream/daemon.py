@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import logging
+import math
 import os
 import sqlite3
 import time
@@ -18,7 +19,14 @@ from app.highfreq.stream.execution import ExecutionJournal
 from app.highfreq.stream.metrics import format_stream_metrics, write_prom_atomic
 from app.highfreq.stream.perp_overlay import fetch_1h_perp_signals, fetch_15m_perp_overlay
 from app.highfreq.stream.seed import fetch_oi_radar, seed_bridge
-from app.highfreq.stream.store import DEFAULT_ROOT, load_state, open_db, record_decisions, record_quotes
+from app.highfreq.stream.store import (
+    DEFAULT_ROOT,
+    _check as _check_state,
+    load_state,
+    open_db,
+    record_decisions,
+    record_quotes,
+)
 from app.highfreq.stream.ws_feeds import run_feeds
 
 LOG = logging.getLogger(__name__)
@@ -45,16 +53,50 @@ class StreamingDaemon:
             extra = self.journal.metrics() if self.journal is not None else ""
             write_prom_atomic(self.prom_out, format_stream_metrics(self.state) + extra)
 
-    def _fresh_signals(self, rows: list[dict[str, Any]], decision_ms: int) -> list[dict[str, Any]]:
-        assert self.db is not None
+    def _prepare_fresh_signals(
+        self,
+        rows: list[dict[str, Any]],
+        decision_wall_ms: int,
+        infer_ms: float,
+    ) -> list[dict[str, Any]]:
+        assert self.db is not None and self.state is not None
+        _check_state(self.state)
+        if (
+            isinstance(decision_wall_ms, bool)
+            or isinstance(infer_ms, bool)
+            or not (math.isfinite(decision_wall_ms) and math.isfinite(infer_ms))
+        ):
+            raise ValueError("Decision timing must be finite numbers")
+        tox_cache = dict(self.state.get("tox_15m", {}))
+        for r in rows:
+            if r.get("horizon") == "15m" and {"symbol", "close_sec", "tox"} <= r.keys():
+                key = f"{r['symbol']}:{int(r['close_sec'])}"
+                tox_cache.pop(key, None)
+                tox_cache[key] = bool(r["tox"])
+        while len(tox_cache) > 64:
+            tox_cache.pop(next(iter(tox_cache)))
+        patched = [
+            dict(r, tox=bool(tox_cache.get(f"{r['symbol']}:{int(r['close_sec'])}", False)))
+            if r.get("horizon") == "1h" and {"symbol", "close_sec"} <= r.keys()
+            else dict(r)
+            for r in rows
+        ]
         decision_sec = max(
-            int(decision_ms // 1000),
-            max((int(r["close_sec"]) for r in rows if "close_sec" in r), default=0),
+            int(decision_wall_ms // 1000),
+            max((int(r["close_sec"]) for r in rows), default=0),
         )
-        candidates = forward_runner.decisions(rows, [], decision_sec)
+        candidates = forward_runner.decisions(patched, [], decision_sec)
+        for s in candidates:
+            if s["horizon"] == "1h":
+                s["tox"] = bool(tox_cache.get(f"{s['symbol']}:{int(s['close_sec'])}", False))
+        decision_ms = decision_wall_ms if type(decision_wall_ms) is int else round(float(decision_wall_ms), 3)
+        infer_val = max(0.0, round(float(infer_ms), 3))
         fresh: list[dict[str, Any]] = []
         seen: set[tuple[str, str, int]] = set()
         for signal in candidates:
+            # Mirror store.record_decisions: every accepted candidate (including duplicates)
+            # must serialize cleanly before any sim_target is dispatched.
+            forward_runner.encode(dict(signal, decision_ms=decision_ms, infer_ms=infer_val))
             key = (signal["symbol"], signal["horizon"], int(signal["close_sec"]))
             if key in seen:
                 continue
@@ -91,17 +133,26 @@ class StreamingDaemon:
             if not rows:
                 return
             async with self._state_lock:
+                if self.stop.is_set():
+                    return
                 decision_ms = int(time.time() * 1000)
                 infer_ms = (time.perf_counter_ns() - started) / 1_000_000.0
+                dispatched_any = False
                 if self.journal is not None and self.bridge is not None:
-                    fresh = self._fresh_signals(rows, decision_ms)
+                    fresh = self._prepare_fresh_signals(rows, decision_ms, infer_ms)
                     for target in self.journal.targets(fresh, decision_ms):
+                        dispatched_any = True
                         try:
                             await asyncio.wait_for(self.bridge.send(target), timeout=1)
-                        except Exception:
+                        except BaseException:
                             self.stop.set()  # No replay of uncertain in-flight targets.
                             raise
-                record_decisions(self.db, self.state, rows, [], decision_wall_ms=decision_ms, infer_ms=infer_ms)
+                try:
+                    record_decisions(self.db, self.state, rows, [], decision_wall_ms=decision_ms, infer_ms=infer_ms)
+                except BaseException:
+                    if dispatched_any:
+                        self.stop.set()
+                    raise
                 self._metrics()
         except asyncio.CancelledError:
             raise
@@ -115,15 +166,22 @@ class StreamingDaemon:
 
     async def _on_message(self, message: dict[str, Any]) -> None:
         if message.get("type") == "sim_execution" and self.journal is not None:
-            self.journal.record(message, int(time.time() * 1000))
-            self._metrics()
+            observed_ms = int(time.time() * 1000)
+            async with self._state_lock:
+                if self.stop.is_set():
+                    return
+                self.journal.record(message, observed_ms)
+                self._metrics()
             return
         if message.get("type") == "bar_closed":
-            self._schedule_bar(message)
+            if not self.stop.is_set():
+                self._schedule_bar(message)
             return
         if message.get("type") != "usdm_quote" or self.db is None or self.state is None:
             return
         async with self._state_lock:
+            if self.stop.is_set():
+                return
             record_quotes(self.db, self.state, [message], now_sec=int(message["ts_sec"]), flush_snapshot=True)
             self._metrics()
 

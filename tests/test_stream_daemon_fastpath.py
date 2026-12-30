@@ -1,6 +1,7 @@
 """Tests for StreamingDaemon compact_bars handshake and pre-WAL sim_target fast path."""
 
 import asyncio
+import sqlite3
 import sys
 import time
 from unittest.mock import AsyncMock
@@ -178,6 +179,176 @@ def test_bridge_send_timeout_halts_stop_without_persisting_signal(tmp_path, monk
         assert d.stop.is_set() is True
         assert d.db.execute("SELECT COUNT(*) FROM signals").fetchone()[0] == 0
         assert (tmp_path / "sim_execution.jsonl").read_text() == ""
+    finally:
+        d.journal.close()
+        d.db.close()
+
+
+def _make_filled_exec(target: dict, *, fill_price: float = 50_000.0) -> dict:
+    decision_ms = target["decision_ms"]
+    new_units = 0.02
+    return {
+        "type": "sim_execution",
+        "status": "filled",
+        "symbol": target["symbol"],
+        "horizon": target["horizon"],
+        "close_sec": target["close_sec"],
+        "decision_ms": decision_ms,
+        "weight": target["weight"],
+        "old_units": target["old_units"],
+        "event_ms": decision_ms + 5,
+        "recv_ms": decision_ms + 10,
+        "update_id": 1001,
+        "new_units": new_units,
+        "delta_units": new_units - target["old_units"],
+        "turnover_usd": abs(new_units - target["old_units"]) * fill_price,
+        "fill_price": fill_price,
+    }
+
+
+def test_multi_target_partial_send_failure_discards_concurrent_sim_execution(tmp_path, monkeypatch):
+    d = daemon.StreamingDaemon("unused", root=tmp_path, sim_execution=True)
+    d.db = open_db(tmp_path / "stream.sqlite3")
+    d.state = load_state(d.db)
+    d.journal = daemon.ExecutionJournal(tmp_path)
+
+    close = int(time.time()) // 60 * 60
+    clock_ms = close * 1000 + 125
+    monkeypatch.setattr(daemon.time, "time", lambda: clock_ms / 1000)
+
+    btc = _make_signal(close, symbol="BTCUSDT", weight=0.1)
+    eth = _make_signal(close, symbol="ETHUSDT", weight=0.1)
+    d.cache.evaluate_hft_bar_close = lambda *a, **k: [btc, eth]
+
+    exec_tasks: list[asyncio.Task[None]] = []
+
+    async def partial_send(payload):
+        nonlocal clock_ms
+        if payload["symbol"] == "BTCUSDT":
+            clock_ms += 20
+            fill_msg = _make_filled_exec(payload)
+            exec_tasks.append(asyncio.create_task(d._on_message(fill_msg)))
+            await asyncio.sleep(0)  # Let _on_message attempt to process fill concurrently.
+            return
+        raise asyncio.TimeoutError("ETH send timed out")
+
+    d.bridge = AsyncMock()
+    d.bridge.send.side_effect = partial_send
+
+    async def run():
+        await d._on_bar({"horizon": "1m", "close_sec": close})
+        assert len(exec_tasks) == 1
+        await asyncio.gather(*exec_tasks)
+
+    try:
+        asyncio.run(run())
+        assert d.stop.is_set() is True
+        assert d.db.execute("SELECT COUNT(*) FROM signals").fetchone()[0] == 0
+        assert (tmp_path / "sim_execution.jsonl").read_bytes() == b""
+    finally:
+        d.journal.close()
+        d.db.close()
+
+
+def test_concurrent_on_bar_queued_on_lock_aborts_after_first_fails(tmp_path, monkeypatch):
+    d = daemon.StreamingDaemon("unused", root=tmp_path, sim_execution=True)
+    d.db = open_db(tmp_path / "stream.sqlite3")
+    d.state = load_state(d.db)
+    d.journal = daemon.ExecutionJournal(tmp_path)
+
+    close = int(time.time()) // 60 * 60
+    monkeypatch.setattr(daemon.time, "time", lambda: close + 0.125)
+
+    def evaluate(event, *args, **kwargs):
+        return [_make_signal(close, symbol=event["tag_symbol"])]
+
+    d.cache.evaluate_hft_bar_close = evaluate
+
+    gate = asyncio.Event()
+
+    async def slow_fail_send(payload):
+        gate.set()
+        await asyncio.sleep(0.01)
+        raise asyncio.TimeoutError("first bar send timed out")
+
+    d.bridge = AsyncMock()
+    d.bridge.send.side_effect = slow_fail_send
+
+    async def run():
+        t1 = asyncio.create_task(d._on_bar({"horizon": "1m", "close_sec": close, "tag_symbol": "BTCUSDT"}))
+        await gate.wait()
+        t2 = asyncio.create_task(d._on_bar({"horizon": "1m", "close_sec": close, "tag_symbol": "ETHUSDT"}))
+        await asyncio.gather(t1, t2)
+
+    try:
+        asyncio.run(run())
+        assert d.stop.is_set() is True
+        assert d.bridge.send.await_count == 1
+        assert d.db.execute("SELECT COUNT(*) FROM signals").fetchone()[0] == 0
+    finally:
+        d.journal.close()
+        d.db.close()
+
+
+def test_prevalidation_rejects_non_finite_extra_field_on_duplicate_before_dispatch(tmp_path, monkeypatch):
+    d = daemon.StreamingDaemon("unused", root=tmp_path, sim_execution=True)
+    d.db = open_db(tmp_path / "stream.sqlite3")
+    d.state = load_state(d.db)
+    d.journal = daemon.ExecutionJournal(tmp_path)
+    d.bridge = AsyncMock()
+
+    close = int(time.time()) // 60 * 60
+    monkeypatch.setattr(daemon.time, "time", lambda: close + 0.125)
+
+    valid = _make_signal(close, symbol="ETHUSDT", weight=0.1)
+    bad_dup = _make_signal(close, symbol="ETHUSDT", weight=0.1, extra=float("nan"))
+    d.cache.evaluate_hft_bar_close = lambda *a, **k: [valid, bad_dup]
+
+    try:
+        asyncio.run(d._on_bar({"horizon": "1m", "close_sec": close}))
+        assert d.bridge.send.await_count == 0
+        assert d.db.execute("SELECT COUNT(*) FROM signals").fetchone()[0] == 0
+    finally:
+        d.journal.close()
+        d.db.close()
+
+
+def test_record_decisions_sqlite_error_after_dispatch_halts_and_discards_sim_execution(tmp_path, monkeypatch):
+    d = daemon.StreamingDaemon("unused", root=tmp_path, sim_execution=True)
+    d.db = open_db(tmp_path / "stream.sqlite3")
+    d.state = load_state(d.db)
+    d.journal = daemon.ExecutionJournal(tmp_path)
+
+    close = int(time.time()) // 60 * 60
+    clock_ms = close * 1000 + 125
+    monkeypatch.setattr(daemon.time, "time", lambda: clock_ms / 1000)
+
+    d.cache.evaluate_hft_bar_close = lambda *a, **k: [_make_signal(close, symbol="BTCUSDT", weight=0.1)]
+    exec_tasks: list[asyncio.Task[None]] = []
+
+    async def send_and_enqueue_fill(payload):
+        nonlocal clock_ms
+        clock_ms += 20
+        exec_tasks.append(asyncio.create_task(d._on_message(_make_filled_exec(payload))))
+        await asyncio.sleep(0)
+
+    def failing_record(*args, **kwargs):
+        raise sqlite3.OperationalError("disk I/O error")
+
+    d.bridge = AsyncMock()
+    d.bridge.send.side_effect = send_and_enqueue_fill
+    monkeypatch.setattr(daemon, "record_decisions", failing_record)
+
+    async def run():
+        await d._on_bar({"horizon": "1m", "close_sec": close})
+        assert len(exec_tasks) == 1
+        await asyncio.gather(*exec_tasks)
+
+    try:
+        asyncio.run(run())
+        assert d.stop.is_set() is True
+        assert d.db.execute("SELECT COUNT(*) FROM signals").fetchone()[0] == 0
+        assert (tmp_path / "sim_execution.jsonl").read_bytes() == b""
     finally:
         d.journal.close()
         d.db.close()
