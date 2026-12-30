@@ -1,16 +1,22 @@
-"""Tests for ``tools.archive_ofi_1s_to_s3`` — pure helpers only.
-
-Same testing strategy as ``tests/test_archive_l2_to_s3.py``: pin the
-key shape and the eligibility filter so they cannot drift in a
-refactor without us noticing. The IO-heavy ``archive_one`` /
-``main`` paths are exercised by the smoke test on the VPS.
+"""Tests for ``tools.archive_ofi_1s_to_s3`` — pure helpers + verify-before-delete
+two-run archival safety.
 """
 from __future__ import annotations
 
-from datetime import date
+import hashlib
+import io
+import json
+from datetime import date, timedelta
+from unittest.mock import patch
+
+import pandas as pd
+import pytest
 
 from tools.archive_ofi_1s_to_s3 import (
+    ArchiveStats,
+    archive_one,
     days_to_archive,
+    receipt_key_for,
     s3_key_for,
 )
 
@@ -82,18 +88,435 @@ def test_days_to_archive_empty_input_returns_empty():
 
 def test_days_to_archive_default_retention_keeps_recent():
     """Today's data and the past 7 days (inclusive) must NEVER show
-    up as eligible for deletion at retention=7. The eligibility filter
-    is strict ``<`` against ``today - retention_days``: the day
-    EXACTLY at cutoff is kept (=8 days back from today + the day-of
-    counts as day 0). The trainer reads ``--since-hours 72`` (3 days)
-    by default, so the 7-day buffer leaves 4 days of slack —
-    important so a deploy that bumps --since-hours doesn't suddenly
-    see holes."""
-    from datetime import timedelta
+    up as eligible for deletion at retention=7."""
     today = date(2026, 4, 27)
-    # 9 days: today through today-8, inclusive. Only today-8 is older
-    # than the strict ``< today - 7`` cutoff.
     days = [today - timedelta(days=i) for i in range(9)]
     out = days_to_archive(days, today_utc=today, retention_days=7)
     assert len(out) == 1
     assert out[0] == today - timedelta(days=8)
+
+
+# ───── stateful doubles & verify-before-delete tests ─────
+
+
+class _FakeS3:
+    def __init__(self) -> None:
+        self.objects: dict[str, dict] = {}
+        self.corrupt_put_bytes: int | None = None
+        self.corrupt_put_once: bool = False
+        self.flip_put_byte: bool = False
+        self.flip_put_once: bool = False
+        self.fail_put: bool = False
+        self.fail_delete: bool = False
+        self.fail_receipt_put: bool = False
+        self.head_calls: list[str] = []
+        self.get_calls: list[str] = []
+        self.put_calls: list[str] = []
+        self.delete_calls: list[str] = []
+
+    def head_object(self, Bucket: str, Key: str) -> dict:
+        self.head_calls.append(Key)
+        if Key not in self.objects:
+            raise Exception("404 NoSuchKey")
+        obj = self.objects[Key]
+        return {
+            "ContentLength": len(obj["body"]),
+            "Metadata": dict(obj["metadata"]),
+        }
+
+    def get_object(self, Bucket: str, Key: str) -> dict:
+        self.get_calls.append(Key)
+        if Key not in self.objects:
+            raise Exception("404 NoSuchKey")
+        obj = self.objects[Key]
+        return {
+            "Body": io.BytesIO(obj["body"]),
+            "ContentLength": len(obj["body"]),
+            "Metadata": dict(obj["metadata"]),
+        }
+
+    def put_object(self, Bucket: str, Key: str, Body: bytes, **kwargs) -> dict:
+        self.put_calls.append(Key)
+        if Key.endswith(".verified.json"):
+            if self.fail_receipt_put:
+                raise RuntimeError("receipt PUT failed")
+            self.objects[Key] = {
+                "body": bytes(Body),
+                "metadata": dict(kwargs.get("Metadata") or {}),
+            }
+            return {}
+        if self.fail_put:
+            raise RuntimeError("S3 PUT failed")
+        body = bytes(Body)
+        if self.corrupt_put_bytes is not None:
+            body = body[: self.corrupt_put_bytes]
+            if self.corrupt_put_once:
+                self.corrupt_put_bytes = None
+        elif self.flip_put_byte and len(body) > 0:
+            mutated = bytearray(body)
+            mutated[len(mutated) // 2] ^= 0xFF
+            body = bytes(mutated)
+            if self.flip_put_once:
+                self.flip_put_byte = False
+        self.objects[Key] = {
+            "body": body,
+            "metadata": dict(kwargs.get("Metadata") or {}),
+        }
+        return {}
+
+    def delete_object(self, Bucket: str, Key: str) -> dict:
+        self.delete_calls.append(Key)
+        if self.fail_delete:
+            raise RuntimeError("S3 delete denied")
+        self.objects.pop(Key, None)
+        return {}
+
+
+class _FakePgConn:
+    def __init__(self, initial_rows: int = 100, *, fail_delete: bool = False) -> None:
+        self.rows_remaining = initial_rows
+        self.fail_delete = fail_delete
+        self.delete_calls = 0
+        self.commits = 0
+        self.rollbacks = 0
+        self._pending_delete = 0
+
+    def cursor(self):
+        conn = self
+
+        class _Cur:
+            def __init__(self) -> None:
+                self.rowcount = 0
+                self._result = None
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+            def execute(self, sql: str, params=None) -> None:
+                sql_norm = sql.strip().upper()
+                if sql_norm.startswith("SELECT COUNT(*)"):
+                    self._result = (conn.rows_remaining,)
+                elif sql_norm.startswith("DELETE"):
+                    conn.delete_calls += 1
+                    if conn.fail_delete:
+                        raise RuntimeError("PG delete failure")
+                    conn._pending_delete = conn.rows_remaining
+                    self.rowcount = conn.rows_remaining
+                else:
+                    raise AssertionError(f"Unexpected SQL: {sql}")
+
+            def fetchone(self):
+                return self._result
+
+        return _Cur()
+
+    def commit(self) -> None:
+        self.commits += 1
+        self.rows_remaining -= self._pending_delete
+        self._pending_delete = 0
+
+    def rollback(self) -> None:
+        self.rollbacks += 1
+        self._pending_delete = 0
+
+
+def _ofi_df(n_rows: int) -> pd.DataFrame:
+    return pd.DataFrame({
+        "ts": pd.date_range("2026-04-19", periods=n_rows, freq="s", tz="UTC"),
+        "symbol": ["BTCUSDT"] * n_rows,
+        "ofi": [0.5] * n_rows,
+        "microprice": [100.25] * n_rows,
+        "depth_imb": [0.1] * n_rows,
+        "spread_bps": [0.8] * n_rows,
+        "trade_imb": [0.01] * n_rows,
+        "vpin": [0.0] * n_rows,
+        "n_updates": [5] * n_rows,
+        "local_recv_ms": [2] * n_rows,
+    })
+
+
+def _seed_verified_s3(s3: _FakeS3, key: str, *, body: bytes = b"PAR1valid_ofi_parquet", rows: int = 100) -> str:
+    sha = hashlib.sha256(body).hexdigest()
+    s3.objects[key] = {
+        "body": body,
+        "metadata": {
+            "bytes": str(len(body)),
+            "rows": str(rows),
+            "sha256": sha,
+        },
+    }
+    receipt_payload = {
+        "key": key,
+        "data_bytes": len(body),
+        "rows": rows,
+        "sha256": sha,
+        "verified_at": "2026-04-20T00:00:00+00:00",
+    }
+    s3.objects[receipt_key_for(key)] = {
+        "body": json.dumps(receipt_payload, sort_keys=True).encode("utf-8"),
+        "metadata": {
+            "data_bytes": str(len(body)),
+            "rows": str(rows),
+            "sha256": sha,
+        },
+    }
+    return sha
+
+
+def test_archive_one_uploads_verifies_sha256_writes_receipt_then_deletes():
+    """OFI upload must verify remote bytes via get_object SHA-256 + byte length,
+    write a receipt containing exact rows/data_bytes/sha256, and ONLY THEN delete PG."""
+    day = date(2026, 4, 19)
+    key = s3_key_for("BTCUSDT", day)
+    s3 = _FakeS3()
+    conn = _FakePgConn(initial_rows=35)
+    df = _ofi_df(35)
+
+    with patch("tools.archive_ofi_1s_to_s3.fetch_day_dataframe", return_value=df):
+        stats = ArchiveStats()
+        archive_one(
+            conn, s3, bucket="b", symbol="BTCUSDT",
+            day=day, dry_run=False, stats=stats,
+        )
+
+    assert stats.days_uploaded == 1
+    assert stats.rows_uploaded == 35
+    assert stats.bytes_uploaded == len(s3.objects[key]["body"])
+    assert stats.days_deleted == 1
+    assert stats.rows_deleted == 35
+    assert stats.days_failed == 0
+    assert conn.rows_remaining == 0
+    assert key in s3.get_calls
+    receipt = json.loads(s3.objects[receipt_key_for(key)]["body"].decode("utf-8"))
+    assert receipt["key"] == key
+    assert receipt["rows"] == 35
+    assert receipt["data_bytes"] == len(s3.objects[key]["body"])
+    assert receipt["sha256"] == hashlib.sha256(s3.objects[key]["body"]).hexdigest()
+    assert receipt["verified_at"]
+
+
+def test_archive_one_same_length_bitflip_caught_by_sha256_skips_delete():
+    """Same-length byte corruption on S3 must be detected by get_object SHA-256,
+    trigger cleanup, omit receipt, and keep Postgres intact."""
+    day = date(2026, 4, 19)
+    key = s3_key_for("BTCUSDT", day)
+    s3 = _FakeS3()
+    s3.flip_put_byte = True
+    conn = _FakePgConn(initial_rows=18)
+    df = _ofi_df(18)
+
+    with patch("tools.archive_ofi_1s_to_s3.fetch_day_dataframe", return_value=df):
+        stats = ArchiveStats()
+        archive_one(
+            conn, s3, bucket="b", symbol="BTCUSDT",
+            day=day, dry_run=False, stats=stats,
+        )
+
+    assert key in s3.get_calls
+    assert stats.days_uploaded == 0
+    assert stats.days_deleted == 0
+    assert stats.days_failed == 1
+    assert stats.failed_days == [("BTCUSDT", day)]
+    assert conn.delete_calls == 0
+    assert conn.rows_remaining == 18
+    assert key not in s3.objects
+    assert receipt_key_for(key) not in s3.objects
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "missing_receipt",
+        "malformed_json",
+        "missing_sha256",
+        "short_sha256",
+        "nonhex_sha256",
+        "bytes_mismatch",
+        "rows_less_than_db",
+        "rows_greater_than_db",
+        "wrong_key_in_receipt",
+        "corrupt_body_without_data_meta_sha256",
+    ],
+)
+def test_refuses_blind_delete_when_receipt_missing_or_mismatched(case: str):
+    """Existing S3 object without a matching verified receipt must NEVER delete
+    from Postgres; it must re-upload + verify first (or abort with 0 deletes)."""
+    day = date(2026, 4, 19)
+    key = s3_key_for("BTCUSDT", day)
+    rkey = receipt_key_for(key)
+    body = b"PAR1stale_ofi_bytes"
+    valid_sha = hashlib.sha256(body).hexdigest()
+
+    s3 = _FakeS3()
+    s3.objects[key] = {
+        "body": body,
+        "metadata": {"bytes": str(len(body)), "rows": "20", "sha256": valid_sha},
+    }
+    base_receipt = {
+        "key": key,
+        "data_bytes": len(body),
+        "rows": 20,
+        "sha256": valid_sha,
+        "verified_at": "2026-04-20T00:00:00+00:00",
+    }
+
+    if case == "missing_receipt":
+        pass
+    elif case == "malformed_json":
+        s3.objects[rkey] = {"body": b"not-json", "metadata": {"data_bytes": str(len(body)), "sha256": valid_sha}}
+    elif case == "missing_sha256":
+        s3.objects[key]["metadata"].pop("sha256", None)
+        bad = dict(base_receipt)
+        bad.pop("sha256")
+        s3.objects[rkey] = {"body": json.dumps(bad).encode(), "metadata": {"data_bytes": str(len(body)), "rows": "20"}}
+    elif case == "short_sha256":
+        s3.objects[key]["metadata"]["sha256"] = "deadbeef"
+        bad = dict(base_receipt, sha256="deadbeef")
+        s3.objects[rkey] = {"body": json.dumps(bad).encode(), "metadata": {"data_bytes": str(len(body)), "rows": "20", "sha256": "deadbeef"}}
+    elif case == "nonhex_sha256":
+        bad_sha = "g" * 64
+        s3.objects[key]["metadata"]["sha256"] = bad_sha
+        bad = dict(base_receipt, sha256=bad_sha)
+        s3.objects[rkey] = {"body": json.dumps(bad).encode(), "metadata": {"data_bytes": str(len(body)), "rows": "20", "sha256": bad_sha}}
+    elif case == "bytes_mismatch":
+        bad = dict(base_receipt, data_bytes=len(body) + 5)
+        s3.objects[rkey] = {"body": json.dumps(bad).encode(), "metadata": {"data_bytes": str(len(body) + 5), "sha256": valid_sha}}
+    elif case == "rows_less_than_db":
+        bad = dict(base_receipt, rows=12)
+        s3.objects[rkey] = {"body": json.dumps(bad).encode(), "metadata": {"data_bytes": str(len(body)), "rows": "12", "sha256": valid_sha}}
+    elif case == "rows_greater_than_db":
+        bad = dict(base_receipt, rows=28)
+        s3.objects[rkey] = {"body": json.dumps(bad).encode(), "metadata": {"data_bytes": str(len(body)), "rows": "28", "sha256": valid_sha}}
+    elif case == "wrong_key_in_receipt":
+        bad = dict(base_receipt, key="highfreq_ofi_1s/btcusdt/2026-04-18.parquet")
+        s3.objects[rkey] = {"body": json.dumps(bad).encode(), "metadata": {"data_bytes": str(len(body)), "sha256": valid_sha}}
+    elif case == "corrupt_body_without_data_meta_sha256":
+        corrupted = b"X" * len(body)
+        s3.objects[key] = {"body": corrupted, "metadata": {}}
+        s3.objects[rkey] = {"body": json.dumps(base_receipt).encode(), "metadata": {"data_bytes": str(len(body)), "rows": "20", "sha256": valid_sha}}
+
+    # If S3 re-upload fails, 0 DB rows deleted.
+    s3.fail_put = True
+    conn = _FakePgConn(initial_rows=20)
+    df = _ofi_df(20)
+    stats = ArchiveStats()
+    with patch("tools.archive_ofi_1s_to_s3.fetch_day_dataframe", return_value=df):
+        archive_one(
+            conn, s3, bucket="b", symbol="BTCUSDT",
+            day=day, dry_run=False, stats=stats,
+        )
+    assert stats.days_already_archived == 0
+    assert stats.days_deleted == 0
+    assert stats.days_failed == 1
+    assert conn.delete_calls == 0
+    assert conn.rows_remaining == 20
+
+    # Once S3 is healthy, re-uploads, verifies SHA-256, writes receipt, then deletes.
+    s3.fail_put = False
+    stats2 = ArchiveStats()
+    with patch("tools.archive_ofi_1s_to_s3.fetch_day_dataframe", return_value=df):
+        archive_one(
+            conn, s3, bucket="b", symbol="BTCUSDT",
+            day=day, dry_run=False, stats=stats2,
+        )
+    assert stats2.days_already_archived == 0
+    assert stats2.days_uploaded == 1
+    assert stats2.days_deleted == 1
+    assert stats2.days_failed == 0
+    assert conn.rows_remaining == 0
+
+
+def test_two_run_corrupt_upload_stranded_recovers_on_run2():
+    """Run 1 suffers truncated upload + cleanup failure (bad object stranded in S3,
+    0 DB rows deleted). Run 2 recovers by re-uploading, verifying SHA-256,
+    writing receipt, and ONLY THEN deleting DB rows."""
+    day = date(2026, 4, 19)
+    key = s3_key_for("BTCUSDT", day)
+    s3 = _FakeS3()
+    s3.corrupt_put_bytes = 40
+    s3.corrupt_put_once = True
+    s3.fail_delete = True
+    conn = _FakePgConn(initial_rows=22)
+    df = _ofi_df(22)
+
+    stats1 = ArchiveStats()
+    with patch("tools.archive_ofi_1s_to_s3.fetch_day_dataframe", return_value=df):
+        archive_one(
+            conn, s3, bucket="b", symbol="BTCUSDT",
+            day=day, dry_run=False, stats=stats1,
+        )
+    assert stats1.days_failed == 1
+    assert stats1.days_deleted == 0
+    assert conn.rows_remaining == 22
+    assert key in s3.objects and len(s3.objects[key]["body"]) == 40
+    assert receipt_key_for(key) not in s3.objects
+
+    s3.fail_delete = False
+    stats2 = ArchiveStats()
+    with patch("tools.archive_ofi_1s_to_s3.fetch_day_dataframe", return_value=df):
+        archive_one(
+            conn, s3, bucket="b", symbol="BTCUSDT",
+            day=day, dry_run=False, stats=stats2,
+        )
+    assert stats2.days_failed == 0
+    assert stats2.days_already_archived == 0
+    assert stats2.days_uploaded == 1
+    assert stats2.days_deleted == 1
+    assert conn.rows_remaining == 0
+    receipt = json.loads(s3.objects[receipt_key_for(key)]["body"].decode("utf-8"))
+    assert receipt["rows"] == 22
+    assert receipt["data_bytes"] == len(s3.objects[key]["body"])
+    assert receipt["sha256"] == hashlib.sha256(s3.objects[key]["body"]).hexdigest()
+
+
+def test_two_run_corrupt_upload_s3_stays_broken_preserves_db_rows():
+    """If S3 keeps corrupting bytes across Run 1 and Run 2, 0 DB rows are deleted."""
+    day = date(2026, 4, 19)
+    key = s3_key_for("BTCUSDT", day)
+    s3 = _FakeS3()
+    s3.flip_put_byte = True
+    s3.fail_delete = True
+    conn = _FakePgConn(initial_rows=24)
+    df = _ofi_df(24)
+
+    for _ in range(2):
+        stats = ArchiveStats()
+        with patch("tools.archive_ofi_1s_to_s3.fetch_day_dataframe", return_value=df):
+            archive_one(
+                conn, s3, bucket="b", symbol="BTCUSDT",
+                day=day, dry_run=False, stats=stats,
+            )
+        assert stats.days_failed == 1
+        assert stats.days_deleted == 0
+        assert conn.delete_calls == 0
+        assert conn.rows_remaining == 24
+        assert receipt_key_for(key) not in s3.objects
+
+
+def test_post_prune_expected_rows_zero_is_idempotent_noop():
+    """When Postgres already has 0 rows and S3 holds a verified archive + receipt,
+    report already-archived no-op without overwriting S3 with an empty file."""
+    day = date(2026, 4, 19)
+    key = s3_key_for("BTCUSDT", day)
+    s3 = _FakeS3()
+    original_body = b"PAR1original_ofi_archive"
+    _seed_verified_s3(s3, key, body=original_body, rows=55)
+    conn = _FakePgConn(initial_rows=0)
+    stats = ArchiveStats()
+
+    archive_one(
+        conn, s3, bucket="b", symbol="BTCUSDT",
+        day=day, dry_run=False, stats=stats,
+    )
+
+    assert s3.put_calls == []
+    assert s3.objects[key]["body"] == original_body
+    assert conn.delete_calls == 0
+    assert conn.commits == 0
+    assert stats.days_already_archived == 1
+    assert stats.days_uploaded == 0
+    assert stats.days_deleted == 0
+    assert stats.days_failed == 0
