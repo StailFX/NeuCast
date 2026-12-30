@@ -139,6 +139,7 @@ class FuturesAggregator:
         flush_batch_size: int = 5,
         max_pending_rows: int = 3600,
         max_snapshot_gap_ms: int | None = 5_000,
+        mark_ttl_ms: int = 65_000,
     ) -> None:
         if isinstance(depth_levels, bool) or not isinstance(depth_levels, int) or depth_levels < 1:
             raise ValueError(f"depth_levels must be a positive integer, got {depth_levels!r}")
@@ -172,6 +173,14 @@ class FuturesAggregator:
                 "max_snapshot_gap_ms must be a positive integer or None, "
                 f"got {max_snapshot_gap_ms!r}"
             )
+        if (
+            isinstance(mark_ttl_ms, bool)
+            or not isinstance(mark_ttl_ms, int)
+            or mark_ttl_ms <= 0
+        ):
+            raise ValueError(
+                f"mark_ttl_ms must be a positive integer, got {mark_ttl_ms!r}"
+            )
 
         self.database_url = database_url
         self.symbols = [s.upper() for s in symbols]
@@ -179,6 +188,8 @@ class FuturesAggregator:
         self.flush_batch_size = flush_batch_size
         self.max_pending_rows = max_pending_rows
         self.max_snapshot_gap_ms = max_snapshot_gap_ms
+        self._mark_ttl_ms = mark_ttl_ms
+        self.mark_ttl_ms = mark_ttl_ms
         # State.
         self._pool: asyncpg.Pool | None = None
         self._prev_snap: dict[str, L2Snapshot | None] = {
@@ -187,10 +198,10 @@ class FuturesAggregator:
         self._buckets: dict[tuple[str, int], _SecondBucket] = {}
         self._jitter: dict[tuple[str, int], tuple[int, int]] = {}
         self._last_emitted_second_ms: dict[str, int] = {}
-        # Latest mark-price snapshot per symbol — stateful (not bucketed).
-        # Funding rate changes slowly (bps/minute, not bps/second) so
-        # sampling latest at row-emission time is fine.
+        # Latest mark-price snapshot per symbol — stateful (not bucketed),
+        # guarded by ``_mark_ttl_ms`` and post-settlement rollover checks.
         self._latest_mark: dict[str, MarkPriceUpdate] = {}
+        self._latest_mark_ts_ms: dict[str, int] = {}
         self._pending_writes: deque[AggregatedRow] = deque()
         self._lock = asyncio.Lock()
         # Counters surfaced to Prometheus / health endpoints.
@@ -198,6 +209,7 @@ class FuturesAggregator:
         self.rows_written = 0
         self.rows_per_symbol: dict[str, int] = {s: 0 for s in self.symbols}
         self.mark_frames_seen = 0
+        self.stale_marks_expired = 0
         self.flush_failures = 0
         self.rows_dropped_overflow = 0
         self.late_events_dropped = 0
@@ -284,14 +296,15 @@ class FuturesAggregator:
         bucket.add_trade(t)
 
     async def on_mark_price(self, mp: MarkPriceUpdate) -> None:
-        """Update the latest-mark cache for ``mp.symbol``.
+        """Update the latest-mark cache and freshness timestamp for ``mp.symbol``.
 
         We don't bucket these — the row write samples the latest
-        value at emit time. Funding rate changes ~bps/minute so a
-        100ms-1s lag between a depth bar's second and the most
-        recent mark is operationally invisible.
+        value at emit time, bounded by ``_mark_ttl_ms`` and the 8h
+        funding settlement boundary guard.
         """
+        mark_ts_ms = mp.event_time_ms if mp.event_time_ms > 0 else mp.local_recv_ms
         self._latest_mark[mp.symbol] = mp
+        self._latest_mark_ts_ms[mp.symbol] = mark_ts_ms
         self.mark_frames_seen += 1
 
     # ──────────────────────────────────────────────────────────────────
@@ -397,13 +410,35 @@ class FuturesAggregator:
         # VPIN deferred to Phase B (same as spot).
         vpin = 0.0
 
-        # Stamp the latest mark-price observation (carry-forward).
-        # ``None`` means we haven't seen any mark frame for this symbol
-        # yet — Postgres stores NULL.
+        # Stamp the latest mark-price observation with explicit freshness TTL
+        # and 8-hour funding settlement boundary guard. ``None`` → Postgres NULL.
         mp = self._latest_mark.get(bucket.symbol)
-        mark_price = mp.mark_price if mp is not None else None
-        funding_rate = mp.funding_rate if mp is not None else None
-        next_funding_ms = mp.next_funding_ms if mp is not None else None
+        mark_price: float | None = None
+        funding_rate: float | None = None
+        next_funding_ms: int | None = None
+
+        if mp is not None:
+            latest_mark_ts_ms = self._latest_mark_ts_ms.get(bucket.symbol)
+            if latest_mark_ts_ms is None:
+                latest_mark_ts_ms = (
+                    mp.event_time_ms if mp.event_time_ms > 0 else mp.local_recv_ms
+                )
+            if (
+                bucket.second_ms > latest_mark_ts_ms
+                and (bucket.second_ms - latest_mark_ts_ms) > self._mark_ttl_ms
+            ):
+                self.stale_marks_expired += 1
+            else:
+                mark_price = mp.mark_price
+                if (
+                    mp.next_funding_ms is not None
+                    and 0 < mp.next_funding_ms <= bucket.second_ms
+                ):
+                    funding_rate = None
+                    next_funding_ms = None
+                else:
+                    funding_rate = mp.funding_rate
+                    next_funding_ms = mp.next_funding_ms
 
         return AggregatedRow(
             second_ms=bucket.second_ms,
