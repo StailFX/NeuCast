@@ -9,16 +9,17 @@ import os
 import sqlite3
 import time
 import time as _clock
+from copy import deepcopy
 from datetime import datetime, timezone
 from pathlib import Path
 
 import asyncpg
 
 from app.highfreq import multi_horizon_arena as arena
-from app.highfreq.forward_hft import SYMBOLS, step_hft
+from app.highfreq.forward_hft import HORIZONS, SLIP_BPS, SYMBOLS, _advance, _update_equity, step_hft
 from app.highfreq.sniper_v2 import step_sniper
 from app.highfreq.latency_trace import LatencyTrace
-from app.highfreq.rust_shadow import run_shadow
+from app.highfreq.rust_shadow import MAX_ROWS, run_shadow
 
 LOG = logging.getLogger(__name__)
 SCHEMA = 'neucast.forward.v2'
@@ -175,30 +176,85 @@ def advance(db, state, ticks, signals, now):
     return events
 
 
+_BALANCES = ("gross_pnl_usd", "funding_usd", "spread_usd", "slippage_usd", "fees_usd", "n_blocked")
+_VARIANTS = ("books", "gated")
+
+
 def _seed_quotes(state):
-    return [
-        dict(symbol=sym, horizon=hz, ts_sec=0, microprice=1.0,
-             spread_bps=0.0, weight=weight, seed=True)
-        for hz, book in sorted(state.get("hft", {}).get("books", {}).items())
-        for sym, weight in sorted(book.get("positions", {}).items())
-        if weight
-    ]
+    hft = state.get("hft", {})
+    pairs = {(s["horizon"], sym) for sym, queue in hft.get("pending", {}).items() for s in queue}
+    for variant in _VARIANTS:
+        for hz, book in hft.get(variant, {}).items():
+            pairs.update((hz, sym) for sym in book.get("positions", {}))
+    seeds = []
+    for hz, sym in sorted(pairs):
+        last = hft.get("quotes", {}).get(sym, {})
+        for variant in _VARIANTS:  # books first, including flat positions, for legacy engines
+            book = hft.get(variant, {}).get(hz, {})
+            seeds.append(dict(
+                symbol=sym, horizon=hz, variant=variant, ts_sec=0, seed=True,
+                microprice=last.get("mid", 1.0), spread_bps=0.0,
+                due_ms=last.get("due_ms"), rate=last.get("rate"),
+                weight=book.get("positions", {}).get(sym, 0.0), units=book.get("units", {}).get(sym),
+                **{k: deepcopy(book[k]) for k in _BALANCES if k in book},
+            ))
+    return seeds
 
 
-def _record_shadow(state, seed_quotes, python_events):
-    source = [e for e in python_events if e.get("event") == "HFT_FILL" and e.get("variant") == "books"]
-    shadow_quotes = seed_quotes + [
-        dict(symbol=e["symbol"], horizon=e["horizon"], ts_sec=e["fill_sec"],
-             microprice=e["fill_price"], spread_bps=e["spread_bps"], weight=e["new_weight"])
-        for e in source
-    ]
-    expected = [
-        dict(symbol=e["symbol"], horizon=e["horizon"], ts_sec=e["fill_sec"],
-             old_weight=e["old_weight"], new_weight=e["new_weight"],
-             turnover_usd=abs(e["new_weight"] - e["old_weight"]) * 10_000.0)
-        for e in source
-    ]
-    report = run_shadow(shadow_quotes, expected)
+def _replay_ticks(before, ticks, rows, expected):
+    """Sample raw targets including rejected entries. Only mutate the shadow copy."""
+    fills = {(e["symbol"], e["horizon"], e["ts_sec"], e["variant"]): e for e in expected}
+    for tick in ticks:
+        if len(rows) > MAX_ROWS or not any(before["pending"].values()):
+            break
+        sym, ts = tick["symbol"], tick["ts_sec"]
+        if ts <= before["quotes"].get(sym, {}).get("ts_sec", -1):
+            continue
+        targets = {s["horizon"]: s for s in before["pending"].get(sym, ())
+                   if 0 < ts - s["decision_sec"] <= 15 and ts < s["close_sec"] + HORIZONS[s["horizon"]]}
+        # A hold still marks inventory and can settle funding before a later fill.
+        for hz in HORIZONS:
+            signal = targets.get(hz)
+            if not signal and not any(sym in before[v][hz]["positions"] for v in _VARIANTS):
+                continue
+            for variant in _VARIANTS:
+                weight = before[variant][hz]["positions"].get(sym, 0.0)
+                if signal:
+                    weight = signal.get("gated_weight", signal["weight"]) if variant == "gated" else signal["weight"]
+                rows.append(dict(tick, variant=variant, horizon=hz, weight=weight,
+                                 pred_bps=signal["pred_bps"] if signal else None))
+        # Python's ledger events contain execution details only. Capture the
+        # corresponding accounting snapshot before later ticks change the book.
+        _advance(before, tick, [])
+        for hz in targets:
+            for variant in _VARIANTS:
+                event = fills.get((sym, hz, ts, variant))
+                if event:
+                    book = before[variant][hz]
+                    _update_equity(book)
+                    event.update(units=book["units"].get(sym, 0.0), equity_usd=book["equity_usd"].copy(),
+                                 **{k: deepcopy(book[k]) for k in _BALANCES})
+
+
+def _record_shadow(state, seed_quotes, python_events, *, before=None, ticks=()):
+    expected = [e.copy() for e in python_events if e.get("event") == "HFT_FILL"]
+    rows = list(seed_quotes)
+    try:
+        if before:
+            _replay_ticks(before, ticks, rows, expected)
+        else:
+            # Stream callers only supply fills. Undo the signed execution cost
+            # to recover the midpoint without applying spread and slippage twice.
+            expected = [e for e in expected if e["variant"] == "books"]
+            for e in expected:
+                cost = (e["spread_bps"] / 2 + SLIP_BPS) / 1e4
+                mid = e["fill_price"] / (1 + math.copysign(cost, e["delta_units"]))
+                rows.append(dict(symbol=e["symbol"], horizon=e["horizon"], ts_sec=e["fill_sec"],
+                                 variant="books", microprice=mid, spread_bps=e["spread_bps"], weight=e["new_weight"]))
+        report = run_shadow(rows, expected)
+    except Exception as exc:
+        LOG.warning("Rust shadow preparation failed: %s", type(exc).__name__)
+        report = dict(status="error", enabled=True, mismatch_count=0, sample_count=0, latency_ms=0.0)
     state["rust_shadow"] = report
     state["n_shadow_mismatches"] = state.get("n_shadow_mismatches", 0) + int(report.get("mismatch_count", 0))
 
@@ -281,6 +337,7 @@ _HELP = {
 def run(db, dsn):
     state = load(db)
     seed_quotes = _seed_quotes(state)
+    before = deepcopy(state["hft"]) if os.environ.get("NEUCAST_RUST_SHADOW") == "1" else None
     trace = LatencyTrace()
     now = int(time.time())
     cutoff = now - 5
@@ -296,7 +353,7 @@ def run(db, dsn):
         python_events.extend(advance(db, state, ticks, [], now))
     if any(now - state['hft']['quotes'].get(s, {}).get('ts_sec', 0) > 15 for s in SYMBOLS):
         LOG.warning('Skipping entries due to stale USDM input')
-        _record_shadow(state, seed_quotes, python_events)
+        _record_shadow(state, seed_quotes, python_events, before=before, ticks=ticks)
         _save_trace(state, trace)
         with db:
             advance(db, state, [], [], now)
@@ -318,7 +375,7 @@ def run(db, dsn):
             python_events.extend(advance(db, state, [], signals, decision_sec))
     trace.mark('decision_persist', _mono_ns(), _wall_utc())
     trace.mark('python_replay', _mono_ns(), _wall_utc())
-    _record_shadow(state, seed_quotes, python_events)
+    _record_shadow(state, seed_quotes, python_events, before=before, ticks=ticks)
     trace.mark('rust_replay', _mono_ns(), _wall_utc())
     _save_trace(state, trace)
     with db:

@@ -141,3 +141,91 @@ def test_non_utf8_output_and_nan_input_are_nonfatal(monkeypatch):
 
     nan_report = rust_shadow.run_shadow([dict(quote(), microprice=float("nan"))], [])
     assert nan_report["status"] == "error"
+
+
+def test_extended_shadow_compares_fills_and_accepts_legacy_notional(monkeypatch):
+    monkeypatch.setenv("NEUCAST_RUST_SHADOW", "1")
+    expected = dict(event(), variant="books", turnover_usd=1000.15, fill_price=100.015, delta_units=10)
+    output = dict(expected)
+    monkeypatch.setattr(rust_shadow.subprocess, "run", lambda *a, **k: type(
+        "Completed", (), {"returncode": 0, "stdout": json.dumps(output)}
+    )())
+    for key, wrong in (("fill_price", 100), ("delta_units", -10), ("variant", "gated"), ("turnover_usd", 1000)):
+        output = dict(expected, **{key: wrong})
+        assert rust_shadow.run_shadow([dict(quote(), variant="books")], [expected])["status"] == "mismatch"
+    output = dict(expected, fill_price=100.01500001)
+    assert rust_shadow.run_shadow([quote()], [expected])["status"] == "ok"
+    output = event()
+    assert rust_shadow.run_shadow([quote()], [expected])["status"] == "ok"
+    output = dict(event(), turnover_usd=123)
+    assert rust_shadow.run_shadow([quote()], [expected])["status"] == "mismatch"
+
+
+def test_runner_replays_original_ticks_and_blocked_flip_with_seeded_inventory(monkeypatch):
+    from copy import deepcopy
+
+    from app.highfreq import forward_runner as runner
+    from app.highfreq.forward_hft import step_hft
+    from tests.test_rust_replay_contract import _binary
+
+    monkeypatch.setenv("NEUCAST_RUST_SHADOW", "1")
+    monkeypatch.setenv("NEUCAST_RUST_SHADOW_BIN", str(_binary()))
+    state = {"hft": {}}
+    hft = state["hft"]
+    signal = dict(symbol="BTCUSDT", horizon="1m", weight=.1, close_sec=0, decision_sec=0, pred_bps=20)
+    tick = dict(quote(), funding_rate=.002, next_funding_ms=61000)
+    step_hft(hft, [signal], [tick])
+    step_hft(hft, [dict(signal, close_sec=60, decision_sec=60, weight=-.2, pred_bps=-1)], [])
+    seeds = runner._seed_quotes(state)
+    assert seeds[0]["units"] == 10
+    before = deepcopy(hft)
+    ticks = [dict(quote(60), microprice=105.), dict(quote(61), microprice=106., mark_price=110.)]
+    events = step_hft(hft, [], ticks)
+    assert [e["new_weight"] for e in events] == [-.2, 0.]
+    runner._record_shadow(state, seeds, events, before=deepcopy(before), ticks=ticks)
+    assert state["rust_shadow"]["status"] == "ok"
+    assert state["rust_shadow"]["sample_count"] >= 2
+    wrong_seeds = deepcopy(seeds)
+    wrong_seeds[0]["fees_usd"]["retail"] += .01
+    runner._record_shadow(state, wrong_seeds, events, before=deepcopy(before), ticks=ticks)
+    assert state["rust_shadow"]["mismatch_count"] == 1
+    events[1]["fill_price"] += 1
+    runner._record_shadow(state, seeds, events, before=before, ticks=ticks)
+    assert state["rust_shadow"]["mismatch_count"] == 1
+    events[1]["fill_price"] -= 1
+    runner._record_shadow(state, seeds, events)
+    assert state["rust_shadow"]["status"] == "ok"
+
+
+def test_legacy_binary_ignores_paired_gated_rows_and_true_turnover(monkeypatch):
+    monkeypatch.setenv("NEUCAST_RUST_SHADOW", "1")
+    expected = [dict(event(), variant=v, turnover_usd=1000.15, fill_price=100.015, delta_units=10)
+                for v in ("books", "gated")]
+    monkeypatch.setattr(rust_shadow.subprocess, "run", lambda *a, **k: type(
+        "Completed", (), {"returncode": 0, "stdout": json.dumps(event())}
+    )())
+    rows = [dict(quote(), variant=v, pred_bps=10) for v in ("books", "gated")]
+    assert rust_shadow.run_shadow(rows, expected)["status"] == "ok"
+
+
+def test_mixed_legacy_and_extended_rows_compare_only_shared_details(monkeypatch):
+    monkeypatch.setenv("NEUCAST_RUST_SHADOW", "1")
+    expected = [event(), dict(event(2), variant="books", turnover_usd=1000.15, fill_price=100.015)]
+    output = [event(), dict(expected[1], units=10., delta_units=10.)]
+    monkeypatch.setattr(rust_shadow.subprocess, "run", lambda *a, **k: type(
+        "Completed", (), {"returncode": 0, "stdout": "\n".join(map(json.dumps, output))}
+    )())
+    assert rust_shadow.run_shadow([quote(), dict(quote(2), variant="books")], expected)["status"] == "ok"
+
+
+def test_truncated_sample_excludes_unsampled_fills_after_holds(monkeypatch):
+    monkeypatch.setenv("NEUCAST_RUST_SHADOW", "1")
+    monkeypatch.setattr(rust_shadow, "MAX_ROWS", 2)
+    rows = [dict(quote(i), variant="books") for i in range(1, 4)]
+    rows[2]["weight"] = 0.
+    buy = dict(event(), variant="books", turnover_usd=1000.15, fill_price=100.015)
+    sell = dict(event(3, .1, 0.), variant="books", turnover_usd=999.85, fill_price=99.985)
+    monkeypatch.setattr(rust_shadow.subprocess, "run", lambda *a, **k: type(
+        "Completed", (), {"returncode": 0, "stdout": json.dumps(buy)}
+    )())
+    assert rust_shadow.run_shadow(rows, [buy, sell])["status"] == "ok"

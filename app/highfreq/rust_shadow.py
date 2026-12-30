@@ -18,7 +18,11 @@ def _num(value):
     return round(float(value), 9)
 
 
-def _normalise(events):
+_DETAILS = {"variant", "fill_price", "delta_units", "units", "gross_pnl_usd", "funding_usd",
+            "spread_usd", "slippage_usd", "n_blocked", "fees_usd", "equity_usd"}
+
+
+def _normalise(events, fields=frozenset(), *, legacy=False):
     rows = []
     for event in events:
         if not isinstance(event, dict):
@@ -28,13 +32,31 @@ def _normalise(events):
             raise ValueError("invalid event string field")
         if isinstance(ts, bool) or not isinstance(ts, int):
             raise ValueError("invalid ts_sec")
-        rows.append((
-            horizon, symbol, ts,
-            _num(event.get("old_weight")),
-            _num(event.get("new_weight")),
-            _num(event.get("turnover_usd")),
-        ))
-    return sorted(rows, key=repr)
+        old, new = _num(event.get("old_weight")), _num(event.get("new_weight"))
+        turnover = _num(event.get("turnover_usd"))
+        if legacy and _DETAILS.intersection(event):
+            turnover = _num(abs(event["new_weight"] - event["old_weight"]) * 10_000.0)
+        values = {"turnover_usd": turnover}
+        for key in (fields & event.keys()) - {"variant"}:
+            if key in ("fees_usd", "equity_usd"):
+                for tier, value in event[key].items():
+                    values[key, tier] = _num(value)
+            else:
+                values[key] = _num(event[key])
+        variant = event.get("variant") if "variant" in fields else None
+        rows.append(((horizon, symbol, ts, variant, old, new), values))
+    return sorted(rows, key=lambda row: repr(row[0]))
+
+
+def _matches(left, right):
+    key, values = left
+    other_key, other = right
+    return (key == other_key and values.keys() == other.keys()
+            and all(abs(value - other[k]) <= 1e-6 for k, value in values.items()))
+
+
+def _event_key(row):
+    return tuple(row.get(k) for k in ("symbol", "horizon", "ts_sec", "variant"))
 
 
 def _bounded_jsonl(rows):
@@ -51,7 +73,7 @@ def _bounded_jsonl(rows):
         size += encoded
         if not isinstance(row, dict) or not row.get("seed"):
             non_seed += 1
-    return "".join(lines), len(lines) < len(items), non_seed
+    return "".join(lines), items[:len(lines)], len(lines) < len(items), non_seed
 
 
 def run_shadow(quotes, python_events, *, binary=None, timeout_seconds=2.0):
@@ -61,8 +83,12 @@ def run_shadow(quotes, python_events, *, binary=None, timeout_seconds=2.0):
                 "sample_count": 0, "latency_ms": 0.0}
     started = time.perf_counter_ns()
     try:
-        payload, truncated, sample_count = _bounded_jsonl(quotes)
-        expected_events = list(python_events)[:sample_count] if truncated else python_events
+        payload, sample, truncated, sample_count = _bounded_jsonl(quotes)
+        expected_events = list(python_events)
+        if truncated:
+            # Holds and blocked entries consume input rows without producing events.
+            included = {_event_key(q) for q in sample if not q.get("seed")}
+            expected_events = [e for e in expected_events if _event_key(e) in included]
     except Exception as exc:
         LOG.warning("Rust shadow input serialization failed: %s", type(exc).__name__)
         return _failure("error", started, 0, type(exc).__name__)
@@ -90,12 +116,21 @@ def run_shadow(quotes, python_events, *, binary=None, timeout_seconds=2.0):
                 "sample_count": sample_count, "latency_ms": latency}
     try:
         rust_events = [json.loads(line) for line in result.stdout.splitlines() if line.strip()]
-        left, right = _normalise(expected_events), _normalise(rust_events)
-    except (AttributeError, TypeError, ValueError):
+        supplied = _DETAILS.intersection(k for e in rust_events for k in e.keys())
+        fields = supplied.intersection(k for e in expected_events for k in e.keys())
+        if not supplied:
+            # Old engines key by (horizon, symbol) and ignore the second row
+            # at a timestamp. The runner always sends books before gated.
+            books = {_event_key(q)[:3] for q in sample if q.get("variant") == "books"}
+            expected_events = [e for e in expected_events
+                               if e.get("variant") != "gated" or _event_key(e)[:3] not in books]
+        left = _normalise(expected_events, fields, legacy=not supplied)
+        right = _normalise(rust_events, fields)
+    except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
         LOG.warning("Rust shadow emitted an invalid event")
         return {"status": "error", "enabled": True, "mismatch_count": 1,
                 "sample_count": sample_count, "latency_ms": latency}
-    mismatches = sum(a != b for a, b in zip(left, right)) + abs(len(left) - len(right))
+    mismatches = sum(not _matches(a, b) for a, b in zip(left, right)) + abs(len(left) - len(right))
     status = "ok" if mismatches == 0 else "mismatch"
     if mismatches:
         LOG.warning("Rust shadow mismatch count=%s", mismatches)
