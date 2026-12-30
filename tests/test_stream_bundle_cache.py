@@ -459,6 +459,20 @@ def test_exact_mathematical_parity_hft_1m_5m_15m(tmp_path: Path, monkeypatch: py
     ]
     assert live_out == stream_out
     assert len(stream_out) == 9
+
+    monkeypatch.setattr("app.highfreq.stream.bundle_cache.live_toxicity", forbidden)
+    for event in live_events:
+        expected = [s for s in stream_out if s["horizon"] == event["horizon"]]
+        native = dict(event, toxicity={s["symbol"]: s["tox"] for s in expected})
+        if event["bar_minutes"] != 15:
+            del native["bars"]
+        assert cache.evaluate_hft_bar_close(
+            native, hft_state, oi_radar=oi_with_stale, perp_15m_data=perp_15m
+        ) == expected
+        if event["bar_minutes"] == 15:
+            del native["bars"]
+            assert cache.evaluate_hft_bar_close(native, {}, perp_15m_data=perp_15m) == []
+
     for ref, got in zip(ref_out, stream_out):
         assert got["horizon"] == ref["horizon"]
         assert got["symbol"] == ref["symbol"]
@@ -729,6 +743,15 @@ def test_bar_close_validation_guards_and_1h_retry(tmp_path: Path) -> None:
     live = _with_rust_vectors(valid_event)
     assert cache.evaluate_hft_bar_close(live, {}) == reference
     assert not any(signal["tox"] for signal in reference)
+    flags = {sym: sym == "ETHUSDT" for sym in MAJORS}
+    for raw in (live["bars"], None):
+        signals = cache.evaluate_hft_bar_close(dict(live, bars=raw, toxicity=flags), {})
+        assert {s["symbol"]: s["tox"] for s in signals} == flags
+    for invalid in (None, [], {}, {"BTCUSDT": True}, dict(flags, EXTRA=False),
+                    dict(flags, BTCUSDT=0), dict(flags, ETHUSDT="true"), dict(flags, BNBUSDT=None)):
+        assert cache.evaluate_hft_bar_close(dict(live, toxicity=invalid), {}) == []
+    assert cache.evaluate_hft_bar_close(dict(valid_event, toxicity=flags), {}) == []
+    assert cache.evaluate_hft_bar_close(dict(live, bars=None), {}) == []
     spiking = valid_bars[:-1] + [dict(valid_bars[-1], ofi_sum=100.0)]
     bars = dict(live["bars"], BTCUSDT=spiking)
     assert [s["tox"] for s in cache.evaluate_hft_bar_close(dict(live, bars=bars), {})] == [True, False, False]

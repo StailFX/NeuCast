@@ -43,7 +43,7 @@ def test_stream_prefix_and_no_pandas_through_ledger(tmp_path, monkeypatch):
     daemon.db = open_db(tmp_path / "sim.sqlite3")
     try:
         daemon.state = load_state(daemon.db)
-        legacy = {key: value for key, value in event.items() if not key.startswith("feature")}
+        legacy = {key: value for key, value in event.items() if key != "toxicity" and not key.startswith("feature")}
         expected = daemon.cache.evaluate_hft_bar_close(legacy, daemon.state["hft"])
         assert len(expected) == 3
 

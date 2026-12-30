@@ -21,6 +21,7 @@ from app.highfreq.futures_aggregator import FuturesAggregator
 from app.highfreq.futures_l2_consumer import FuturesL2Consumer
 from app.highfreq.l2_consumer import L2Consumer
 from app.highfreq.portable_ml_bundle import aggregate_seconds_to_closed_bars
+from app.highfreq.stream.toxicity import _scores, live_toxicity
 
 ROOT = Path(__file__).resolve().parents[1]
 MANIFEST = ROOT / "rust" / "stream_core" / "Cargo.toml"
@@ -228,6 +229,9 @@ def _check_vectors(event):
     assert type(event["feature_ns"]) is int and event["feature_ns"] >= 0
     frames = {sym: pd.DataFrame(bars) for sym, bars in event["bars"].items()}
     assert set(event["features"]) == set(frames)
+    assert set(event["toxicity"]) == set(frames)
+    for sym, rows in event["bars"].items():
+        assert event["toxicity"][sym] is live_toxicity(rows, event["bucket_sec"], event["bar_minutes"] * 60)
     for frame in frames.values():
         frame["minute"] = pd.to_datetime(frame["bucket_sec"], unit="s", utc=True)
     for sym, frame in frames.items():
@@ -236,6 +240,46 @@ def _check_vectors(event):
         assert len(expected) == 40
         np.testing.assert_allclose(event["features"][sym], expected.to_numpy(),
                                    atol=1e-9, rtol=0, err_msg=f"{sym} {event['horizon']}")
+
+
+def test_native_toxicity_randomized_rolling_rings_and_near_ties() -> None:
+    rng = np.random.default_rng(20261230)
+    lines = ['{"op":"go_live"}']
+    # Two randomized books, including a long flat run. Quadratic bid size
+    # on the third book gives a linear OFI ramp whose scores nearly tie.
+    for minute in range(220):
+        size = 1 + minute * (minute + 1) * 0.0025
+        for offset in range(60):
+            ts = (minute * 60 + offset) * 1000
+            for sym in ("BTCUSDT", "ETHUSDT", "BNBUSDT"):
+                if sym == "BNBUSDT":
+                    mid, width, qty = 100, 1, size
+                elif sym == "ETHUSDT" and 70 <= minute < 150:
+                    mid, width, qty = 100, 1, 2
+                else:
+                    mid, width, qty = rng.uniform([98, 0.0001, 1], [102, 0.1, 10])
+                msg = {"s": sym, "bids": [[mid - width, qty]], "asks": [[mid + width, 2]]}
+                lines.append(json.dumps(dict(op="ws", venue="spot", recv_ms=ts, msg=msg)))
+    lines.append(json.dumps(dict(op="watermark", now_ms=220 * 60_000 + 250)))
+    checked = near_ties = 0
+    flags = set()
+    for event in _run_jsonl(lines):
+        if event.get("horizon") != "1m" or len(event["bars"]["BTCUSDT"]) < 120:
+            continue
+        for sym, rows in event["bars"].items():
+            assert len(rows) == 120
+            expected = live_toxicity(rows, event["bucket_sec"], 60)
+            assert event["toxicity"][sym] is expected, (sym, event["bucket_sec"])
+            flags.add(expected)
+            if sym == "BNBUSDT":
+                scores = _scores(np.abs([row["ofi_sum"] for row in rows]))
+                gap = abs(scores[-1] - np.quantile(scores[:-1], 0.82))
+                near_ties += int(0 < gap < 1e-10)
+            else:
+                checked += 1
+    assert checked == 202
+    assert flags == {True, False}
+    assert near_ties > 0
 
 
 def test_65m_3symbol_seed_to_live_ws_bar_aggregation_parity() -> None:
@@ -445,6 +489,17 @@ def test_multi_horizon_5m_15m_capacities_and_parity() -> None:
     assert events[0] == {"type": "ready", "bars_1m": 120, "bars_5m": 96, "bars_15m": 96}
     by_h = {e["horizon"]: e for e in events[1:] if e["type"] == "bar_closed"}
     assert set(by_h.keys()) == {"1m", "5m", "15m"}
+
+    compact = _run_jsonl(['{"op":"compact_bars"}', *lines])
+    assert compact[0] == {"type": "compact_ready"}
+    assert compact[1] == events[0]
+    assert {e["horizon"] for e in compact[2:]} == set(by_h)
+    for event in compact[2:]:
+        full = by_h[event["horizon"]]
+        assert ("bars" in event) == (event["horizon"] == "15m")
+        assert type(event["feature_ns"]) is int and event["feature_ns"] >= 0
+        expected = {k: v for k, v in full.items() if k != "bars" or event["horizon"] == "15m"}
+        assert dict(event, feature_ns=full["feature_ns"]) == expected
 
     df_sec = pd.DataFrame(
         sec_rows,

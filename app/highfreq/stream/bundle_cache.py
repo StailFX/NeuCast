@@ -88,35 +88,44 @@ class BundleCache:
         oi_radar: list[dict[str, Any]] | None = None, *, perp_15m_data: dict[str, Any] | None = None,
     ) -> list[dict[str, Any]]:
         bm, bars_raw = int(event.get("bar_minutes", 0)), event.get("bars")
-        if bm not in (1, 5, 15) or not isinstance(bars_raw, dict) or set(bars_raw) != set(MAJORS) or "bucket_sec" not in event:
+        if bm not in (1, 5, 15) or "bucket_sec" not in event:
+            return []
+        compact = bars_raw is None and bm in (1, 5) and "toxicity" in event
+        if not compact and (not isinstance(bars_raw, dict) or set(bars_raw) != set(MAJORS)):
             return []
         h_key, step_sec, last = f"{bm}m", bm * 60, int(event["bucket_sec"])
         close_sec, overlay, atr_map = last + step_sec, (perp_15m_data or {}).get("overlay", {}), (perp_15m_data or {}).get("atr_pct", {})
         if (event.get("horizon", h_key) != h_key or int(event.get("close_sec", close_sec)) != close_sec
                 or (bm == 15 and any(s not in overlay or s not in atr_map for s in MAJORS))):
             return []
-        live = any(key in event for key in ("features", "feature_schema", "feature_ns"))
+        live = any(key in event for key in ("features", "feature_schema", "feature_ns", "toxicity"))
+        bars_map: dict[str, pd.DataFrame] = {}
+        toxicity: dict[str, bool] = {}
         if live:
             schema, elapsed, features = event.get("feature_schema"), event.get("feature_ns"), event.get("features")
             if (type(schema) is not int or schema != 1 or type(elapsed) is not int or elapsed < 0
                     or not isinstance(features, dict) or set(features) != set(MAJORS)):
                 return []
-        bars_map: dict[str, pd.DataFrame] = {}
-        toxicity: dict[str, bool] = {}
-        for sym in MAJORS:
-            if live:
-                toxic = live_toxicity(bars_raw[sym], last, step_sec)
-                if toxic is None:
+            if "toxicity" in event:
+                toxicity = event["toxicity"]
+                if (not isinstance(toxicity, dict) or set(toxicity) != set(MAJORS)
+                        or any(type(v) is not bool for v in toxicity.values())):
                     return []
-                toxicity[sym] = toxic
-                continue
-            if not isinstance(rows := bars_raw[sym], list) or len(rows) < 61:
-                return []
-            d = pd.DataFrame(rows).sort_values("bucket_sec").reset_index(drop=True)
-            if (int(d["bucket_sec"].iloc[-1]) != last or float(d["n_sec"].tail(61).min()) < step_sec * 0.8
-                    or not bool(d["bucket_sec"].tail(61).diff().dropna().eq(step_sec).all())):
-                return []
-            bars_map[sym] = d.assign(symbol=sym, minute=pd.to_datetime(d["bucket_sec"], unit="s", utc=True))
+            else:
+                for sym in MAJORS:
+                    toxic = live_toxicity(bars_raw[sym], last, step_sec)
+                    if toxic is None:
+                        return []
+                    toxicity[sym] = toxic
+        else:
+            for sym in MAJORS:
+                if not isinstance(rows := bars_raw[sym], list) or len(rows) < 61:
+                    return []
+                d = pd.DataFrame(rows).sort_values("bucket_sec").reset_index(drop=True)
+                if (int(d["bucket_sec"].iloc[-1]) != last or float(d["n_sec"].tail(61).min()) < step_sec * 0.8
+                        or not bool(d["bucket_sec"].tail(61).diff().dropna().eq(step_sec).all())):
+                    return []
+                bars_map[sym] = d.assign(symbol=sym, minute=pd.to_datetime(d["bucket_sec"], unit="s", utc=True))
         bundles = {sym: self.get_hft_bundle(sym, bm) for sym in MAJORS}
         if any(bundle is None for bundle in bundles.values()):
             return []

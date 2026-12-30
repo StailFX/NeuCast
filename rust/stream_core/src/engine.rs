@@ -29,6 +29,10 @@ impl StreamEngine {
 
     pub fn command(&mut self, obj: &Map<String, Value>) -> Vec<OutputEvent> {
         match obj.get("op").and_then(Value::as_str) {
+            Some("compact_bars") => {
+                self.bars.enable_compact_bars();
+                vec![OutputEvent::CompactReady]
+            }
             Some("seed_spot_1s") => {
                 self.handle_seed(obj);
                 Vec::new()

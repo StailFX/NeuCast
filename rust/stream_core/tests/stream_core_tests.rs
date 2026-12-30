@@ -212,7 +212,7 @@ fn seed_handoff_partial_bar_continuation_ready_and_bar_closed_gates() {
             bar_minutes,
             bucket_sec,
             close_sec: cs,
-            bars,
+            bars: Some(bars),
             ..
         } => {
             assert_eq!(*horizon, "1m");
@@ -238,19 +238,32 @@ fn seed_handoff_partial_bar_continuation_ready_and_bar_closed_gates() {
 }
 
 #[test]
-fn bar_closed_serializes_versioned_flat_vectors_and_retains_bars() {
+fn compact_bars_is_acknowledged_before_and_after_go_live() {
+    let mut engine = StreamEngine::new();
+    for _ in 0..2 {
+        let reply = engine.handle_line(r#"{"op":"compact_bars"}"#);
+        assert_eq!(
+            serde_json::to_value(reply).unwrap(),
+            serde_json::json!([{"type":"compact_ready"}])
+        );
+        engine.handle_line(r#"{"op":"go_live"}"#);
+    }
+}
+
+fn flat_close(minutes: i64, first_eth_ofi: f64) -> OutputEvent {
     use stream_core::bar_ring::SpotBarRings;
     use stream_core::types::SecondRow;
 
     let mut rings = SpotBarRings::new();
     let close = 86_400 + 60;
     for symbol in Symbol::ALL {
-        for ts_sec in (close - 61 * 60)..close {
+        let start = close - minutes * 60;
+        for ts_sec in start..close {
             let row = SecondRow {
                 symbol,
                 ts_sec,
                 microprice: 1.0,
-                ofi: 0.0,
+                ofi: if symbol == Symbol::Eth && ts_sec == start { first_eth_ofi } else { 0.0 },
                 depth_imb: 0.0,
                 spread_bps: 0.0,
                 trade_imb: 0.0,
@@ -261,9 +274,39 @@ fn bar_closed_serializes_versioned_flat_vectors_and_retains_bars() {
         }
         rings.advance_closed_sec(symbol, close - 1);
     }
-    let events = rings.collect_ready_events(&[Some(close * 1000); 3]);
+    let mut events = rings.collect_ready_events(&[Some(close * 1000); 3]);
     assert_eq!(events.len(), 1);
-    let wire = serde_json::to_value(&events[0]).unwrap();
+    events.pop().unwrap()
+}
+
+#[test]
+fn toxicity_requires_a_valid_tail_and_finite_full_history() {
+    use stream_core::toxicity::live_toxicity;
+
+    let OutputEvent::BarClosed { bars: Some(bars), bucket_sec, .. } = flat_close(62, 0.0) else {
+        panic!("expected full close");
+    };
+    let mut rows = bars.btcusdt;
+    assert_eq!(live_toxicity(&rows[2..], bucket_sec, 60), None);
+    rows[0].n_sec = 10; // Coverage applies only to the last 61 bars.
+    rows[1].n_sec = 48;
+    assert_eq!(live_toxicity(&rows, bucket_sec, 60), Some(false));
+    rows[1].n_sec = 47;
+    assert_eq!(live_toxicity(&rows, bucket_sec, 60), None);
+    rows[1].n_sec = 48;
+    rows[1].bucket_sec += 1;
+    assert_eq!(live_toxicity(&rows, bucket_sec, 60), None);
+
+    let wire = serde_json::to_value(flat_close(62, f64::NAN)).unwrap();
+    assert!(wire["bars"].is_object());
+    for key in ["features", "feature_schema", "feature_ns", "toxicity"] {
+        assert!(wire.get(key).is_none());
+    }
+}
+
+#[test]
+fn bar_closed_serializes_versioned_flat_vectors_and_retains_bars() {
+    let wire = serde_json::to_value(flat_close(61, 0.0)).unwrap();
     assert_eq!(wire["type"], "bar_closed");
     assert_eq!(wire["feature_schema"], 1);
     assert!(wire["feature_ns"].is_u64());
@@ -275,6 +318,7 @@ fn bar_closed_serializes_versioned_flat_vectors_and_retains_bars() {
         let key = symbol.as_str();
         assert_eq!(wire["bars"][key].as_array().unwrap().len(), 61);
         assert_eq!(wire["features"][key], serde_json::json!(flat));
+        assert_eq!(wire["toxicity"][key], false);
     }
 }
 
@@ -363,7 +407,7 @@ fn bar_closed_requires_tail_5s_and_80pct_coverage_and_caps_ring_at_120() {
         (t0 + 127 * 60) * 1000 + 250
     ));
     assert_eq!(out.len(), 1);
-    if let OutputEvent::BarClosed { bars, close_sec, .. } = &out[0] {
+    if let OutputEvent::BarClosed { bars: Some(bars), close_sec, .. } = &out[0] {
         assert_eq!(*close_sec, t0 + 127 * 60);
         assert_eq!(bars.btcusdt.len(), 120);
     } else {

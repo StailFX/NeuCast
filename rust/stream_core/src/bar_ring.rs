@@ -1,8 +1,8 @@
 use std::collections::VecDeque;
 use std::time::Instant;
 
-use crate::hybrid_features;
-use crate::types::{ClosedBar, CompSum, OutputEvent, SecondRow, Symbol, SymbolBars};
+use crate::types::{BarEnrichment, ClosedBar, CompSum, OutputEvent, SecondRow, Symbol, SymbolBars};
+use crate::{hybrid_features, toxicity};
 
 #[derive(Debug)]
 struct InFlightBar {
@@ -175,7 +175,7 @@ impl HorizonRing {
         }
     }
 
-    fn try_emit(&mut self, watermarks_ms: &[Option<i64>; 3]) -> Option<OutputEvent> {
+    fn try_emit(&mut self, watermarks_ms: &[Option<i64>; 3], compact: bool) -> Option<OutputEvent> {
         let min_wm_ms = watermarks_ms
             .iter()
             .copied()
@@ -215,17 +215,22 @@ impl HorizonRing {
             bnbusdt: clone_bars(2),
         };
         let started = Instant::now();
-        let features = hybrid_features::latest(&bars);
-        let feature_ns = started.elapsed().as_nanos() as u64;
+        let enrichment = toxicity::latest(&bars, last_bucket, self.step_sec).map(|toxicity| {
+            let features = hybrid_features::latest(&bars);
+            BarEnrichment {
+                feature_schema: hybrid_features::SCHEMA,
+                feature_ns: started.elapsed().as_nanos() as u64,
+                features,
+                toxicity,
+            }
+        });
         Some(OutputEvent::BarClosed {
             horizon: self.horizon,
             bar_minutes: self.bar_minutes,
             bucket_sec: last_bucket,
             close_sec,
-            bars,
-            feature_schema: hybrid_features::SCHEMA,
-            feature_ns,
-            features,
+            bars: (!compact || self.bar_minutes == 15).then_some(bars),
+            enrichment,
         })
     }
 }
@@ -233,6 +238,7 @@ impl HorizonRing {
 #[derive(Debug)]
 pub struct SpotBarRings {
     horizons: [HorizonRing; 3],
+    compact: bool,
 }
 
 impl Default for SpotBarRings {
@@ -244,12 +250,17 @@ impl Default for SpotBarRings {
 impl SpotBarRings {
     pub fn new() -> Self {
         Self {
+            compact: false,
             horizons: [
                 HorizonRing::new("1m", 1, 120),
                 HorizonRing::new("5m", 5, 96),
                 HorizonRing::new("15m", 15, 96),
             ],
         }
+    }
+
+    pub(crate) fn enable_compact_bars(&mut self) {
+        self.compact = true;
     }
 
     pub fn ingest_second(&mut self, sym: Symbol, row: SecondRow) {
@@ -281,7 +292,7 @@ impl SpotBarRings {
     pub fn collect_ready_events(&mut self, watermarks_ms: &[Option<i64>; 3]) -> Vec<OutputEvent> {
         self.horizons
             .iter_mut()
-            .filter_map(|h| h.try_emit(watermarks_ms))
+            .filter_map(|h| h.try_emit(watermarks_ms, self.compact))
             .collect()
     }
 }

@@ -129,8 +129,25 @@ pub struct SymbolBars {
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(rename_all = "UPPERCASE")]
+pub struct SymbolToxicity {
+    pub btcusdt: bool,
+    pub ethusdt: bool,
+    pub bnbusdt: bool,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct BarEnrichment {
+    pub feature_schema: u8,
+    pub feature_ns: u64,
+    pub features: BTreeMap<&'static str, Vec<f64>>,
+    pub toxicity: SymbolToxicity,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum OutputEvent {
+    CompactReady,
     Ready { bars_1m: usize, bars_5m: usize, bars_15m: usize },
     UsdmQuote {
         symbol: &'static str,
@@ -147,10 +164,10 @@ pub enum OutputEvent {
         bar_minutes: i64,
         bucket_sec: i64,
         close_sec: i64,
-        bars: SymbolBars,
-        feature_schema: u8,
-        feature_ns: u64,
-        features: BTreeMap<&'static str, Vec<f64>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        bars: Option<SymbolBars>,
+        #[serde(flatten)]
+        enrichment: Option<BarEnrichment>,
     },
 }
 
