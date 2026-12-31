@@ -8,6 +8,7 @@ import numpy as np
 import pytest
 
 from app.highfreq import high_leverage_futures as hl
+from app.highfreq import meta_allocator as meta
 from app.highfreq import portfolio_engine as engine
 from app.highfreq import portfolio_live_runner as paper
 from app.highfreq import sniper_v2
@@ -335,3 +336,158 @@ def test_trailing_volatility_cannot_see_current_outcome():
     assert 0 < lev < cfg.base_leverage
     rows[-1]["perp_gross_bps"] = 900
     assert replay(rows, cfg)["effective_leverage"] == lev
+
+
+@pytest.mark.parametrize(
+    ("profile", "fee", "expected"),
+    [
+        (meta.FUND_VIP_ALLOCATOR_PROFILE, 3.99, 1.0),
+        (meta.FUND_VIP_ALLOCATOR_PROFILE, 4.0, 0.0),
+        (meta.FUND_VIP_ALLOCATOR_PROFILE, 5.0, 0.0),
+        (meta.RETAIL_ALLOCATOR_PROFILE, 2.0, 0.0),
+    ],
+)
+def test_carry_requires_profile_and_fee_approval(profile, fee, expected):
+    allocator = meta.MultiHorizonRiskAllocator(profile)
+    assert allocator.evaluate_bar(0, 100, {}, futures_fee_bps=fee).carry_leverage_cap == expected
+
+
+@pytest.mark.parametrize("invalid", [False, 1, None])
+def test_allocator_cannot_leave_paper_mode(invalid):
+    message = "MultiHorizonRiskAllocator is strictly SIM/paper-only"
+    with pytest.raises(ValueError, match=message):
+        meta.MultiHorizonRiskAllocator(is_paper_only=invalid)
+    allocator = meta.MultiHorizonRiskAllocator(is_paper_only=True)
+    with pytest.raises(ValueError, match=message):
+        allocator.is_paper_only = invalid
+    assert allocator.is_paper_only is meta.MultiHorizonRiskAllocator.is_paper_only is True
+
+
+def test_boolean_symbol_weight_rejected():
+    with pytest.raises(ValueError):
+        engine.PortfolioEngineConfig(max_symbol_weight=True)
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        "base_leverage",
+        "carry_leverage_cap",
+        "cppi_dd_start_pct",
+        "cppi_dd_end_pct",
+        "lev_floor",
+        "vol_target_ann",
+        "max_gross_notional",
+        "hard_kill_dd_pct",
+    ],
+)
+def test_guarded_config_rejects_boolean(key):
+    with pytest.raises(ValueError):
+        replace(hl.V52_AGGRESSIVE_FUND_3X, **{key: True})
+
+
+@pytest.mark.parametrize("key", ["initial_capital_usd", "extra_slip_bps"])
+def test_replay_rejects_boolean_parameter(key):
+    with pytest.raises(ValueError):
+        hl.compute_guarded_v52_cross_from_ledger([], hl.V52_CONSERVATIVE_RETAIL_2X, **{key: True})
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        "perp_gross_bps",
+        "carry_gross_bps",
+        "gross_perp_leverage",
+        "gross_carry_leverage",
+        "rv14_ann",
+        "tiered_mmr_req",
+        "carry_mmr_req",
+        "turnover_perp",
+        "turnover_carry",
+        "carry_stress_loss_bps",
+        "sync_stress_loss_bps",
+        "real_stress_loss_bps",
+    ],
+)
+def test_replay_rejects_boolean_field(key):
+    row = {"perp_gross_bps": 50, "gross_perp_leverage": 1, key: False}
+    with pytest.raises(ValueError):
+        hl.compute_guarded_v52_cross_from_ledger([row], hl.V52_AGGRESSIVE_FUND_3X)
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {"weights": {"v52_4h": True}},
+        {"ladder": (True, 12, 15)},
+        {"max_portfolio_dd_pct": True},
+        {"base_leverage": True},
+        {"base_leverage": 0},
+        {"base_leverage": float("inf")},
+        {"vol_target_ann": False},
+        {"vol_target_ann": 0},
+        {"vol_target_ann": float("nan")},
+        {"floor_leverage": True},
+        {"floor_leverage": -1},
+        {"floor_leverage": 2.1},
+        {"daily_sleeve_loss_caps": {"v52_4h": False}},
+        {"daily_sleeve_loss_caps": {"v52_4h": -0.1}},
+        {"daily_sleeve_loss_caps": {"v52_4h": float("inf")}},
+    ],
+)
+def test_allocator_profile_invalid_numbers(bad):
+    with pytest.raises(ValueError):
+        replace(meta.RETAIL_ALLOCATOR_PROFILE, **bad)
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {"utc_ts_sec": True},
+        {"total_equity_usd": True},
+        {"sleeve_equities": {"v52_4h": False}},
+        {"realized_vol_ann": False},
+        {"futures_fee_bps": True},
+        {"cross_margin_ratio": True},
+    ],
+)
+def test_allocator_bar_rejects_boolean(bad):
+    allocator = meta.MultiHorizonRiskAllocator()
+    args = dict(utc_ts_sec=1, total_equity_usd=100, sleeve_equities={})
+    with pytest.raises(ValueError):
+        allocator.evaluate_bar(**(args | bad))
+    assert allocator.evaluate_bar(0, 100, {}).level == "L0"
+
+
+@pytest.mark.parametrize(
+    "key", ["target_notional_usd", "equity_usd", "adv_4h_usd", "oi_usd", "max_symbol_weight", "leverage"]
+)
+def test_notional_rejects_boolean(key):
+    args = dict(target_notional_usd=10, equity_usd=100)
+    args[key] = True
+    with pytest.raises(ValueError):
+        meta.MultiHorizonRiskAllocator.clamp_symbol_notional("X", **args)
+
+
+def test_unheld_corrupt_wick_does_not_change_held_stress():
+    syms = ("BTCUSDT", "ETHUSDT", "ZECUSDT")
+    fetch, _ = _make_mock_binance_fetcher(syms)
+    data, idx, _ = paper.fetch_live_universe_4h(syms, http_get_json=fetch, sleep_sec=0)
+
+    def stress():
+        state = paper.PortfolioPaperState(last_bar_ts=idx[-2].isoformat(), w_perp={"BTCUSDT": 0.05})
+        _, rows = paper.step_paper_portfolio(state, data, idx, config=engine.PORTFOLIO_V52_PURE_PERP_CONFIG)
+        return rows[0]["sync_stress_loss_bps"], rows[0]["real_stress_loss_bps"]
+
+    expected = stress()
+    assert expected[0] > 0
+    data["ZECUSDT"].loc[idx[-1], ["low", "high"]] = np.nan
+    assert stress() == expected
+
+
+def test_invalid_mode_rejected_during_wind_down(monkeypatch):
+    monkeypatch.setenv("NEUCAST_SNIPER_MODE", "typo")
+    state = {}
+    with pytest.raises(ValueError, match="NEUCAST_SNIPER_MODE"):
+        sniper_v2.step_sniper(state, [], [], allow_new_entries=False)
+    assert state == {}

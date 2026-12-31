@@ -27,6 +27,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
+from app.highfreq.meta_allocator import _is_real_number
 from app.highfreq.portfolio_live_runner import _atomic_write_text, load_paper_state
 
 INITIAL_HL_CAPITAL_USD = 10_000.0
@@ -298,12 +299,17 @@ class GuardedCrossConfig:
     use_tiered_mmr: bool = True
 
     def __post_init__(self) -> None:
+        if not all(_is_real_number(x) for x in (
+            self.base_leverage, self.carry_leverage_cap, self.cppi_dd_start_pct, self.cppi_dd_end_pct,
+            self.lev_floor, self.vol_target_ann, self.max_gross_notional, self.hard_kill_dd_pct,
+        )):
+            raise ValueError("guarded cross parameters must be finite numbers")
         if not 0 <= self.carry_leverage_cap <= 1:
             raise ValueError("carry_leverage_cap must be in [0, 1]")
         if not (0 <= self.cppi_dd_start_pct < self.cppi_dd_end_pct <= 100 and 0 < self.hard_kill_dd_pct <= 100):
             raise ValueError("invalid drawdown thresholds")
         if not 0 <= self.lev_floor <= self.base_leverage or not all(
-            0 < x < math.inf for x in (self.base_leverage, self.vol_target_ann, self.max_gross_notional)
+            x > 0 for x in (self.base_leverage, self.vol_target_ann, self.max_gross_notional)
         ):
             raise ValueError("invalid leverage or volatility parameters")
 
@@ -383,19 +389,22 @@ def compute_guarded_v52_cross_from_ledger(
     Each account owns its peak, leverage and liquidation state. Only settled
     returns enter the trailing volatility estimate. No intra-bar rebalancing.
     """
-    if not 0 < initial_capital_usd < math.inf or not 0 <= extra_slip_bps < math.inf:
+    if (
+        not _is_real_number(initial_capital_usd) or initial_capital_usd <= 0
+        or not _is_real_number(extra_slip_bps) or extra_slip_bps < 0
+    ):
         raise ValueError("invalid capital or slippage")
     rows = list(rows)
     for row in rows:
         for key in ("perp_gross_bps", "gross_perp_leverage"):
-            if not math.isfinite(row[key]):
+            if not _is_real_number(row.get(key)):
                 raise ValueError(f"invalid {key}")
         for key in ("gross_perp_leverage", "gross_carry_leverage", "rv14_ann", "tiered_mmr_req",
                     "carry_mmr_req", "turnover_perp", "turnover_carry", "carry_stress_loss_bps",
                     "sync_stress_loss_bps", "real_stress_loss_bps"):
-            if key in row and (row[key] is None or not 0 <= row[key] < math.inf):
+            if key in row and (not _is_real_number(row[key]) or row[key] < 0):
                 raise ValueError(f"invalid or missing {key}")
-        if not math.isfinite(row.get("carry_gross_bps", 0.0)):
+        if not _is_real_number(row.get("carry_gross_bps", 0.0)):
             raise ValueError("invalid carry_gross_bps")
     raw = pd.Series([r["perp_gross_bps"] for r in rows], dtype=float) / 1e4
     rv14 = (raw.shift(1).rolling(14 * 6, min_periods=18).std().fillna(0) * math.sqrt(365 * 6)).to_numpy()

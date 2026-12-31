@@ -6,6 +6,11 @@ from types import MappingProxyType
 from typing import ClassVar, Literal, Mapping
 
 
+def _is_real_number(x: object) -> bool:
+    """Reject bool explicitly because Python treats it as an int."""
+    return not isinstance(x, bool) and isinstance(x, (int, float)) and math.isfinite(x)
+
+
 @dataclass(frozen=True)
 class AllocatorProfile:
     weights: Mapping[str, float]
@@ -18,11 +23,21 @@ class AllocatorProfile:
     vol_target_ann: float
 
     def __post_init__(self) -> None:
-        if not math.isclose(sum(self.weights.values()), 1) or not all(0 <= w <= 1 for w in self.weights.values()):
+        if not all(_is_real_number(w) and 0 <= w <= 1 for w in self.weights.values()) or not math.isclose(
+            sum(self.weights.values()), 1
+        ):
             raise ValueError("invalid portfolio weights")
+        if not all(_is_real_number(x) for x in (*self.ladder, self.max_portfolio_dd_pct)):
+            raise ValueError("invalid portfolio ladder")
         start, reduce, stop = self.ladder
         if not 0 < start < reduce < stop == self.max_portfolio_dd_pct <= 100:
             raise ValueError("invalid portfolio ladder")
+        if not all(_is_real_number(x) for x in (self.base_leverage, self.floor_leverage, self.vol_target_ann)):
+            raise ValueError("invalid leverage or volatility")
+        if self.base_leverage <= 0 or not 0 <= self.floor_leverage <= self.base_leverage or self.vol_target_ann <= 0:
+            raise ValueError("invalid leverage or volatility")
+        if not all(_is_real_number(x) and x >= 0 for x in self.daily_sleeve_loss_caps.values()):
+            raise ValueError("invalid daily sleeve loss cap")
         object.__setattr__(self, "weights", MappingProxyType(dict(self.weights)))
         object.__setattr__(self, "daily_sleeve_loss_caps", MappingProxyType(dict(self.daily_sleeve_loss_caps)))
 
@@ -67,7 +82,19 @@ class MultiHorizonRiskAllocator:
 
     is_paper_only: ClassVar[bool] = True
 
-    def __init__(self, profile: AllocatorProfile = RETAIL_ALLOCATOR_PROFILE):
+    @staticmethod
+    def _require_paper_only(value: object) -> None:
+        if value is not True:
+            raise ValueError("MultiHorizonRiskAllocator is strictly SIM/paper-only")
+
+    def __setattr__(self, name: str, value: object) -> None:
+        if name == "is_paper_only":
+            self._require_paper_only(value)
+            return
+        super().__setattr__(name, value)
+
+    def __init__(self, profile: AllocatorProfile = RETAIL_ALLOCATOR_PROFILE, *, is_paper_only: bool = True):
+        self._require_paper_only(is_paper_only)
         self.profile = profile
         self._peak = 0.0
         self._last_ts = None
@@ -89,11 +116,13 @@ class MultiHorizonRiskAllocator:
     ) -> AllocationDirective:
         p = self.profile
         if not all(
-            math.isfinite(x)
+            _is_real_number(x)
             for x in (utc_ts_sec, total_equity_usd, cross_margin_ratio, futures_fee_bps, *sleeve_equities.values())
         ):
-            raise ValueError("nonfinite allocator input")
-        if cross_margin_ratio < 0 or (realized_vol_ann is not None and not 0 <= realized_vol_ann < math.inf):
+            raise ValueError("invalid numeric allocator input")
+        if cross_margin_ratio < 0 or (
+            realized_vol_ann is not None and (not _is_real_number(realized_vol_ann) or realized_vol_ann < 0)
+        ):
             raise ValueError("invalid margin or volatility")
         if self._last_ts is not None and utc_ts_sec < self._last_ts:
             raise ValueError("bars must be chronological")
@@ -137,7 +166,7 @@ class MultiHorizonRiskAllocator:
         halted = frozenset(s for s in mult if s != "cash_reserve" and not mult[s])
         if "v52_4h" in halted:
             leverage = 0.0
-        carry = float((p.carry_allowed or futures_fee_bps < 4.0) and "v52_4h" not in halted)
+        carry = float(p.carry_allowed and futures_fee_bps < 4.0 and "v52_4h" not in halted)
         self._last = AllocationDirective(level, MappingProxyType(mult), leverage, carry, halted, self._killed)
         return self._last
 
@@ -152,10 +181,8 @@ class MultiHorizonRiskAllocator:
         max_symbol_weight: float = 0.06,
         leverage: float = 1.0,
     ) -> float:
-        if not math.isfinite(target_notional_usd) or any(
-            x is not None and not 0 <= x < math.inf
-            for x in (equity_usd, leverage, max_symbol_weight, adv_4h_usd, oi_usd)
-        ):
+        limits = (equity_usd, leverage, max_symbol_weight, *(x for x in (adv_4h_usd, oi_usd) if x is not None))
+        if not _is_real_number(target_notional_usd) or not all(_is_real_number(x) and x >= 0 for x in limits):
             raise ValueError(f"invalid notional inputs for {symbol}")
         limit = min(abs(target_notional_usd), max_symbol_weight * leverage * equity_usd)
         if adv_4h_usd is not None:

@@ -454,7 +454,9 @@ def step_paper_portfolio(
         # The return and stress refer to the prior book, not the new targets.
         def wick_return(column: str) -> np.ndarray:
             return np.array([
-                aligned[s][column].iloc[pos_i] / aligned[s]["close"].iloc[pos_i - 1] - 1.0 for s in syms
+                0.0 if cur_vec[j] == 0.0
+                else aligned[s][column].iloc[pos_i] / aligned[s]["close"].iloc[pos_i - 1] - 1.0
+                for j, s in enumerate(syms)
             ])
 
         low = wick_return("low") if stress_loss is not None else np.zeros(n_s)

@@ -34,6 +34,8 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
+from app.highfreq.meta_allocator import _is_real_number
+
 BARS_PER_DAY_4H: int = 6
 BARS_PER_YEAR_4H: float = 365.0 * BARS_PER_DAY_4H
 
@@ -114,7 +116,7 @@ class PortfolioEngineConfig:
 
     def __post_init__(self) -> None:
         cap = self.max_symbol_weight
-        if cap is not None and (not math.isfinite(cap) or cap <= 0):
+        if cap is not None and (not _is_real_number(cap) or cap <= 0):
             raise ValueError("max_symbol_weight must be finite and positive")
 
     def to_dict(self) -> dict[str, Any]:

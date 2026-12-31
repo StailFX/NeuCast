@@ -254,7 +254,8 @@ def step_sniper(
     horizon_cost_gate: bool = False, allow_new_entries: bool = True,
 ) -> list[dict]:
     """Advance a dedicated JSON substate using chronological proxy quotes only."""
-    allow_new_entries = allow_new_entries and sniper_entries_enabled()
+    env_enabled = sniper_entries_enabled()
+    allow_new_entries = bool(allow_new_entries) and env_enabled
     bots = state.setdefault("bots", {c.bot_id: _account() for c in _CONFIGS})
     seen = state.setdefault("seen", {})
     pending = state.setdefault("pending", {})
