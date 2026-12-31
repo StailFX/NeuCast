@@ -3,8 +3,8 @@
 Eliminates Python/numpy/scikit-learn pickle incompatibilities and pickle RCE
 risks by serializing ONLY:
   1. ``model.cbm``    — Native CatBoost binary format (portable arm64 <-> x86_64)
-  2. ``bundle.json``  — Exact z-score scaler, L2 LogReg weights, isotonic
-                        calibration knots (evaluated via ``np.interp``),
+  2. ``bundle.json``  — Exact z-score scaler, L2 LogReg weights, calibration
+                        parameters (isotonic knots, Platt or temperature),
                         split-conformal return-bps bounds, hysteresis thresholds,
                         and 101-quantile reference feature ECDFs for ``median_ks``
                         drift monitoring.
@@ -190,6 +190,45 @@ def build_symbol_features_and_targets(
     return X_all, meta
 
 
+def _logit(raw: np.ndarray) -> np.ndarray:
+    p = np.clip(np.asarray(raw, dtype=float), 1e-4, 1 - 1e-4)
+    return np.log(p / (1 - p))
+
+
+def fit_platt_calibration(p_raw: np.ndarray, y: np.ndarray) -> tuple[float, float]:
+    """Fit on validation probabilities only."""
+    from sklearn.linear_model import LogisticRegression
+
+    fit = LogisticRegression(C=5.0).fit(_logit(p_raw).reshape(-1, 1), y)
+    return float(fit.coef_[0, 0]), float(fit.intercept_[0])
+
+
+def _calibration_type(spec: dict[str, Any]) -> str:
+    mode = spec.get("calibration_type", "isotonic")
+    if mode == "isotonic":
+        return mode
+    if mode not in ("platt", "temperature"):
+        raise ValueError(f"Unknown calibration_type: {mode!r}")
+    for key in (("platt_a", "platt_b") if mode == "platt" else ("temp_T",)):
+        value = spec.get(key)
+        if type(value) not in (int, float) or not np.isfinite(value) or (key == "temp_T" and value <= 0):
+            raise ValueError(f"Invalid {key}")
+    return mode
+
+
+def _calibrate(raw: np.ndarray, spec: dict[str, Any]) -> np.ndarray:
+    mode = _calibration_type(spec)
+    if mode == "isotonic":
+        return np.clip(np.interp(raw, spec["isotonic_x"], spec["isotonic_y"]), 0.01, 0.99)
+    logit = _logit(raw)
+    with np.errstate(over="ignore"):
+        if mode == "platt":
+            z = spec["platt_a"] * logit + spec["platt_b"]
+        else:
+            z = logit / spec["temp_T"]
+    return np.clip(1 / (1 + np.exp(-np.clip(z, -30, 30))), 1e-4, 1 - 1e-4)
+
+
 @dataclass
 class PortableHFTBundle:
     """Loaded portable HFT model bundle ready for fast pickle-free inference."""
@@ -218,6 +257,7 @@ class PortableHFTBundle:
                 raise ValueError(f"SHA-256 mismatch on {trees}")
 
         spec = json.loads(spec_bytes.decode("utf-8"))
+        _calibration_type(spec)
         cb = CatBoostClassifier()
         cb.load_model(str(bdir / "model.cbm"))
         return cls(bundle_dir=bdir, manifest=manifest, spec=spec, cb_model=cb)
@@ -236,7 +276,7 @@ class PortableHFTBundle:
         return list(self.spec["feature_columns"])
 
     def predict_proba_up(self, X_df: pd.DataFrame) -> np.ndarray:
-        """Return calibrated P(up) in [0, 1] using CatBoost + L2 LogReg + Isotonic knots."""
+        """Return calibrated P(up) in [0, 1] using the calibrated CatBoost + L2 LogReg blend."""
         return self.predict_proba_up_array(X_df[self.feature_columns].to_numpy(dtype=float))
 
     def predict_proba_up_array(self, values: np.ndarray) -> np.ndarray:
@@ -266,13 +306,20 @@ class PortableHFTBundle:
         w_cb = float(self.spec["blend_w_cb"])
         p_raw = w_cb * p_cb + (1.0 - w_cb) * p_lr
 
-        iso_x = np.asarray(self.spec["isotonic_x"], dtype=float)
-        iso_y = np.asarray(self.spec["isotonic_y"], dtype=float)
-        return np.clip(np.interp(p_raw, iso_x, iso_y), 0.01, 0.99)
+        return _calibrate(p_raw, self.spec)
 
-    def predict_expected_return_bps(self, p_up: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    def predict_expected_return_bps(
+        self, p_up: np.ndarray, realized_abs_bps: float | np.ndarray | None = None,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Map calibrated P(up) to expected move in bps and 90% split-conformal bounds."""
-        mean_abs = float(self.spec["mean_abs_move_bps"])
+        if realized_abs_bps is None:
+            mean_abs = float(self.spec["mean_abs_move_bps"])
+        else:
+            mean_abs = np.asarray(realized_abs_bps, dtype=float)
+            if not np.all(np.isfinite(mean_abs) & (mean_abs > 0)):
+                raise ValueError("realized_abs_bps must be finite and positive")
+            if self.spec.get("bar_minutes") == 1:
+                mean_abs = np.clip(mean_abs, 1.5, 35.0)
         exp_bps = (2.0 * p_up - 1.0) * mean_abs
         q05 = float(self.spec["conformal_q05_bps"])
         q95 = float(self.spec["conformal_q95_bps"])
@@ -325,6 +372,7 @@ def train_portable_hft_bundle(
     bar_minutes: int,
     output_root: Path,
     bundle_version: str = "20261225_23d_v1",
+    calibration_mode: str = "isotonic",
     deadband_bps: float = 0.25,
 ) -> dict[str, Any]:
     """Train, calibrate, audit, and serialize one portable HFT bundle on MacBook."""
@@ -333,6 +381,8 @@ def train_portable_hft_bundle(
     from sklearn.metrics import roc_auc_score
     from app.highfreq.execution_simulator import simulate_hysteresis_positions
 
+    if calibration_mode not in ("isotonic", "platt"):
+        raise ValueError("calibration_mode must be isotonic or platt")
     X_all, meta = build_symbol_features_and_targets(
         bars_by_symbol, symbol, bar_minutes=bar_minutes, deadband_bps=deadband_bps,
     )
@@ -398,17 +448,22 @@ def train_portable_hft_bundle(
     p_raw_val = best_w * p_cb_val + (1.0 - best_w) * p_lr_val
     p_raw_ho = best_w * p_cb_ho + (1.0 - best_w) * p_lr_ho
 
-    # Fit monotone Isotonic calibration strictly on validation fold
-    iso = IsotonicRegression(y_min=0.02, y_max=0.98, out_of_bounds="clip")
-    iso.fit(p_raw_val, y_val.astype(float))
-    iso_x = [float(x) for x in iso.X_thresholds_]
-    iso_y = [float(y) for y in iso.y_thresholds_]
-    if len(iso_x) < 2:
-        iso_x = [0.0, 1.0]
-        iso_y = [0.45, 0.55]
+    # Fit strictly on the validation fold. Keep the legacy serialized keys unchanged.
+    if calibration_mode == "platt":
+        a, b = fit_platt_calibration(p_raw_val, y_val)
+        calibration = dict(calibration_type="platt", platt_a=a, platt_b=b)
+    else:
+        iso = IsotonicRegression(y_min=0.02, y_max=0.98, out_of_bounds="clip")
+        iso.fit(p_raw_val, y_val.astype(float))
+        iso_x = [float(x) for x in iso.X_thresholds_]
+        iso_y = [float(y) for y in iso.y_thresholds_]
+        if len(iso_x) < 2:
+            iso_x = [0.0, 1.0]
+            iso_y = [0.45, 0.55]
+        calibration = dict(isotonic_x=iso_x, isotonic_y=iso_y)
 
-    p_cal_val = np.clip(np.interp(p_raw_val, iso_x, iso_y), 0.01, 0.99)
-    p_cal_ho = np.clip(np.interp(p_raw_ho, iso_x, iso_y), 0.01, 0.99)
+    p_cal_val = _calibrate(p_raw_val, calibration)
+    p_cal_ho = _calibrate(p_raw_ho, calibration)
 
     # Split-conformal 90% return-bps interval on validation fold
     mean_abs_bps = float(np.mean(np.abs(r_tr)))
@@ -445,15 +500,10 @@ def train_portable_hft_bundle(
 
     # Evaluate hysteresis on contiguous holdout window (including neutral bars!)
     ho_bar_start = int(ho_rows[0])
-    p_full_ho = np.clip(
-        np.interp(
-            best_w * cb.predict_proba(X_np[ho_bar_start:])[:, 1]
-            + (1.0 - best_w) * lr.predict_proba(np.clip((X_np[ho_bar_start:] - mean) / std, -8.0, 8.0))[:, 1],
-            iso_x,
-            iso_y,
-        ),
-        0.01,
-        0.99,
+    p_full_ho = _calibrate(
+        best_w * cb.predict_proba(X_np[ho_bar_start:])[:, 1]
+        + (1.0 - best_w) * lr.predict_proba(np.clip((X_np[ho_bar_start:] - mean) / std, -8.0, 8.0))[:, 1],
+        calibration,
     )
     r_full_ho = np.nan_to_num(meta["return_bps"].to_numpy(dtype=float)[ho_bar_start:], nan=0.0)
     sim_0bp = simulate_hysteresis_positions(
@@ -495,8 +545,7 @@ def train_portable_hft_bundle(
         "logreg_coef": [float(v) for v in lr.coef_[0]],
         "logreg_intercept": float(lr.intercept_[0]),
         "blend_w_cb": float(best_w),
-        "isotonic_x": iso_x,
-        "isotonic_y": iso_y,
+        **calibration,
         "mean_abs_move_bps": mean_abs_bps,
         "conformal_q05_bps": q05_bps,
         "conformal_q95_bps": q95_bps,

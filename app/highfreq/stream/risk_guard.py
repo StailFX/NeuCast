@@ -10,7 +10,7 @@ from typing import Any, Sequence
 from .execution import _HORIZONS, _SYMBOLS
 
 _REJECTION_REASONS = (
-    "duplicate_intent", "gross_notional_cap", "kill_switch", "no_change",
+    "daily_turnover_cap", "duplicate_intent", "gross_notional_cap", "kill_switch", "no_change",
     "rate_limit", "spread_circuit_breaker", "stale_quote", "symbol_notional_cap",
 )
 
@@ -33,10 +33,13 @@ class RiskLimits:
     max_orders_per_60s: int = 45
     max_quote_age_ms: int = 500
     max_spread_bps: float = 25.0
+    max_daily_turnover_usd: float | None = None
 
     def __post_init__(self):
         for field in fields(self):
             value = getattr(self, field.name)
+            if field.name == "max_daily_turnover_usd" and value is None:
+                continue
             if not _finite(value) or value <= 0 or (field.type is int and type(value) is not int):
                 raise ValueError(f"Invalid {field.name}")
 
@@ -59,6 +62,7 @@ class PreTradeRiskGuard:
         self._positions, self._marks, self._last_close = {}, {}, {}
         self._orders, self._rejected = deque(), dict.fromkeys(_REJECTION_REASONS, 0)
         self._approved, self._now = 0, -1
+        self._daily_turnover_usd = 0.0
         self._drawdown = self._mismatch = self._pending = False
 
     @property
@@ -75,8 +79,10 @@ class PreTradeRiskGuard:
     def _observe(self, now, equity):
         if type(now) is not int or not _finite(now) or now < max(0, self._now) or not _finite(equity):
             raise ValueError("Invalid clock or equity")
-        if not self.kill_switch_active and now // 86_400_000 != self._now // 86_400_000:
-            self._high = equity
+        if now // 86_400_000 != self._now // 86_400_000:
+            self._daily_turnover_usd = 0.0
+            if not self.kill_switch_active:
+                self._high = equity
         self._now, self._equity = now, equity
         self._high = max(self._high, equity)  # includes UTC opening equity
         if equity <= 0 or equity <= self._high - self.limits.max_daily_drawdown_usd:
@@ -158,6 +164,9 @@ class PreTradeRiskGuard:
         if clamp:
             target_units = 0.0
         elif flip or abs(target_units) > abs(old):
+            if (limits.max_daily_turnover_usd is not None
+                    and self._daily_turnover_usd + abs(target_units - old) * mid_price > limits.max_daily_turnover_usd):
+                return self._reject("daily_turnover_cap")
             if reason := self._exposure_gate(key, target_units, spread_bps):
                 return self._reject(reason)
         while self._orders and self._orders[0] <= now_ms - 60_000:
@@ -168,6 +177,7 @@ class PreTradeRiskGuard:
             return self._reject("rate_limit")
         self._orders.append(now_ms)
         self._approved += 1
+        self._daily_turnover_usd += abs(target_units - old) * mid_price
         self._last_close[key], self._positions[key] = close_sec, target_units
         return RiskDecision(True, "approved", target_units, order_id, clamp)
 

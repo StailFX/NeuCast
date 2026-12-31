@@ -2,11 +2,12 @@
 
 Size at fixed $10k to isolate fee sensitivity. A weight is an exposure
 instruction, not a request to rebalance on each tick. Use microprice as a
-mid proxy, pay half the spread plus one bp each way. Fee scenarios assume
+mid proxy, pay half the spread plus profile slippage. Fee scenarios assume
 identical execution and do not claim maker queue priority or actual rebates.
 """
 
 import math
+from dataclasses import dataclass
 from itertools import groupby
 
 CAPITAL = 10_000.0
@@ -14,6 +15,37 @@ HORIZONS = {"1m": 60, "5m": 300, "15m": 900}
 FEES = {"rebate": -0.5, "zero": 0.0, "maker": 2.0, "retail": 5.0}
 SLIP_BPS = 1.0
 SYMBOLS = {"BTCUSDT", "ETHUSDT", "BNBUSDT"}
+
+
+@dataclass(frozen=True)
+class HFTConstraintProfile:
+    cost_k: float = 1.0
+    fee_ref_bps: float = FEES["maker"]
+    slip_bps: float = SLIP_BPS
+    max_spread_bps: float | None = None
+    max_daily_turnover_x: float | None = None
+    daily_dd_kill_pct: float | None = None
+    post_loss_cooldown_bars: int = 0
+    fee_tier: str = "maker"
+
+    def cost_bps(self, spread):
+        return self.cost_k * (spread + 2 * (self.fee_ref_bps + self.slip_bps))
+
+
+HFT_PROFILES = {
+    "legacy": HFTConstraintProfile(),
+    "retail": HFTConstraintProfile(cost_k=1.5, max_spread_bps=3.0, max_daily_turnover_x=6.0,
+                                    daily_dd_kill_pct=0.50, post_loss_cooldown_bars=1),
+    "fund_mm": HFTConstraintProfile(fee_ref_bps=0.0, slip_bps=0.5, max_spread_bps=3.0,
+                                    max_daily_turnover_x=25.0, daily_dd_kill_pct=0.75,
+                                    post_loss_cooldown_bars=1, fee_tier="rebate"),
+}
+
+
+def hft_constraints(name: str) -> HFTConstraintProfile:
+    if not isinstance(name, str) or name not in HFT_PROFILES:
+        raise ValueError(f"Invalid hft_profile: {name!r}")
+    return HFT_PROFILES[name]
 
 
 def _book():
@@ -27,9 +59,13 @@ def _book():
     }
 
 
-def _update_equity(book):
-    base = (CAPITAL + book["gross_pnl_usd"] + book["funding_usd"]
+def _base_equity(book):
+    return (CAPITAL + book["gross_pnl_usd"] + book["funding_usd"]
             - book["spread_usd"] - book["slippage_usd"])
+
+
+def _update_equity(book):
+    base = _base_equity(book)
     for tier in FEES:
         eq = base - book["fees_usd"][tier]
         peak = max(eq, book["peak_usd"][tier])
@@ -38,27 +74,82 @@ def _update_equity(book):
         book["max_dd_pct"][tier] = min(book["max_dd_pct"][tier], 100 * (eq / peak - 1))
 
 
-def _fill(book, s, tick, variant):
+def _roll_day(book, ts, profile):
+    day = ts // 86400
+    if day > book.get("day_utc", -1):
+        book.update(day_utc=day, day_turnover_usd=0.0,
+                    day_start_equity_usd=book["equity_usd"][profile.fee_tier])
+        book.setdefault("cooldown_until_sec", {})
+        book.setdefault("block_reasons", {})
+        book.setdefault("entry_price", {})
+
+
+def _block_reason(book, s, tick, variant, profile, target, turnover):
+    spread = tick["spread_bps"]
+    if profile.max_spread_bps is not None and spread > profile.max_spread_bps:
+        return "spread"
+    if profile.daily_dd_kill_pct is not None:
+        # Include the current mark and earlier fills even within this second.
+        equity = _base_equity(book) - book["fees_usd"][profile.fee_tier]
+        start = book["day_start_equity_usd"]
+        if start <= 0 or equity <= start * (1 - profile.daily_dd_kill_pct / 100):
+            return "daily_dd"
+    if (profile.max_daily_turnover_x is not None
+            and book["day_turnover_usd"] + turnover > profile.max_daily_turnover_x * CAPITAL):
+        return "daily_turnover"
+    if profile.post_loss_cooldown_bars and tick["ts_sec"] < book["cooldown_until_sec"].get(s["symbol"], 0):
+        return "cooldown"
+    if variant == "gated" and s["pred_bps"] * (1 if target > 0 else -1) <= profile.cost_bps(spread):
+        return "cost"
+    return None
+
+
+def _track_leg(book, s, ts, previous, units, price, profile):
+    """Average fee-inclusive entry basis across adds, retaining it across reductions."""
+    symbol = s["symbol"]
+    entries = book["entry_price"]
+    fee = FEES[profile.fee_tier] / 1e4
+    if previous and previous * units <= 0:
+        basis = entries.pop(symbol, None)
+        exit_price = price * (1 - fee if previous > 0 else 1 + fee)
+        if basis is not None and previous * (exit_price - basis) < 0:
+            book["cooldown_until_sec"][symbol] = ts + profile.post_loss_cooldown_bars * HORIZONS[s["horizon"]]
+        previous = 0
+    if abs(units) > abs(previous):
+        entry = price * (1 + fee if units > 0 else 1 - fee)
+        entries[symbol] = (entries.get(symbol, entry) * previous + entry * (units - previous)) / units
+
+
+def _fill(book, s, tick, variant, profile):
     symbol = s["symbol"]
     mid, spread = tick["microprice"], tick["spread_bps"]
     old = book["positions"].get(symbol, 0.0)
-    # Pending decisions persisted before separate hysteresis used a shared target.
     target = s.get("gated_weight", s["weight"]) if variant == "gated" else s["weight"]
-    if variant == "gated" and (old * target < 0 or abs(target) > abs(old)):
-        # Price the round trip, including the cost of closing a new position.
-        cost = spread + 2 * (SLIP_BPS + FEES["maker"])
-        if s["pred_bps"] * (1 if target > 0 else -1) <= cost:
-            book["n_blocked"] += 1
-            target = 0.0 if old * target < 0 else old
     if old == target:
         return None
 
+    previous = book["units"].get(symbol, 0.0)
     units = target * CAPITAL / mid
-    delta = units - book["units"].get(symbol, 0.0)
-    price = mid * (1 + math.copysign((spread / 2 + SLIP_BPS) / 1e4, delta))
+    delta = units - previous
+    price = mid * (1 + math.copysign((spread / 2 + profile.slip_bps) / 1e4, delta))
     turnover = abs(delta) * price
+    if old * target < 0 or abs(target) > abs(old):
+        reason = _block_reason(book, s, tick, variant, profile, target, turnover)
+        if reason:
+            book["n_blocked"] += 1
+            counts = book["block_reasons"]
+            counts[reason] = counts.get(reason, 0) + 1
+            if old * target >= 0:
+                return None
+            # Closing the old leg of a flip has the same execution side.
+            target = units = 0.0
+            delta = -previous
+            turnover = abs(delta) * price
+    if profile.post_loss_cooldown_bars:
+        _track_leg(book, s, tick["ts_sec"], previous, units, price, profile)
+    book["day_turnover_usd"] += turnover
     book["spread_usd"] += abs(delta) * mid * spread / 2e4
-    book["slippage_usd"] += abs(delta) * mid * SLIP_BPS / 1e4
+    book["slippage_usd"] += abs(delta) * mid * profile.slip_bps / 1e4
     book["turnover_usd"] += turnover
     for tier, fee in FEES.items():
         book["fees_usd"][tier] += turnover * fee / 1e4
@@ -101,7 +192,7 @@ def _queue(state, signals):
         })
 
 
-def _advance(state, t, events):
+def _advance(state, t, events, profile=HFT_PROFILES["legacy"]):
     symbol, ts = t["symbol"], t["ts_sec"]
     price, spread = t["microprice"], t["spread_bps"]
     if not (symbol in SYMBOLS and math.isfinite(price) and price > 0 and 0 <= spread < 1e4):
@@ -125,6 +216,7 @@ def _advance(state, t, events):
     last.update(ts_sec=ts, mid=price)
     for variant in ("books", "gated"):
         for book in state[variant].values():
+            _roll_day(book, ts, profile)
             units = book["units"].get(symbol, 0.0)
             book["gross_pnl_usd"] += change * units
             book["funding_usd"] -= funding * units
@@ -139,14 +231,16 @@ def _advance(state, t, events):
             if ts - s["decision_sec"] > 15 or ts >= s["close_sec"] + HORIZONS[hz]:
                 book["n_expired"] += 1
             else:
-                fill = _fill(book, s, t, variant)
+                fill = _fill(book, s, t, variant, profile)
                 if fill:
                     events.append(fill)
     return True
 
 
-def step_hft(state, signals, ticks):
+def step_hft(state, signals, ticks, *, profile: str | HFTConstraintProfile | None = None):
     """Process sorted one-second snapshots. Return only newly simulated fills."""
+    if not isinstance(profile, HFTConstraintProfile):
+        profile = hft_constraints("legacy" if profile is None else profile)
     if not state:
         state.update(is_paper_only=True, pending={}, seen={}, quotes={},
                      books={h: _book() for h in HORIZONS}, gated={h: _book() for h in HORIZONS})
@@ -155,7 +249,7 @@ def step_hft(state, signals, ticks):
     for _, batch in groupby(ticks, key=lambda t: t["ts_sec"]):
         changed = False
         for tick in batch:
-            changed |= _advance(state, tick, events)
+            changed |= _advance(state, tick, events, profile)
         if changed:
             for variant in ("books", "gated"):
                 for book in state[variant].values():

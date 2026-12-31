@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any, NamedTuple
 
 from app.highfreq import forward_runner, multi_horizon_arena as arena
-from app.highfreq.forward_hft import FEES, SLIP_BPS
+from app.highfreq.forward_hft import CAPITAL, hft_constraints
 from app.highfreq.futures_runner import fetch_rest_mark_prices
 from app.highfreq.stream.book_seeder import BookReseedController
 from app.highfreq.stream.bridge import StreamBridge
@@ -81,12 +81,35 @@ def _parse_auto_watermark_ms(raw: str | None) -> int | None:
     return val
 
 
+def _env_options() -> dict[str, Any]:
+    return dict(
+        hft_profile=os.getenv("NEUCAST_HFT_PROFILE", "legacy"),
+        native_ws=os.getenv("NEUCAST_NATIVE_WS") == "1",
+        sim_execution=os.getenv("NEUCAST_SIM_EXECUTION") == "1",
+        sim_variant=os.getenv("NEUCAST_SIM_VARIANT", "books"),
+        compact_bars=os.getenv("NEUCAST_COMPACT_BARS") == "1",
+        rust_models=os.getenv("NEUCAST_RUST_MODELS") == "1",
+        fast_feeds=os.getenv("NEUCAST_FAST_FEEDS") == "1",
+        fast_spot=os.getenv("NEUCAST_FAST_SPOT") == "1",
+        book_ticker_standalone=os.getenv("NEUCAST_BOOK_TICKER_STANDALONE") == "1",
+        auto_watermark_ms=_parse_auto_watermark_ms(os.getenv("NEUCAST_AUTO_WATERMARK_MS")),
+        perp_ws_klines=os.getenv("NEUCAST_PERP_WS_KLINES") == "1",
+        risk_guard=os.getenv("NEUCAST_RISK_GUARD") == "1",
+    )
+
+
 class StreamingDaemon:
+    @classmethod
+    def from_env(cls, dsn: str | None = None, **overrides: Any) -> StreamingDaemon:
+        options = {**_env_options(), **overrides}
+        hft_constraints(options["hft_profile"])
+        return cls(dsn if dsn is not None else os.environ["DATABASE_URL"], **options)
+
     def __init__(self, dsn: str, *, root: Path = DEFAULT_ROOT, prom_out: Path | None = None, binary: Path | str | None = None,
                  native_ws: bool = False, sim_execution: bool = False, compact_bars: bool = False,
                  rust_models: bool = False, fast_feeds: bool = False, fast_spot: bool = False,
                  book_ticker_standalone: bool = False, auto_watermark_ms: int | None = None,
-                 perp_ws_klines: bool = False, risk_guard: bool = False,
+                 perp_ws_klines: bool = False, risk_guard: bool = False, hft_profile: str = "legacy",
                  oi_refresh_sec: float = 300.0, sim_variant: str = "books",
                  hft_weights_root: Path = arena.DEFAULT_HFT_WEIGHTS, perp_weights_root: Path = arena.DEFAULT_PERP_WEIGHTS) -> None:
         if auto_watermark_ms is not None and (
@@ -97,6 +120,8 @@ class StreamingDaemon:
             raise ValueError("oi_refresh_sec must be positive and finite")
         if sim_variant not in ("books", "gated"):
             raise ValueError("sim_variant must be 'books' or 'gated'")
+        self.constraints = hft_constraints(hft_profile)
+        self.hft_profile = hft_profile
         self.oi_refresh_sec, self.sim_variant = oi_refresh_sec, sim_variant
         self.dsn, self.root, self.prom_out, self.binary = dsn, Path(root), prom_out, binary
         self.native_ws, self.sim_execution, self.compact_bars = native_ws, sim_execution, compact_bars
@@ -106,9 +131,19 @@ class StreamingDaemon:
         self.bridge: StreamBridge | None = None
         self.journal: ExecutionJournal | None = None
         self.risk: PreTradeRiskGuard | None = None
+        if risk_guard:
+            limits = RiskLimits(max_quote_age_ms=_MAX_QUOTE_AGE_MS)
+            if hft_profile != "legacy":
+                limits = RiskLimits(
+                    max_quote_age_ms=_MAX_QUOTE_AGE_MS,
+                    max_spread_bps=self.constraints.max_spread_bps,
+                    max_daily_drawdown_usd=CAPITAL * self.constraints.daily_dd_kill_pct / 100,
+                    max_daily_turnover_usd=CAPITAL * self.constraints.max_daily_turnover_x,
+                )
+            self.risk = PreTradeRiskGuard(limits, is_dry_run_only=True)
         self.book_seeder: BookReseedController | None = None
         self.perp_history_cache: PerpHistoryCache | None = PerpHistoryCache() if perp_ws_klines else None
-        self.cache = BundleCache(hft_weights_root, perp_weights_root)
+        self.cache = BundleCache(hft_weights_root, perp_weights_root, hft_profile=hft_profile)
         self.stop = asyncio.Event()
         self._state_lock = asyncio.Lock()
         self._bar_tasks: set[asyncio.Task[None]] = set()
@@ -134,15 +169,17 @@ class StreamingDaemon:
     def _sim_equity_usd(self) -> float:
         if self.state is None:
             return 10_000.0
-        books = self.state.get("hft", {}).get("books", {})
+        variant = "books" if self.hft_profile == "legacy" else self.sim_variant
+        tier = "taker" if self.hft_profile == "legacy" else self.constraints.fee_tier
+        books = self.state.get("hft", {}).get(variant, {})
         equities = [
-            float(b["equity_usd"]["taker"])
+            float(b["equity_usd"][tier])
             for b in books.values()
             if isinstance(b, dict)
             and isinstance(b.get("equity_usd"), dict)
-            and isinstance(b["equity_usd"].get("taker"), (int, float))
-            and not isinstance(b["equity_usd"].get("taker"), bool)
-            and math.isfinite(b["equity_usd"]["taker"])
+            and isinstance(b["equity_usd"].get(tier), (int, float))
+            and not isinstance(b["equity_usd"].get(tier), bool)
+            and math.isfinite(b["equity_usd"][tier])
         ]
         return min(equities) if equities else 10_000.0
 
@@ -187,8 +224,9 @@ class StreamingDaemon:
             max_age_ms = self.risk.limits.max_quote_age_ms if self.risk is not None else _MAX_QUOTE_AGE_MS
             # Missing or stale spreads permit only reductions, including the closing leg of a flip.
             spread = quote[1] if quote and quote[1] > 0 and quote[2] <= max_age_ms else math.inf
-            cost = spread + 2 * (SLIP_BPS + FEES["maker"])
-            if signal["pred_bps"] * (1 if target > 0 else -1) <= cost:
+            limit = self.constraints.max_spread_bps
+            if ((limit is not None and spread > limit)
+                    or signal["pred_bps"] * (1 if target > 0 else -1) <= self.constraints.cost_bps(spread)):
                 target = 0.0 if old * target < 0 else old
         return dict(signal, weight=target)
 
@@ -403,7 +441,7 @@ class StreamingDaemon:
                     return
                 if rows:
                     try:
-                        record_decisions(self.db, self.state, rows, oi_radar,
+                        record_decisions(self.db, self.state, rows, oi_radar, hft_profile=self.hft_profile,
                                          decision_wall_ms=decision_ms, infer_ms=infer_ms)
                     except BaseException:
                         if dispatched_any:
@@ -440,7 +478,7 @@ class StreamingDaemon:
                 if self.stop.is_set():
                     return
                 assert self.db is not None and self.state is not None
-                record_decisions(self.db, self.state, rows, list(self.oi_radar),
+                record_decisions(self.db, self.state, rows, list(self.oi_radar), hft_profile=self.hft_profile,
                                  decision_wall_ms=int(time.time() * 1000),
                                  infer_ms=(time.perf_counter_ns() - started) / 1_000_000.0)
                 self._metrics()
@@ -532,7 +570,8 @@ class StreamingDaemon:
             saved = self.state.get("hft", {}).get("quotes", {}).get(sym, {})
             if quote.ts_sec < saved.get("ts_sec", 0):
                 return
-            record_quotes(self.db, self.state, [message], now_sec=quote.ts_sec, flush_snapshot=True)
+            record_quotes(self.db, self.state, [message], now_sec=quote.ts_sec, flush_snapshot=True,
+                          hft_profile=self.hft_profile)
             self._risk_quotes[sym] = quote
             if self.risk is not None:
                 self._refresh_risk_marks(self._monotonic_risk_ms(recv_ms))
@@ -550,6 +589,9 @@ class StreamingDaemon:
         commands: list[tuple[dict[str, Any] | None, str]] = [(None, "ready")]
         if self.compact_bars:
             commands.append(({"op": "compact_bars"}, "compact_ready"))
+        if self.rust_models and not self.cache.supports_native_scoring():
+            LOG.info("Using Python scoring for gated or non-isotonic HFT bundles")
+            self.rust_models = False
         if self.rust_models:
             await asyncio.to_thread(self.cache.ensure_trees_json)
             self._hft_sig = self.cache.hft_active_signature()
@@ -716,7 +758,7 @@ class StreamingDaemon:
         self.cache.preload()
         self.db = open_db(self.root / "stream.sqlite3")
         try:
-            self.state = load_state(self.db)
+            self.state = load_state(self.db, hft_profile=self.hft_profile)
             if self.sim_execution:
                 if self.sim_variant == "gated":
                     self.journal = ExecutionJournal(self.root, filename="sim_execution_gated.jsonl")
@@ -725,7 +767,7 @@ class StreamingDaemon:
             if self.risk_guard:
                 if not self.sim_execution:
                     LOG.warning("NEUCAST_RISK_GUARD=1 enabled without NEUCAST_SIM_EXECUTION=1; risk guard will only export metrics")
-                self.risk = PreTradeRiskGuard(RiskLimits(max_quote_age_ms=_MAX_QUOTE_AGE_MS), is_dry_run_only=True)
+                assert self.risk is not None
                 self.risk.reconcile_positions(
                     self.journal.positions_units() if self.journal is not None else {},
                     equity_usd=self._sim_equity_usd(),
@@ -751,6 +793,9 @@ class StreamingDaemon:
                 self.db = None
 
 
+ForwardStreamDaemon = StreamingDaemon
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dsn", default=None)
@@ -763,17 +808,7 @@ def main() -> None:
     try:
         asyncio.run(StreamingDaemon(
             dsn, root=args.root, prom_out=args.prom_out, binary=args.binary,
-            native_ws=os.getenv("NEUCAST_NATIVE_WS") == "1",
-            sim_execution=os.getenv("NEUCAST_SIM_EXECUTION") == "1",
-            sim_variant=os.getenv("NEUCAST_SIM_VARIANT", "books"),
-            compact_bars=os.getenv("NEUCAST_COMPACT_BARS") == "1",
-            rust_models=os.getenv("NEUCAST_RUST_MODELS") == "1",
-            fast_feeds=os.getenv("NEUCAST_FAST_FEEDS") == "1",
-            fast_spot=os.getenv("NEUCAST_FAST_SPOT") == "1",
-            book_ticker_standalone=os.getenv("NEUCAST_BOOK_TICKER_STANDALONE") == "1",
-            auto_watermark_ms=_parse_auto_watermark_ms(os.getenv("NEUCAST_AUTO_WATERMARK_MS")),
-            perp_ws_klines=os.getenv("NEUCAST_PERP_WS_KLINES") == "1",
-            risk_guard=os.getenv("NEUCAST_RISK_GUARD") == "1",
+            **_env_options(),
         ).run())
     except KeyboardInterrupt:
         pass

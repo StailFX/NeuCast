@@ -44,7 +44,7 @@ def open_db(path: Path) -> sqlite3.Connection:
     return db
 
 
-def load_state(db: sqlite3.Connection) -> dict:
+def load_state(db: sqlite3.Connection, hft_profile: str = "legacy") -> dict:
     for sql in _DDL:
         db.execute(sql)
     if row := db.execute("SELECT payload FROM snapshot WHERE id=1").fetchone():
@@ -54,12 +54,13 @@ def load_state(db: sqlite3.Connection) -> dict:
         raise ValueError("Missing snapshot with existing ledger")
     else:
         state = {"schema": SCHEMA, "is_paper_only": True, "hft": {}, "sniper": {}, "n_signals": 0, "n_events": 0, "n_shadow_mismatches": 0, "decision_lag_ms": {}, "infer_latency_ms": {}, "candle_to_fill_lag_sec": {}, "tox_15m": {}}
-    step_hft(state.setdefault("hft", {}), [], [])
+    step_hft(state.setdefault("hft", {}), [], [], profile=hft_profile)
     step_sniper(state.setdefault("sniper", {}), [], [])
     return state
 
 
-def record_decisions(db: sqlite3.Connection, state: dict, raw_rows: list[dict], oi_radar: list[dict], *, decision_wall_ms: int, infer_ms: float) -> list[dict]:
+def record_decisions(db: sqlite3.Connection, state: dict, raw_rows: list[dict], oi_radar: list[dict], *,
+                     decision_wall_ms: int, infer_ms: float, hft_profile: str = "legacy") -> list[dict]:
     _check(state)
     if isinstance(decision_wall_ms, bool) or isinstance(infer_ms, bool) or not (math.isfinite(decision_wall_ms) and math.isfinite(infer_ms)):
         raise ValueError("Decision timing must be finite numbers")
@@ -85,7 +86,7 @@ def record_decisions(db: sqlite3.Connection, state: dict, raw_rows: list[dict], 
             state.setdefault("decision_lag_ms", {})[hz] = (state.get("decision_lag_ms", {}).get(hz, []) + [lag])[-300:]
             state.setdefault("infer_latency_ms", {})[hz] = (state.get("infer_latency_ms", {}).get(hz, []) + [infer_val])[-300:]
             state.setdefault("decisions", {})[hz] = r["decision_sec"]
-        events = step_hft(state["hft"], new, []) + step_sniper(state["sniper"], new, [])
+        events = step_hft(state["hft"], new, [], profile=hft_profile) + step_sniper(state["sniper"], new, [])
         state["n_signals"], state["updated_sec"] = int(state.get("n_signals", 0)) + len(new), decision_sec
         if new:
             state["last_decision_sec"] = decision_sec
@@ -93,13 +94,14 @@ def record_decisions(db: sqlite3.Connection, state: dict, raw_rows: list[dict], 
     return new
 
 
-def record_quotes(db: sqlite3.Connection, state: dict, ticks: list[dict], *, now_sec: int, flush_snapshot: bool = False) -> list[dict]:
+def record_quotes(db: sqlite3.Connection, state: dict, ticks: list[dict], *,
+                  now_sec: int, flush_snapshot: bool = False, hft_profile: str = "legacy") -> list[dict]:
     observed_ms = int(time.time() * 1000)
     _check(state)
     valid_ticks = [dict(t) for t in ticks if isinstance(t, dict) and _QUOTE_KEYS <= t.keys() and forward_runner.valid_quote(t, int(now_sec) + 5)]
     forward_runner.flag_stale_marks(state, valid_ticks)
     seed_quotes = forward_runner._seed_quotes(state)
-    events = step_hft(state["hft"], [], valid_ticks) + step_sniper(state["sniper"], [], valid_ticks)
+    events = step_hft(state["hft"], [], valid_ticks, profile=hft_profile) + step_sniper(state["sniper"], [], valid_ticks)
     lags = state.setdefault("candle_to_fill_lag_sec", {})
     for e in events:
         if e.get("event") == "HFT_FILL":
