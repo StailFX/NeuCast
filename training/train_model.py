@@ -21,12 +21,13 @@ NeuCast — Скрипт обучения ансамблевой модели.
 """
 
 import argparse
+import json
+import os
+import pickle
 import numpy as np
 import pandas as pd
 import yfinance as yf
 import pywt
-import pickle
-import json
 from sklearn.preprocessing import MinMaxScaler
 from sklearn.linear_model import Ridge
 from sklearn.metrics import mean_absolute_error, mean_squared_error
@@ -34,7 +35,7 @@ import tensorflow as tf
 from tensorflow.keras.models import Model
 from tensorflow.keras.layers import (
     LSTM, Dense, Dropout, Bidirectional, BatchNormalization,
-    Input, Layer, Multiply, Permute, RepeatVector, Flatten, Lambda
+    Input, Layer
 )
 from tensorflow.keras.callbacks import EarlyStopping, ReduceLROnPlateau, ModelCheckpoint
 
@@ -213,7 +214,7 @@ def main():
 
     # ---- Load data ----
     print(f"\n{'='*60}")
-    print(f"  NeuCast — Ensemble Training Pipeline")
+    print("  NeuCast — Ensemble Training Pipeline")
     print(f"{'='*60}")
     print(f"\nТикер: {args.ticker}")
     print(f"Период: {args.start} — {args.end}")
@@ -248,7 +249,7 @@ def main():
     X_bst, y_bst = make_boosting_features(scaled)
     X_tr_b, y_tr_b = X_bst[:train_end - SEQ_LEN], y_bst[:train_end - SEQ_LEN]
     X_va_b, y_va_b = X_bst[train_end - SEQ_LEN:val_end - SEQ_LEN], y_bst[train_end - SEQ_LEN:val_end - SEQ_LEN]
-    X_te_b, y_te_b = X_bst[val_end - SEQ_LEN:], y_bst[val_end - SEQ_LEN:]
+    X_te_b = X_bst[val_end - SEQ_LEN:]
 
     print(f"\nSplit: Train={len(X_tr_s)}, Val={len(X_va_s)}, Test={len(X_te_s)}")
 
@@ -453,17 +454,17 @@ def main():
     print_metrics("ENSEMBLE (Stacking)", y_test_real, ensemble_real)
 
     print(f"\n{'='*60}")
-    print(f"  Файлы:")
+    print("  Файлы:")
     print(f"    LSTM модель:      {args.output}")
     if has_catboost:
-        print(f"    CatBoost модель:  catboost_model.cbm")
+        print("    CatBoost модель:  catboost_model.cbm")
     if has_xgboost:
-        print(f"    XGBoost модель:   xgboost_model.json")
-    print(f"    Мета-модель:      meta_model.pkl")
-    print(f"    Скейлер:          scaler.pkl")
-    print(f"    Конфиг ансамбля:  ensemble_config.json")
+        print("    XGBoost модель:   xgboost_model.json")
+    print("    Мета-модель:      meta_model.pkl")
+    print("    Скейлер:          scaler.pkl")
+    print("    Конфиг ансамбля:  ensemble_config.json")
     print(f"{'='*60}")
-    print(f"\nДля использования перезапустите app.py")
+    print("\nДля использования перезапустите app.py")
 
 
 if __name__ == "__main__":

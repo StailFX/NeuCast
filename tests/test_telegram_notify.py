@@ -14,10 +14,8 @@ A small synchronous notifier reused for ad-hoc operational alerts
 from __future__ import annotations
 
 import json
-from pathlib import Path
 from unittest.mock import patch, MagicMock
 
-import pytest
 
 from tools.telegram_notify import main, send_telegram
 

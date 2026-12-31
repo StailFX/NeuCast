@@ -31,7 +31,7 @@ import json
 import logging
 import math
 from dataclasses import asdict
-from datetime import datetime, timedelta, timezone
+from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
 logger = logging.getLogger(__name__)

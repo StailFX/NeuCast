@@ -23,7 +23,7 @@ new ``pytest-asyncio`` dependency.
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from typing import Any, Optional
 from unittest.mock import AsyncMock, MagicMock
 
@@ -31,11 +31,9 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from app.highfreq.feature_pipeline import FEATURE_COLUMNS
 from app.highfreq.paper_trader import PaperTrade, PaperTrader, PaperTraderConfig
 from app.highfreq.paper_trader_runner import (
     BAR_GRACE_SECONDS,
-    LOOKBACK_SECONDS,
     _ShutdownFlag,
     bar_close_ts_for,
     fetch_recent_seconds,

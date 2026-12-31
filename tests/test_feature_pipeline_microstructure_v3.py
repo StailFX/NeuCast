@@ -245,7 +245,6 @@ def test_predictor_expected_columns_for_v3(tmp_path):
     metrics-reload path runs without needing a real .cbm file
     (we never call ``predict`` so the empty weights path is fine)."""
     import json as _json
-    from pathlib import Path
     from app.highfreq.feature_pipeline_microstructure_v3 import (
         microstructure_v3_feature_columns,
     )

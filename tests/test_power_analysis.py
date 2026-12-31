@@ -115,5 +115,5 @@ def test_grid_table_n_values_decrease_with_higher_acc():
     """In any column, higher target_acc → smaller n. Visual sanity."""
     out = grid_table(target_accs=(0.51, 0.55, 0.60), powers=(0.80,))
     # Just verify the table has 3 data rows + header structure.
-    rows = [l for l in out.splitlines() if l.startswith("| **0.")]
+    rows = [line for line in out.splitlines() if line.startswith("| **0.")]
     assert len(rows) == 3

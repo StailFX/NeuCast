@@ -12,15 +12,14 @@ import pandas as pd
 import yfinance as yf
 import uvicorn
 
-logger = logging.getLogger(__name__)
-
 from fastapi import FastAPI, Request, Form, HTTPException, Depends, WebSocket, WebSocketDisconnect
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import HTMLResponse, StreamingResponse, RedirectResponse, PlainTextResponse, Response, JSONResponse
+from fastapi.responses import HTMLResponse, RedirectResponse, PlainTextResponse, Response, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.middleware.gzip import GZipMiddleware
+from starlette.middleware.trustedhost import TrustedHostMiddleware as _TrustedHostMW
 from starlette.types import ASGIApp, Receive, Scope, Send
 from sqlalchemy.orm import Session
 
@@ -34,6 +33,8 @@ from app.portfolio import optimize_portfolio
 from app import telegram_bot
 from app.user_errors import friendly_error
 from app.highfreq.web import router as highfreq_router
+
+logger = logging.getLogger(__name__)
 
 # ── Paths ──
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -52,7 +53,6 @@ app = FastAPI()
 # config; in real prod nginx terminates TLS and rewrites Host so
 # the FastAPI sees only the canonical names.
 # ──────────────────────────────────────────────────────────────────────
-from starlette.middleware.trustedhost import TrustedHostMiddleware as _TrustedHostMW
 
 _NEUCAST_TRUSTED_HOSTS = [
     h.strip() for h in os.getenv(
@@ -1182,9 +1182,10 @@ async def predict(
                         "request": request, "error": str(e), "ensemble": True,
                     })
 
-                # Передаём use_foundation через partial-style lambda (run_in_executor
+                # Передаём use_foundation через локальную функцию (run_in_executor
                 # не принимает kwargs напрямую).
-                _run = lambda: run_prediction(df, days_ahead, use_foundation=use_foundation_bool)
+                def _run():
+                    return run_prediction(df, days_ahead, use_foundation=use_foundation_bool)
                 result = await loop.run_in_executor(None, _run)
                 _prediction_cache[cache_key] = (result, df, time.time())
                 if len(_prediction_cache) > 20:
@@ -1553,8 +1554,8 @@ async def _render_success_result(async_result, request, db, user, role):
             "request": request, "error": result["error"], "ensemble": True,
         })
 
-    # Reconstruct df from JSON
-    df = pd.read_json(io.StringIO(result.pop("_df_json")))
+    # Drop serialized DataFrame payload before downstream processing
+    result.pop("_df_json", None)
 
     # Reconstruct numpy arrays
     for key in ["y_act", "y_pred"]:
@@ -1842,9 +1843,9 @@ async def download_csv(ticker: str, start_date: str, end_date: str, days_ahead: 
             pct = 100 * err / a if a != 0 else 0
             rows.append([d, a, p, err, pct])
 
-        for d, p, u, l in zip(result["future_dates"], result["future_preds"],
-                              result["future_upper"], result["future_lower"]):
-            rows.append([d, "", p, "", "", u, l])
+        for d, p, u, lo in zip(result["future_dates"], result["future_preds"],
+                               result["future_upper"], result["future_lower"]):
+            rows.append([d, "", p, "", "", u, lo])
 
         cols = ["date", "actual", "predicted", "abs_error", "pct_error"]
         if result["future_upper"]:

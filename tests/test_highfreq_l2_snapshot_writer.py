@@ -15,9 +15,6 @@ import pytest
 
 from app.highfreq.l2_consumer import L2Snapshot
 from app.highfreq.l2_snapshot_writer import (
-    DEFAULT_FLUSH_BATCH,
-    DEFAULT_SAMPLE_EVERY_N,
-    DEFAULT_TOP_N,
     L2SnapshotWriter,
 )
 

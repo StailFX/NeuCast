@@ -7,7 +7,6 @@ model masquerade as merely "noisy".
 """
 from __future__ import annotations
 
-import math
 
 import pytest
 

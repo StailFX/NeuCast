@@ -42,7 +42,6 @@ from __future__ import annotations
 
 import argparse
 import math
-import sys
 from typing import Iterable
 
 # scipy.stats.norm percentile for one-sided z. We use scipy if

@@ -72,7 +72,6 @@ import logging
 import os
 import sys
 import time
-from datetime import datetime, timezone
 from typing import Any
 from urllib.error import URLError
 from urllib.request import Request, urlopen
@@ -304,7 +303,6 @@ def _format_fee_tiers_response(symbol: str, n_trades: int,
     for t in tiers:
         pnl = t["pnl_usd"]
         emoji = "🟢" if pnl > 0 else ("🔴" if pnl < 0 else "⚪")
-        bps_total = t["pnl_bps_avg"] * t["n_trades"]
         fee_str = f"{t['fee_bps_per_side']:+.1f}bp/side"
         lines.append(
             f"{emoji} <b>{t['tier']:>10}</b>  <code>{fee_str}</code>\n"

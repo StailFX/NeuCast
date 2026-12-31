@@ -4,7 +4,6 @@ poller (release S phase 3).  We don't hit live Binance in unit tests;
 is exercised by an integration smoke test that's marked slow."""
 from __future__ import annotations
 
-import json
 
 import pytest
 

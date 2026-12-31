@@ -11,10 +11,8 @@ Pin:
 from __future__ import annotations
 
 import json
-import math
 from datetime import datetime, timezone
 
-import pytest
 
 from app.highfreq.trainer import TrainingReport
 from app.highfreq.training_history import (

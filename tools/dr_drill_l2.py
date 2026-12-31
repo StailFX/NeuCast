@@ -183,7 +183,6 @@ def _restore_into_test_table(conn, df, *, symbol: str, day: date) -> int:
     Uses CREATE TABLE IF NOT EXISTS so reruns don't spam errors. Each
     drill clears its own (symbol, day) before re-inserting — idempotent.
     """
-    import pandas as pd  # lazy
     next_day = day + timedelta(days=1)
 
     with conn.cursor() as cur:

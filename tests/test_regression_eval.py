@@ -21,7 +21,6 @@ from tools.regression_eval import (
     _fmt_or_dash,
     _r2,
     _safe_corr,
-    _spearman_corr,
     _threshold_slice,
     render_markdown_report,
 )

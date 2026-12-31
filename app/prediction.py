@@ -7,7 +7,6 @@ os.environ.setdefault("TF_USE_LEGACY_KERAS", "1")
 
 import json
 import hashlib
-import pickle
 import logging
 import numpy as np
 import pandas as pd
@@ -1271,7 +1270,6 @@ def run_prediction(df: pd.DataFrame, days_ahead: int, sentiment_score: float = 0
     # подстроится под новый "stretch" magnitude через coefs.
     # Длина train/val укорачивается на (MAX_H - 1); X тоже урезается с конца.
     if MULTIHORIZON_ENABLED and len(MULTIHORIZON_HORIZONS) > 1:
-        max_h = max(MULTIHORIZON_HORIZONS)
         # train slice
         y_train_mh = _apply_multihorizon_target(y_bst_train_sel, MULTIHORIZON_HORIZONS)
         if len(y_train_mh) >= 50:  # минимум разумно для обучения
@@ -1438,10 +1436,6 @@ def run_prediction(df: pd.DataFrame, days_ahead: int, sentiment_score: float = 0
     # Validation slice (внутри train, но не использовался для подгонки весов моделей)
     val_actual_prices = close_prices[SEQ_LEN + val_split_idx: SEQ_LEN + train_seq_end]
     val_prev = prev_prices_full[val_split_idx:train_seq_end]
-
-    # Test slice (для метрик в UI; в подсчёте весов НЕ участвует)
-    test_actual_prices = close_prices[SEQ_LEN + train_seq_end:]
-    test_prev = prev_prices_full[train_seq_end:]
 
     val_preds_ret = {"TCN": tcn_pred_returns[val_split_idx:train_seq_end]} if tcn_pred_returns is not None else {}
     test_preds_ret = {"TCN": tcn_pred_returns[train_seq_end:]} if tcn_pred_returns is not None else {}
@@ -1745,7 +1739,6 @@ def run_prediction(df: pd.DataFrame, days_ahead: int, sentiment_score: float = 0
             f"steps (mean alpha={float(np.mean(alpha_per_step)):.3f})"
         )
 
-    model_names = active_models
     model_name = f"Ensemble ({'+'.join(active_models)})" if len(active_models) > 1 else active_models[0]
 
     prev_prices = close_prices[SEQ_LEN - 1: -1]
@@ -2076,7 +2069,7 @@ def run_prediction(df: pd.DataFrame, days_ahead: int, sentiment_score: float = 0
     # когда val слишком короткий (<30 точек).
     # Для multi-step масштабируем quantiles на sqrt(h) (random-walk diffusion).
     future_dates, future_preds, future_upper, future_lower = [], [], [], []
-    future_p50, future_p5, future_p95 = [], [], []
+    future_p5, future_p95 = [], []
     # Local-cal маркеры — обязаны существовать в любом code-path, иначе при
     # days_ahead=0 (BTC-USD dashboard mode) return-dict ниже падает с
     # UnboundLocalError. Внутри `if days_ahead > 0:` блок ниже их перезапишет.

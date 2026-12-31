@@ -250,8 +250,9 @@ def calibrator_path_for(weights_path: Path) -> Path:
 def save_calibrator(calibrator: Any, path: Path) -> None:
     """Atomic save via tempfile + rename (so a half-written pickle
     can't be loaded)."""
+    import os
+    import tempfile
     import joblib
-    import tempfile, os
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(
         prefix=path.stem + ".", suffix=".tmp", dir=str(path.parent),

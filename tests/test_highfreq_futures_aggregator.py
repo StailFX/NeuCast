@@ -15,7 +15,6 @@ the would-be INSERT records so we can inspect them.
 from __future__ import annotations
 
 import asyncio
-import math
 
 import pytest
 
@@ -26,7 +25,6 @@ from app.highfreq.futures_aggregator import (
     _safe_or_none,
 )
 from app.highfreq.futures_l2_consumer import MarkPriceUpdate
-from app.highfreq.l2_consumer import L2Snapshot, Trade
 
 
 # ─── _safe / _safe_or_none ───
