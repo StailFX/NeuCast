@@ -273,7 +273,7 @@ def _read_state_raw(state_dir: Path) -> tuple[str, dict[str, Any]]:
         return "initializing", _default_paper_state("initializing")
     try:
         raw = json.loads(fp.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+    except (OSError, ValueError, RecursionError, UnicodeDecodeError):
         return "corrupt_fallback", _default_paper_state("corrupt_fallback")
     if not isinstance(raw, dict):
         return "corrupt_fallback", _default_paper_state("corrupt_fallback")
@@ -284,7 +284,10 @@ def _read_state(state_dir: Path) -> dict[str, Any]:
     kind, raw = _read_state_raw(state_dir)
     if kind != "loaded":
         return raw
-    sanitized = _sanitize_json_value(raw)
+    try:
+        sanitized = _sanitize_json_value(raw)
+    except RecursionError:
+        return _default_paper_state("corrupt_fallback")
     return sanitized if isinstance(sanitized, dict) else _default_paper_state("corrupt_fallback")
 
 
@@ -305,7 +308,7 @@ def _read_ledger(state_dir: Path, limit: int = 200) -> list[dict[str, Any]]:
                 clean = _sanitize_json_value(item)
                 if isinstance(clean, dict):
                     rows.append(clean)
-        except json.JSONDecodeError:
+        except (ValueError, RecursionError):
             continue
     return rows
 
@@ -326,11 +329,11 @@ def _read_ml_state(state_dir: Path) -> dict[str, Any]:
         return default
     try:
         raw = json.loads(fp.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+        if not isinstance(raw, dict):
+            return default
+        clean = _sanitize_json_value(raw)
+    except (OSError, ValueError, RecursionError, UnicodeDecodeError):
         return default
-    if not isinstance(raw, dict):
-        return default
-    clean = _sanitize_json_value(raw)
     return clean if isinstance(clean, dict) else default
 
 
@@ -341,11 +344,11 @@ def _read_arena_state(state_dir: Path) -> dict[str, Any]:
         return default
     try:
         raw = json.loads(fp.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+        if not isinstance(raw, dict):
+            return default
+        clean = _sanitize_json_value(raw)
+    except (OSError, ValueError, RecursionError, UnicodeDecodeError):
         return default
-    if not isinstance(raw, dict):
-        return default
-    clean = _sanitize_json_value(raw)
     return clean if isinstance(clean, dict) else default
 
 
@@ -368,6 +371,8 @@ def _extract_account_summary(
     account_key: str,
     slip_key: str,
     label_ru: str,
+    *,
+    hard_kill_dd_pct: float,
 ) -> dict[str, Any]:
     full_3y = section.get("full_3y_oos") if isinstance(section.get("full_3y_oos"), dict) else {}
     bear_12m = section.get("bear_12m_holdout") if isinstance(section.get("bear_12m_holdout"), dict) else {}
@@ -388,51 +393,83 @@ def _extract_account_summary(
         if (cleaned := _sanitize_text(str(r))) is not None
     ]
 
+    cagr_3y = _safe_float(acc_3y.get("cagr_pct"))
+    sharpe_3y = _safe_float(acc_3y.get("sharpe"))
+    sync_dd_3y = _safe_float(acc_3y.get("sync_stress_dd"))
+    liq_3y = _safe_nonneg_int(acc_3y.get("n_liquidations"))
+
+    cagr_3y_slip = _safe_float(acc_3y_slip.get("cagr_pct"))
+    liq_3y_slip = _safe_nonneg_int(acc_3y_slip.get("n_liquidations"))
+
+    cagr_bear = _safe_float(acc_bear.get("cagr_pct"))
+    sharpe_bear = _safe_float(acc_bear.get("sharpe"))
+    sync_dd_bear = _safe_float(acc_bear.get("sync_stress_dd"))
+    liq_bear = _safe_nonneg_int(acc_bear.get("n_liquidations"))
+
+    cagr_bear_slip = _safe_float(acc_bear_slip.get("cagr_pct"))
+    liq_bear_slip = _safe_nonneg_int(acc_bear_slip.get("n_liquidations"))
+
+    liq_gate = _safe_nonneg_int(gate.get("n_liquidations"))
+    gate_sync_dd = _safe_float(gate.get("sync_stress_dd"))
+    gate_bear_sharpe = _safe_float(gate.get("bear_holdout_sharpe"))
+    gate_plus_5bp_cagr = _safe_float(gate.get("plus_5bp_slip_cagr"))
+
+    # Independently verify producer gate evidence (matches tools/eval_high_leverage_futures_oos.py).
+    evidence_failures: list[str] = []
+    if cagr_3y is None or sharpe_3y is None:
+        evidence_failures.append("full_3y_metrics_missing")
+    if cagr_bear is None or sharpe_bear is None:
+        evidence_failures.append("bear_12m_metrics_missing")
+    if any(c != 0 for c in (liq_3y, liq_3y_slip, liq_bear, liq_bear_slip, liq_gate)):
+        evidence_failures.append("n_liquidations")
+    if any(v is None or not (-hard_kill_dd_pct <= v <= 0.0) for v in (sync_dd_3y, sync_dd_bear, gate_sync_dd)):
+        evidence_failures.append("sync_stress_dd")
+    if sharpe_bear is None or gate_bear_sharpe is None or sharpe_bear < 1.5 or gate_bear_sharpe < 1.5:
+        evidence_failures.append("bear_holdout_sharpe")
+    if any(v is None or v <= 0.0 for v in (cagr_3y_slip, cagr_bear_slip, gate_plus_5bp_cagr)):
+        evidence_failures.append("plus_5bp_slip_cagr")
+    evidence_valid = len(evidence_failures) == 0
+
     section_eligible = _strict_bool(section.get("deployment_eligible"))
     gate_eligible = _strict_bool(gate.get("deployment_eligible"))
-    # Strict fail-closed approval: requires explicit boolean True on BOTH section and account gate.
-    deployment_eligible = (section_eligible is True) and (gate_eligible is True)
+    reported_eligible = (section_eligible is True) and (gate_eligible is True)
+    # Strict fail-closed approval: requires explicit boolean True on section + gate AND valid producer evidence.
+    deployment_eligible = reported_eligible and evidence_valid
 
     if gate_eligible is None or section_eligible is None:
         gate_status = "invalid_or_missing"
     elif section_eligible != gate_eligible:
         gate_status = "conflicting"
+    elif reported_eligible and not evidence_valid:
+        gate_status = "evidence_failed"
     elif deployment_eligible:
         gate_status = "eligible"
     else:
         gate_status = "rejected"
 
-    liq_3y = _safe_nonneg_int(acc_3y.get("n_liquidations"))
-    liq_bear = _safe_nonneg_int(acc_bear.get("n_liquidations"))
-    liq_gate = _safe_nonneg_int(gate.get("n_liquidations"))
-    liq_combined = _combine_liquidations(liq_3y, liq_bear, liq_gate)
+    liq_combined = _combine_liquidations(liq_3y, liq_3y_slip, liq_bear, liq_bear_slip, liq_gate)
 
-    bear_sharpe_raw = gate.get("bear_holdout_sharpe")
-    if _safe_float(bear_sharpe_raw) is None:
-        bear_sharpe_raw = acc_bear.get("sharpe")
-
-    sync_dd_raw = gate.get("sync_stress_dd")
-    if _safe_float(sync_dd_raw) is None:
-        sync_dd_raw = acc_3y.get("sync_stress_dd")
-
-    slip_cagr_raw = gate.get("plus_5bp_slip_cagr")
-    if _safe_float(slip_cagr_raw) is None:
-        slip_cagr_raw = acc_bear_slip.get("cagr_pct")
+    bear_sharpe_disp = gate_bear_sharpe if gate_bear_sharpe is not None else sharpe_bear
+    sync_dd_disp = gate_sync_dd if gate_sync_dd is not None else sync_dd_3y
+    slip_cagr_disp = gate_plus_5bp_cagr if gate_plus_5bp_cagr is not None else cagr_bear_slip
 
     return {
         "label_ru": label_ru,
         "deployment_eligible": deployment_eligible,
+        "reported_deployment_eligible": reported_eligible,
+        "evidence_valid": evidence_valid,
+        "evidence_failures": evidence_failures,
         "gate_eligible": gate_eligible,
         "section_eligible": section_eligible,
         "gate_status": gate_status,
-        "cagr_3y_pct": _safe_round(acc_3y.get("cagr_pct"), 2),
-        "sharpe_3y": _safe_round(acc_3y.get("sharpe"), 2),
+        "cagr_3y_pct": round(cagr_3y, 2) if cagr_3y is not None else None,
+        "sharpe_3y": round(sharpe_3y, 2) if sharpe_3y is not None else None,
         "max_dd_3y_pct": _safe_round(acc_3y.get("max_dd_pct"), 2),
-        "bear_holdout_cagr_pct": _safe_round(acc_bear.get("cagr_pct"), 2),
-        "bear_holdout_sharpe": _safe_round(bear_sharpe_raw, 2),
-        "sync_stress_dd_pct": _safe_round(sync_dd_raw, 2),
-        "plus_5bp_slip_cagr_pct": _safe_round(slip_cagr_raw, 2),
-        "full_3y_plus_5bp_cagr_pct": _safe_round(acc_3y_slip.get("cagr_pct"), 2),
+        "bear_holdout_cagr_pct": round(cagr_bear, 2) if cagr_bear is not None else None,
+        "bear_holdout_sharpe": round(bear_sharpe_disp, 2) if bear_sharpe_disp is not None else None,
+        "sync_stress_dd_pct": round(sync_dd_disp, 2) if sync_dd_disp is not None else None,
+        "plus_5bp_slip_cagr_pct": round(slip_cagr_disp, 2) if slip_cagr_disp is not None else None,
+        "full_3y_plus_5bp_cagr_pct": round(cagr_3y_slip, 2) if cagr_3y_slip is not None else None,
         "n_liquidations": liq_combined,
         "n_liquidations_3y": liq_3y,
         "n_liquidations_bear_12m": liq_bear,
@@ -458,7 +495,7 @@ def _read_v52_oos_report(experiments_dir: Path) -> dict[str, Any]:
         return {**empty, "error": "report_missing"}
     try:
         raw = json.loads(fp.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+    except (OSError, ValueError, RecursionError, UnicodeDecodeError):
         return {**empty, "error": "report_invalid"}
     if not isinstance(raw, dict):
         return {**empty, "error": "report_invalid"}
@@ -478,6 +515,7 @@ def _read_v52_oos_report(experiments_dir: Path) -> dict[str, Any]:
             "retail",
             "retail_plus_5bp",
             "Розница 2× PurePerp (комиссия 5 б.п.)",
+            hard_kill_dd_pct=RETAIL_ALLOCATOR_PROFILE.max_portfolio_dd_pct,
         )
         if retail_sec is not None
         else None
@@ -491,12 +529,14 @@ def _read_v52_oos_report(experiments_dir: Path) -> dict[str, Any]:
             "fund",
             "fund_plus_5bp",
             "Фонд 3× Cross (0 б.п. фьючерсы / 2 б.п. спот)",
+            hard_kill_dd_pct=FUND_VIP_ALLOCATOR_PROFILE.max_portfolio_dd_pct,
         )
         maker_acc = _extract_account_summary(
             fund_sec,
             "maker",
             "maker_plus_5bp",
             "VIP Мейкер 3× Cross (2 б.п.)",
+            hard_kill_dd_pct=FUND_VIP_ALLOCATOR_PROFILE.max_portfolio_dd_pct,
         )
         # Aggregate Fund/VIP eligibility requires explicit True on section AND BOTH fund and maker gates.
         fund_all_eligible = (
@@ -734,8 +774,6 @@ def _evaluate_account_from_state(
     if peak_val is None:
         if init_cap is not None:
             peak_val = max(eq_val, init_cap)
-        elif eq_val > 0.0:
-            peak_val = eq_val
         else:
             return _build_unavailable_allocator_profile(
                 profile,

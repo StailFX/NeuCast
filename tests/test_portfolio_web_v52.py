@@ -666,3 +666,152 @@ def test_dashboard_html_v52_russian_panel_compatibility_xss_decoupled_fetch_and_
     )
     assert legacy_js_match is not None
     assert "api/v52-status" not in legacy_js_match.group(0)
+
+
+def test_contradictory_oos_evidence_with_true_flags_fails_closed(tmp_path: Path) -> None:
+    sdir = tmp_path / "state"
+    _write_state(
+        sdir,
+        {
+            "initial_capital_usd": 10_000.0,
+            "equity_retail_usd": 10_000.0,
+            "peak_retail_usd": 10_000.0,
+            "equity_maker_usd": 10_000.0,
+            "peak_maker_usd": 10_000.0,
+        },
+    )
+
+    # 1) n_liquidations = 3 with ALL flags still True
+    rep_liq = _load_real_report()
+    rep_liq["v52_guarded_oos"]["v52_perp_2x_retail"]["gates"]["retail"]["n_liquidations"] = 3
+    exp_liq = tmp_path / "exp_liq_true_flags"
+    _write_report(exp_liq, rep_liq)
+    oos_liq = TestClient(create_portfolio_web_app(state_dir=sdir, experiments_dir=exp_liq)).get(
+        "/api/v52-status"
+    ).json()["oos_verified"]
+    assert oos_liq["v52_perp_2x_retail"]["n_liquidations"] == 3
+    assert oos_liq["v52_perp_2x_retail"]["reported_deployment_eligible"] is True
+    assert oos_liq["v52_perp_2x_retail"]["deployment_eligible"] is False
+    assert oos_liq["v52_perp_2x_retail"]["gate_status"] == "evidence_failed"
+    assert "n_liquidations" in oos_liq["v52_perp_2x_retail"]["evidence_failures"]
+    assert oos_liq["all_deployment_eligible"] is False
+
+    # 2) plus_5bp_slip_cagr = -20.0 with ALL flags still True
+    rep_slip = _load_real_report()
+    rep_slip["v52_guarded_oos"]["v52_perp_2x_retail"]["gates"]["retail"]["plus_5bp_slip_cagr"] = -20.0
+    exp_slip = tmp_path / "exp_slip_neg"
+    _write_report(exp_slip, rep_slip)
+    oos_slip = TestClient(create_portfolio_web_app(state_dir=sdir, experiments_dir=exp_slip)).get(
+        "/api/v52-status"
+    ).json()["oos_verified"]
+    assert oos_slip["v52_perp_2x_retail"]["plus_5bp_slip_cagr_pct"] == -20.0
+    assert oos_slip["v52_perp_2x_retail"]["deployment_eligible"] is False
+    assert "plus_5bp_slip_cagr" in oos_slip["v52_perp_2x_retail"]["evidence_failures"]
+    assert oos_slip["all_deployment_eligible"] is False
+
+    # 3) sync_stress_dd beyond hard kill (-18% for retail 15% limit) & bear_holdout_sharpe < 1.5 with True flags
+    rep_dd = _load_real_report()
+    rep_dd["v52_guarded_oos"]["v52_perp_2x_retail"]["gates"]["retail"]["sync_stress_dd"] = -18.0
+    rep_dd["v52_guarded_oos"]["v52_perp_2x_retail"]["gates"]["retail"]["bear_holdout_sharpe"] = 1.2
+    exp_dd = tmp_path / "exp_dd_sharpe"
+    _write_report(exp_dd, rep_dd)
+    oos_dd = TestClient(create_portfolio_web_app(state_dir=sdir, experiments_dir=exp_dd)).get(
+        "/api/v52-status"
+    ).json()["oos_verified"]
+    assert oos_dd["v52_perp_2x_retail"]["deployment_eligible"] is False
+    assert "sync_stress_dd" in oos_dd["v52_perp_2x_retail"]["evidence_failures"]
+    assert "bear_holdout_sharpe" in oos_dd["v52_perp_2x_retail"]["evidence_failures"]
+    assert oos_dd["all_deployment_eligible"] is False
+
+    # 4) Missing windows (full_3y_oos & bear_12m_holdout omitted) with ALL flags still True
+    rep_nowin = _load_real_report()
+    for sec_key in ("v52_perp_2x_retail", "v52_cross_3x_fund"):
+        rep_nowin["v52_guarded_oos"][sec_key].pop("full_3y_oos")
+        rep_nowin["v52_guarded_oos"][sec_key].pop("bear_12m_holdout")
+    exp_nowin = tmp_path / "exp_no_windows"
+    _write_report(exp_nowin, rep_nowin)
+    oos_nowin = TestClient(create_portfolio_web_app(state_dir=sdir, experiments_dir=exp_nowin)).get(
+        "/api/v52-status"
+    ).json()["oos_verified"]
+    assert oos_nowin["v52_perp_2x_retail"]["deployment_eligible"] is False
+    assert oos_nowin["v52_cross_3x_fund"]["deployment_eligible"] is False
+    assert oos_nowin["all_deployment_eligible"] is False
+
+    # 5) 10**400 or bool liquidation count with ALL flags still True
+    for idx, bad_liq in enumerate((10**400, True)):
+        rep_bad = _load_real_report()
+        rep_bad["v52_guarded_oos"]["v52_perp_2x_retail"]["gates"]["retail"]["n_liquidations"] = bad_liq
+        exp_bad = tmp_path / f"exp_bad_liq_{idx}"
+        _write_report(exp_bad, rep_bad)
+        payload = _build_v52_status(sdir, exp_bad)
+        _assert_strict_json_serializable(payload)
+        assert payload["oos_verified"]["v52_perp_2x_retail"]["deployment_eligible"] is False
+        assert payload["oos_verified"]["all_deployment_eligible"] is False
+
+
+def test_deeply_nested_json_degrades_only_affected_section_without_500(tmp_path: Path) -> None:
+    nested_json = "[" * 3200 + "0" + "]" * 3200
+
+    # 1) Deeply nested state file -> HTTP 200, state degraded, real OOS report stays healthy
+    s_bad = tmp_path / "state_nested"
+    s_bad.mkdir(parents=True)
+    (s_bad / "portfolio_paper_state.json").write_text(nested_json, encoding="utf-8")
+    client_s = TestClient(
+        create_portfolio_web_app(state_dir=s_bad, experiments_dir=REPO_EXPERIMENTS_DIR),
+        raise_server_exceptions=False,
+    )
+    resp_s = client_s.get("/api/v52-status")
+    assert resp_s.status_code == 200
+    data_s = resp_s.json()
+    _assert_strict_json_serializable(data_s)
+    assert data_s["state_status"] == "corrupt_fallback"
+    assert data_s["allocator"]["retail"]["level"] == "UNAVAILABLE"
+    assert data_s["oos_verified"]["report_available"] is True
+    assert data_s["oos_verified"]["all_deployment_eligible"] is True
+    assert client_s.get("/api/state").status_code == 200
+
+    # 2) Deeply nested report file -> HTTP 200, report unavailable, live state stays healthy
+    s_ok = tmp_path / "state_ok"
+    _write_state(
+        s_ok,
+        {
+            "initial_capital_usd": 10_000.0,
+            "equity_retail_usd": 10_000.0,
+            "peak_retail_usd": 10_000.0,
+            "equity_maker_usd": 10_000.0,
+            "peak_maker_usd": 10_000.0,
+        },
+    )
+    exp_bad = tmp_path / "exp_nested"
+    exp_bad.mkdir(parents=True)
+    (exp_bad / V52_OOS_REPORT_FILENAME).write_text(nested_json, encoding="utf-8")
+    client_e = TestClient(
+        create_portfolio_web_app(state_dir=s_ok, experiments_dir=exp_bad),
+        raise_server_exceptions=False,
+    )
+    resp_e = client_e.get("/api/v52-status")
+    assert resp_e.status_code == 200
+    data_e = resp_e.json()
+    _assert_strict_json_serializable(data_e)
+    assert data_e["oos_verified"]["report_available"] is False
+    assert data_e["oos_verified"]["error"] == "report_invalid"
+    assert data_e["state_status"] == "live"
+    assert data_e["allocator"]["retail"]["status"] == "live"
+    assert data_e["allocator"]["retail"]["level"] == "L0"
+    assert data_e["allocator"]["fund_vip"]["status"] == "live"
+    assert data_e["allocator"]["fund_vip"]["level"] == "L0"
+
+
+def test_equity_only_state_without_peak_or_initial_capital_is_degraded(tmp_path: Path) -> None:
+    _write_state(tmp_path, {"equity_retail_usd": 100.0, "equity_maker_usd": 500.0})
+    client = TestClient(create_portfolio_web_app(state_dir=tmp_path, experiments_dir=REPO_EXPERIMENTS_DIR))
+    resp = client.get("/api/v52-status")
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["state_status"] == "degraded"
+    for side in ("retail", "fund_vip"):
+        assert data["allocator"][side]["status"] == "degraded"
+        assert data["allocator"][side]["telemetry_valid"] is False
+        assert data["allocator"][side]["level"] == "UNAVAILABLE"
+        assert data["allocator"][side]["level_ru"] == "Нет валидных данных баланса"
+        assert data["allocator"][side]["equity_usd"] is None
