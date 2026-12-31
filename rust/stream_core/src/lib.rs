@@ -9,3 +9,4 @@ pub mod risk_guard;
 pub mod second_bucket;
 pub mod toxicity;
 pub mod types;
+pub mod vpin;

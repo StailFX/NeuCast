@@ -96,6 +96,7 @@ pub struct SecondRow {
     pub depth_imb: f64,
     pub spread_bps: f64,
     pub trade_imb: f64,
+    pub vpin: f64,
     pub n_updates: i64,
     pub mark: Option<MarkInfo>,
 }
@@ -334,7 +335,27 @@ pub enum OutputEvent {
     ModelsReady { loaded: usize },
     ModelsError { error: String },
     CompactReady,
+    #[serde(rename = "emit_1s_ready")]
+    Emit1sReady { enabled: bool },
     Ready { bars_1m: usize, bars_5m: usize, bars_15m: usize },
+    SecondBar {
+        venue: &'static str,
+        symbol: &'static str,
+        ts_sec: i64,
+        ofi: f64,
+        microprice: f64,
+        depth_imb: f64,
+        spread_bps: f64,
+        trade_imb: f64,
+        vpin: f64,
+        n_updates: i64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        mark_price: Option<f64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        funding_rate: Option<f64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        next_funding_ms: Option<i64>,
+    },
     UsdmQuote {
         symbol: &'static str,
         ts_sec: i64,

@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 
 use crate::ofi::{features_from_snapshot, FrameFeatures, L2Snapshot};
 use crate::types::{CompSum, MarkInfo, SecondRow, Symbol, MAX_SPREAD_BPS};
+use crate::vpin::{signed_notional, RollingVPIN};
 
 const MAX_SNAPSHOT_GAP_MS: i64 = 5_000;
 const DEPTH_LEVELS: usize = 10;
@@ -14,6 +15,7 @@ struct SecondAccum {
     spread_bps: CompSum,
     trade_imb: CompSum,
     n_updates: i64,
+    pending_vpin: Vec<f64>,
 }
 
 impl SecondAccum {
@@ -32,6 +34,7 @@ struct SymbolState {
     watermark_ms: Option<i64>,
     buckets: BTreeMap<i64, SecondAccum>,
     latest_mark: Option<MarkInfo>,
+    vpin: RollingVPIN,
 }
 
 impl SymbolState {
@@ -42,8 +45,11 @@ impl SymbolState {
     fn drain_before(&mut self, sym: Symbol, bound_ms: i64, out: &mut Vec<SecondRow>) {
         let keep = self.buckets.split_off(&bound_ms);
         let completed = std::mem::replace(&mut self.buckets, keep);
-        for (sec_ms, acc) in completed {
+        for (sec_ms, mut acc) in completed {
             self.advance_wm(sec_ms);
+            if !acc.pending_vpin.is_empty() {
+                self.vpin.drain(&mut acc.pending_vpin, sec_ms);
+            }
             if acc.n_updates <= 0 {
                 continue;
             }
@@ -65,6 +71,7 @@ impl SymbolState {
                 depth_imb: safe_f64(acc.depth_imb.value() / n),
                 spread_bps,
                 trade_imb: safe_f64(acc.trade_imb.value()),
+                vpin: safe_unit_f64(self.vpin.value()),
                 n_updates: acc.n_updates,
                 mark: self.latest_mark,
             });
@@ -126,7 +133,14 @@ impl VenueBucketer {
         out
     }
 
-    pub fn on_trade(&mut self, sym: Symbol, event_time_ms: i64, qty: f64, is_buyer_maker: bool) {
+    pub fn on_trade(
+        &mut self,
+        sym: Symbol,
+        event_time_ms: i64,
+        qty: f64,
+        price: Option<f64>,
+        is_buyer_maker: bool,
+    ) {
         if event_time_ms < 0 || !qty.is_finite() || qty < 0.0 {
             return;
         }
@@ -135,8 +149,17 @@ impl VenueBucketer {
         if st.watermark_ms.is_some_and(|wm| second_ms <= wm) {
             return;
         }
+        let acc = st.buckets.entry(second_ms).or_default();
         let signed = if is_buyer_maker { -qty } else { qty };
-        st.buckets.entry(second_ms).or_default().trade_imb.add(signed);
+        acc.trade_imb.add(signed);
+        if let Some(p) = price {
+            let signed_vol = signed_notional(qty, p, !is_buyer_maker);
+            if signed_vol != 0.0 {
+                let ready = acc.n_updates > 0;
+                st.vpin
+                    .record(signed_vol, second_ms, &mut acc.pending_vpin, ready);
+            }
+        }
     }
 
     pub fn flush_watermark(&mut self, now_ms: i64) -> Vec<SecondRow> {
@@ -156,4 +179,12 @@ impl VenueBucketer {
 
 fn safe_f64(x: f64) -> f64 {
     if x.is_finite() { x } else { 0.0 }
+}
+
+fn safe_unit_f64(x: f64) -> f64 {
+    if x.is_finite() {
+        x.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
 }

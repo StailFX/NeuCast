@@ -12,6 +12,7 @@ use crate::types::{
 #[derive(Debug, Default)]
 pub struct StreamEngine {
     live: bool,
+    emit_1s_rows: bool,
     spot: VenueBucketer,
     usdm: VenueBucketer,
     bars: SpotBarRings,
@@ -64,6 +65,14 @@ impl StreamEngine {
                 self.bars.enable_compact_bars();
                 vec![OutputEvent::CompactReady]
             }
+            Some("emit_1s_rows") => {
+                if let Some(enabled) = obj.get("enabled").and_then(Value::as_bool) {
+                    self.emit_1s_rows = enabled;
+                    vec![OutputEvent::Emit1sReady { enabled }]
+                } else {
+                    Vec::new()
+                }
+            }
             Some("seed_spot_1s") => {
                 self.handle_seed(obj);
                 Vec::new()
@@ -115,6 +124,12 @@ impl StreamEngine {
         let trade_imb = obj.get("trade_imb")?.as_f64().filter(|x| x.is_finite())?;
         let n_updates = obj.get("n_updates")?.as_i64().filter(|&n| n > 0)?;
 
+        let vpin = obj
+            .get("vpin")
+            .and_then(Value::as_f64)
+            .filter(|x| x.is_finite())
+            .map_or(0.0, |x| x.clamp(0.0, 1.0));
+
         self.spot.advance_watermark_ms(sym, ts_ms);
         self.bars.ingest_second(
             sym,
@@ -126,6 +141,7 @@ impl StreamEngine {
                 depth_imb,
                 spread_bps,
                 trade_imb,
+                vpin,
                 n_updates,
                 mark: None,
             },
@@ -241,10 +257,10 @@ impl StreamEngine {
             return self.apply_snapshot(venue, sym, snap);
         }
         if stream.contains("@trade") || data.get("e").and_then(Value::as_str) == Some("trade") {
-            if let Some((sym, ev_ms, qty, maker)) = parse_ws_trade(data) {
+            if let Some((sym, ev_ms, qty, price, maker)) = parse_ws_trade(data) {
                 match venue {
-                    Venue::Spot => self.spot.on_trade(sym, ev_ms, qty, maker),
-                    Venue::Usdm => self.usdm.on_trade(sym, ev_ms, qty, maker),
+                    Venue::Spot => self.spot.on_trade(sym, ev_ms, qty, price, maker),
+                    Venue::Usdm => self.usdm.on_trade(sym, ev_ms, qty, price, maker),
                 }
             }
         }
@@ -254,25 +270,40 @@ impl StreamEngine {
     fn apply_snapshot(&mut self, venue: Venue, sym: Symbol, snap: L2Snapshot) -> Vec<OutputEvent> {
         match venue {
             Venue::Spot => {
-                for row in self.spot.on_snapshot(sym, snap) {
+                let rows = self.spot.on_snapshot(sym, snap);
+                let mut out = Vec::new();
+                for row in rows {
                     self.bars.ingest_second(sym, row);
+                    if self.live && self.emit_1s_rows {
+                        out.push(to_second_bar("spot", row));
+                    }
                 }
                 if let Some(wm_ms) = self.spot.watermark_ms(sym) {
                     self.bars.advance_closed_sec(sym, wm_ms.div_euclid(1000));
                 }
                 if self.live {
-                    self.bars.collect_ready_events(&self.spot.watermarks_ms())
-                } else {
-                    Vec::new()
+                    out.extend(self.bars.collect_ready_events(&self.spot.watermarks_ms()));
                 }
+                out
             }
             Venue::Usdm => {
                 let rows = self.usdm.on_snapshot(sym, snap);
-                if self.live {
-                    rows.into_iter().map(to_usdm_quote).collect()
-                } else {
-                    Vec::new()
+                if !self.live {
+                    return Vec::new();
                 }
+                let cap = if self.emit_1s_rows {
+                    rows.len() * 2
+                } else {
+                    rows.len()
+                };
+                let mut out = Vec::with_capacity(cap);
+                for row in rows {
+                    out.push(to_usdm_quote(row));
+                    if self.emit_1s_rows {
+                        out.push(to_second_bar("usdm", row));
+                    }
+                }
+                out
             }
         }
     }
@@ -285,8 +316,9 @@ impl StreamEngine {
     }
 
     pub fn watermark(&mut self, now_ms: i64) -> Vec<OutputEvent> {
-        for row in self.spot.flush_watermark(now_ms) {
-            self.bars.ingest_second(row.symbol, row);
+        let spot_rows = self.spot.flush_watermark(now_ms);
+        for row in &spot_rows {
+            self.bars.ingest_second(row.symbol, *row);
         }
         let wms = self.spot.watermarks_ms();
         for sym in Symbol::ALL {
@@ -298,14 +330,44 @@ impl StreamEngine {
         if !self.live {
             return Vec::new();
         }
+        let mut out: Vec<OutputEvent> = Vec::new();
+        if self.emit_1s_rows {
+            for row in spot_rows {
+                if !self.spot_books[row.symbol.index()].desynced() {
+                    out.push(to_second_bar("spot", row));
+                }
+            }
+        }
         // A valid update can still be queued when the next packet breaks
         // continuity. Never publish that open second while awaiting reseed.
-        let mut out: Vec<OutputEvent> = usdm_rows.into_iter()
-            .filter(|row| !self.usdm_books[row.symbol.index()].desynced())
-            .map(to_usdm_quote)
-            .collect();
+        for row in usdm_rows {
+            if !self.usdm_books[row.symbol.index()].desynced() {
+                out.push(to_usdm_quote(row));
+                if self.emit_1s_rows {
+                    out.push(to_second_bar("usdm", row));
+                }
+            }
+        }
         out.extend(self.bars.collect_ready_events(&wms));
         out
+    }
+}
+
+fn to_second_bar(venue: &'static str, r: SecondRow) -> OutputEvent {
+    OutputEvent::SecondBar {
+        venue,
+        symbol: r.symbol.as_str(),
+        ts_sec: r.ts_sec,
+        ofi: r.ofi,
+        microprice: r.microprice,
+        depth_imb: r.depth_imb,
+        spread_bps: r.spread_bps,
+        trade_imb: r.trade_imb,
+        vpin: r.vpin,
+        n_updates: r.n_updates,
+        mark_price: r.mark.map(|m| m.mark_price),
+        funding_rate: r.mark.map(|m| m.funding_rate),
+        next_funding_ms: r.mark.map(|m| m.next_funding_ms),
     }
 }
 
@@ -374,16 +436,19 @@ fn parse_levels(v: &Value) -> Option<Vec<(f64, f64)>> {
     Some(out)
 }
 
-fn parse_ws_trade(data: &Map<String, Value>) -> Option<(Symbol, i64, f64, bool)> {
+fn parse_ws_trade(data: &Map<String, Value>) -> Option<(Symbol, i64, f64, Option<f64>, bool)> {
     let ev_ms = parse_int(data.get("E")?).filter(|&t| t >= 0)?;
     let sym = Symbol::from_ci(data.get("s")?.as_str()?)?;
-    let _price = parse_num(data.get("p")?).filter(|&p| p > 0.0)?;
+    let price = match data.get("p") {
+        Some(v) => Some(parse_num(v).filter(|&p| p > 0.0)?),
+        None => None,
+    };
     let qty = parse_num(data.get("q")?).filter(|&q| q >= 0.0)?;
     let maker = match data.get("m") {
         Some(v) => v.as_bool()?,
         None => false,
     };
-    Some((sym, ev_ms, qty, maker))
+    Some((sym, ev_ms, qty, price, maker))
 }
 
 #[cfg(test)]

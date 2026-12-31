@@ -46,7 +46,7 @@ fn ofi_microprice_depth_imbalance_and_spread_match_formulas() {
 fn second_bucketer_drops_trade_only_resets_gaps_and_stamps_mark() {
     let mut bucketer = VenueBucketer::new();
     // Trade-only bucket at t=1000ms (no depth updates)
-    bucketer.on_trade(Symbol::Btc, 1100, 2.5, false);
+    bucketer.on_trade(Symbol::Btc, 1100, 2.5, None, false);
     // Depth at t=2100ms flushes t=1000ms (dropped because n_updates == 0)
     let rows = bucketer.on_snapshot(
         Symbol::Btc,
@@ -55,7 +55,7 @@ fn second_bucketer_drops_trade_only_resets_gaps_and_stamps_mark() {
     assert!(rows.is_empty());
 
     // Late trade & snapshot in closed second t=1000ms are ignored without corrupting prev_snap
-    bucketer.on_trade(Symbol::Btc, 1900, 10.0, false);
+    bucketer.on_trade(Symbol::Btc, 1900, 10.0, None, false);
     assert!(bucketer
         .on_snapshot(
             Symbol::Btc,
@@ -70,8 +70,8 @@ fn second_bucketer_drops_trade_only_resets_gaps_and_stamps_mark() {
             make_snap(2500, &[(50_000.0, 5.0)], &[(50_001.0, 2.0)])
         )
         .is_empty());
-    bucketer.on_trade(Symbol::Btc, 2200, 1.5, false); // +1.5
-    bucketer.on_trade(Symbol::Btc, 2600, 0.5, true); // -0.5 => net +1.0
+    bucketer.on_trade(Symbol::Btc, 2200, 1.5, None, false); // +1.5
+    bucketer.on_trade(Symbol::Btc, 2600, 0.5, None, true); // -0.5 => net +1.0
 
     // Snapshot at t=7501ms has gap = 5001ms (> 5000ms) -> resets prev_snap (so its own OFI = 0.0) and flushes t=2000ms
     let flushed = bucketer.on_snapshot(
@@ -267,6 +267,7 @@ fn flat_close(minutes: i64, first_eth_ofi: f64) -> OutputEvent {
                 depth_imb: 0.0,
                 spread_bps: 0.0,
                 trade_imb: 0.0,
+                vpin: 0.0,
                 n_updates: 1,
                 mark: None,
             };
