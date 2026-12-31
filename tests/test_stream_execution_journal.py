@@ -72,6 +72,42 @@ def test_native_gate_before_risk_and_journal(tmp_path, monkeypatch, variant, old
                              decision_ms=close * 1000 + 125, old_units=1.0 if old else 0.0, weight=expected)]
 
 
+@pytest.mark.parametrize("old,target,age_ms,limit_ms,expected", [
+    (0.0, 0.1, 600_000, None, 0.0),
+    (0.1, 0.2, 2501, None, 0.1),
+    (0.1, -0.2, 2501, None, 0.0),
+    (0.1, 0.05, 2501, None, 0.05),
+    (0.1, 0.0, 2501, None, 0.0),
+    (0.1, 0.05, None, None, 0.05),
+    (0.1, 0.0, None, None, 0.0),
+    (0.0, 0.1, 2500, None, 0.1),
+    (0.0, 0.1, 501, 500, 0.0),
+    (0.0, 0.1, 3000, 3000, 0.1),
+])
+def test_gated_exposure_requires_fresh_spread(tmp_path, old, target, age_ms, limit_ms, expected):
+    d = daemon.StreamingDaemon("unused", root=tmp_path, sim_execution=True, sim_variant="gated")
+    d.state = {}
+    d.journal = ExecutionJournal(tmp_path, filename="sim_execution_gated.jsonl")
+    try:
+        if old:
+            d.journal.targets([SIGNAL], NOW)
+            d.journal.record(FILL, NOW + 56)
+        if limit_ms is not None:
+            d.risk = daemon.PreTradeRiskGuard(daemon.RiskLimits(max_quote_age_ms=limit_ms), is_dry_run_only=True)
+        decision_ms = NOW + 600_000
+        if age_ms is not None:
+            recv_ms = decision_ms - age_ms
+            tick = _tick(recv_ms // 1000, symbol=SIGNAL["symbol"])
+            d._risk_quotes[SIGNAL["symbol"]] = daemon._raw_quote(tick, recv_ms)
+        signal = dict(SIGNAL, close_sec=CLOSE + 600, gated_weight=target, pred_bps=-20 if target < 0 else 20)
+        assert d._gated_signal(signal, decision_ms)["weight"] == expected
+        if age_ms == 2500:
+            d._monotonic_risk_ms(decision_ms + 1)
+            assert d._gated_signal(signal, decision_ms)["weight"] == old
+    finally:
+        d.journal.close()
+
+
 def test_native_variant_validation_and_env(monkeypatch):
     with pytest.raises(ValueError, match="sim_variant"):
         daemon.StreamingDaemon("unused", sim_variant="invalid")

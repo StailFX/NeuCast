@@ -2,6 +2,7 @@
 import asyncio
 import json
 import sqlite3
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
@@ -37,6 +38,45 @@ def test_live_radar_reaches_native_preview_and_opens_sniper_positions(stream):
     assert signal["squeeze"] == "NORMAL"
     events = record_quotes(stream.db, stream.state, [_tick(3601)], now_sec=3601)
     assert sum(e["event"] == "OPEN" for e in events) == 2
+
+
+def test_15m_radar_swap_while_waiting_for_lock_preserves_halving_and_squeeze(stream, monkeypatch):
+    symbols = daemon.MAJORS
+    bar = dict(horizon="15m", bar_minutes=15, close_sec=3600, bucket_sec=2700,
+               bars={s: [] for s in symbols}, feature_schema=1, feature_ns=10, model_ns=10,
+               features={s: [0.0] * 40 for s in symbols}, toxicity=dict.fromkeys(symbols, False),
+               predictions={s: dict(prob_up=0.65, pred_bps=20.0) for s in symbols})
+    daemon.fetch_15m_perp_overlay.return_value = dict(
+        overlay=dict.fromkeys(symbols, (0.65, 20.0)), atr_pct=dict.fromkeys(symbols, 0.004))
+    bundle = SimpleNamespace(spec={"hysteresis_enter": 0.54, "hysteresis_exit": 0.51})
+    monkeypatch.setattr(stream.cache, "get_hft_bundle", Mock(return_value=bundle))
+    risk = Mock(wraps=stream._risk_filter_signals)
+    monkeypatch.setattr(stream, "_risk_filter_signals", risk)
+    initial = _oi(status="LONG_SQUEEZE_RISK")
+    stream.oi_radar = initial
+
+    async def exercise():
+        evaluated = asyncio.Event()
+
+        def evaluate(*args, **kwargs):
+            rows = daemon.BundleCache.evaluate_hft_bar_close(stream.cache, *args, **kwargs)
+            evaluated.set()
+            return rows
+
+        stream.cache.evaluate_hft_bar_close.side_effect = evaluate
+        async with stream._state_lock:
+            task = asyncio.create_task(stream._on_bar(bar))
+            await asyncio.wait_for(evaluated.wait(), 1)
+            stream.oi_radar = _oi(status="NORMAL")
+        await task
+        await asyncio.gather(*stream._bar_tasks)
+
+    asyncio.run(exercise())
+    preview = next(s for s in risk.call_args.args[0] if s["symbol"] == "BTCUSDT")
+    stored = json.loads(stream.db.execute("SELECT payload FROM signals WHERE symbol='BTCUSDT' AND hz='15m'").fetchone()[0])
+    for signal in (preview, stored):
+        assert (signal["weight"], signal["squeeze"]) == (0.15, "LONG_SQUEEZE_RISK")
+    assert stream.cache.evaluate_hft_bar_close.call_args.args[2] is not initial
 
 
 def _idle_feeds(d):

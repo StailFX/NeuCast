@@ -40,6 +40,8 @@ from app.highfreq.stream.store import (
 from app.highfreq.stream.ws_feeds import run_feeds
 
 LOG = logging.getLogger(__name__)
+# Allow for the one-second USDM bucket, arrival grace and bar evaluation.
+_MAX_QUOTE_AGE_MS = 2500
 
 
 class _RiskQuote(NamedTuple):
@@ -181,9 +183,10 @@ class StreamingDaemon:
         old = self.journal.position_weight(sym, signal["horizon"])
         target = signal.get("gated_weight", signal["weight"])
         if old * target < 0 or abs(target) > abs(old):
-            quote = self._quote_for_risk(sym, decision_ms)
-            # A snapshot mid has no spread. Only reduce exposure until a live quote arrives.
-            spread = quote[1] if quote and quote[1] > 0 else math.inf
+            quote = self._quote_for_risk(sym, self._monotonic_risk_ms(decision_ms))
+            max_age_ms = self.risk.limits.max_quote_age_ms if self.risk is not None else _MAX_QUOTE_AGE_MS
+            # Missing or stale spreads permit only reductions, including the closing leg of a flip.
+            spread = quote[1] if quote and quote[1] > 0 and quote[2] <= max_age_ms else math.inf
             cost = spread + 2 * (SLIP_BPS + FEES["maker"])
             if signal["pred_bps"] * (1 if target > 0 else -1) <= cost:
                 target = 0.0 if old * target < 0 else old
@@ -259,6 +262,8 @@ class StreamingDaemon:
         rows: list[dict[str, Any]],
         decision_wall_ms: int,
         infer_ms: float,
+        *,
+        oi_radar: list[dict[str, Any]] | None = None,
     ) -> list[dict[str, Any]]:
         assert self.db is not None and self.state is not None
         _check_state(self.state)
@@ -286,7 +291,9 @@ class StreamingDaemon:
             int(decision_wall_ms // 1000),
             max((int(r["close_sec"]) for r in rows), default=0),
         )
-        candidates = forward_runner.decisions(patched, list(self.oi_radar), decision_sec)
+        if oi_radar is None:
+            oi_radar = list(self.oi_radar)
+        candidates = forward_runner.decisions(patched, oi_radar, decision_sec)
         for s in candidates:
             if s["horizon"] == "1h":
                 s["tox"] = bool(tox_cache.get(f"{s['symbol']}:{int(s['close_sec'])}", False))
@@ -345,8 +352,10 @@ class StreamingDaemon:
                     )
                 else:
                     overlay = await fetch_15m_perp_overlay(self.cache, event.get("bars", {}), close)
+            # Refresh can replace the radar while this bar waits for the state lock.
+            oi_radar = list(self.oi_radar)
             evaluate_start = time.perf_counter_ns()
-            rows = self.cache.evaluate_hft_bar_close(event, self.state["hft"], self.oi_radar, perp_15m_data=overlay)
+            rows = self.cache.evaluate_hft_bar_close(event, self.state["hft"], oi_radar, perp_15m_data=overlay)
             elapsed = time.perf_counter_ns() - evaluate_start
             timing_hz = rows[0]["horizon"] if rows else None
             timing_path = "rust_model" if "predictions" in event else ("rust" if "features" in event else "legacy")
@@ -365,7 +374,7 @@ class StreamingDaemon:
                 infer_ms = (time.perf_counter_ns() - started) / 1_000_000.0
                 dispatched_any = False
                 if rows and self.journal is not None and self.bridge is not None:
-                    fresh = self._prepare_fresh_signals(rows, decision_ms, infer_ms)
+                    fresh = self._prepare_fresh_signals(rows, decision_ms, infer_ms, oi_radar=oi_radar)
                     if self.sim_variant == "gated":
                         fresh = [self._gated_signal(signal, decision_ms) for signal in fresh]
                     target_signals, approved_units = self._risk_filter_signals(fresh, decision_ms)
@@ -394,7 +403,7 @@ class StreamingDaemon:
                     return
                 if rows:
                     try:
-                        record_decisions(self.db, self.state, rows, list(self.oi_radar),
+                        record_decisions(self.db, self.state, rows, oi_radar,
                                          decision_wall_ms=decision_ms, infer_ms=infer_ms)
                     except BaseException:
                         if dispatched_any:
@@ -633,9 +642,7 @@ class StreamingDaemon:
         if not radar:
             LOG.warning("OI radar refresh returned no rows, retaining previous data")
             return
-        # Keep the native preview and the subsequent SQLite commit on the same radar.
-        async with self._state_lock:
-            self.oi_radar = radar
+        self.oi_radar = radar
 
     async def _oi_refresh_loop(self) -> None:
         while not self.stop.is_set():
@@ -718,8 +725,7 @@ class StreamingDaemon:
             if self.risk_guard:
                 if not self.sim_execution:
                     LOG.warning("NEUCAST_RISK_GUARD=1 enabled without NEUCAST_SIM_EXECUTION=1; risk guard will only export metrics")
-                # 1s usdm_quote buckets require a 2500ms staleness window to cover bucket + grace + bar evaluation lag.
-                self.risk = PreTradeRiskGuard(RiskLimits(max_quote_age_ms=2500), is_dry_run_only=True)
+                self.risk = PreTradeRiskGuard(RiskLimits(max_quote_age_ms=_MAX_QUOTE_AGE_MS), is_dry_run_only=True)
                 self.risk.reconcile_positions(
                     self.journal.positions_units() if self.journal is not None else {},
                     equity_usd=self._sim_equity_usd(),
