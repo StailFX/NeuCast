@@ -6,6 +6,7 @@ use stream_core::{
     engine::StreamEngine,
     execution::Execution,
     orderbook::BookUpdate,
+    risk_guard::{PreTradeRiskGuard, RiskLimits},
     types::{Symbol, Venue},
 };
 
@@ -27,6 +28,7 @@ pub struct Runtime {
     live: bool,
     native: bool,
     execution: Option<Execution>,
+    risk_guard: Option<PreTradeRiskGuard>,
     auto_watermark: Option<AutoWatermark>,
 }
 
@@ -159,7 +161,122 @@ impl Runtime {
                 self.execution = Some(Execution::default());
                 emit(out, [json!({"type":"sim_ready"})])
             }
+            Some("start_risk_guard") => {
+                let is_dry_run_only = match cmd.get("is_dry_run_only") {
+                    None => true,
+                    Some(Value::Bool(b)) => *b,
+                    Some(_) => {
+                        return emit(
+                            out,
+                            [json!({
+                                "type": "risk_guard_error",
+                                "error": "Live order routing is prohibited outside Gate G6"
+                            })],
+                        );
+                    }
+                };
+                let limits = match cmd.get("limits") {
+                    None => Ok(RiskLimits::default()),
+                    Some(val) => RiskLimits::from_json(val),
+                };
+                match limits.and_then(|l| PreTradeRiskGuard::new(l, is_dry_run_only)) {
+                    Ok(guard) => {
+                        self.risk_guard = Some(guard);
+                        emit(out, [json!({"type": "risk_guard_ready"})])
+                    }
+                    Err(err) => emit(out, [json!({"type": "risk_guard_error", "error": err})]),
+                }
+            }
+            Some("risk_update_mark") => match &mut self.risk_guard {
+                Some(guard) => {
+                    let updated = guard.update_mark_json(cmd);
+                    emit(
+                        out,
+                        [json!({"type": "risk_mark_result", "updated": updated})],
+                    )
+                }
+                None => emit(
+                    out,
+                    [json!({"type": "risk_guard_error", "error": "risk guard not started"})],
+                ),
+            },
+            Some("risk_evaluate") => match &mut self.risk_guard {
+                Some(guard) => {
+                    let decision = guard.evaluate_json(cmd);
+                    emit(out, [guard.decision_event(&decision)])
+                }
+                None => emit(
+                    out,
+                    [json!({"type": "risk_guard_error", "error": "risk guard not started"})],
+                ),
+            },
+            Some("risk_reconcile") => match &mut self.risk_guard {
+                Some(guard) => match guard.reconcile_json(cmd) {
+                    Ok(report) => emit(out, [report.to_json()]),
+                    Err(err) => emit(out, [json!({"type": "risk_guard_error", "error": err})]),
+                },
+                None => emit(
+                    out,
+                    [json!({"type": "risk_guard_error", "error": "risk guard not started"})],
+                ),
+            },
+            Some("risk_reset_kill_switch") => match &mut self.risk_guard {
+                Some(guard) => match cmd.get("operator_reason").and_then(Value::as_str) {
+                    Some(reason) => match guard.reset_kill_switch(reason) {
+                        Ok(()) => emit(
+                            out,
+                            [json!({
+                                "type": "risk_kill_switch_reset",
+                                "kill_switch_active": guard.kill_switch_active()
+                            })],
+                        ),
+                        Err(err) => emit(out, [json!({"type": "risk_guard_error", "error": err})]),
+                    },
+                    None => emit(
+                        out,
+                        [json!({"type": "risk_guard_error", "error": "Operator reason required"})],
+                    ),
+                },
+                None => emit(
+                    out,
+                    [json!({"type": "risk_guard_error", "error": "risk guard not started"})],
+                ),
+            },
+            Some("risk_metrics") => match &self.risk_guard {
+                Some(guard) => emit(
+                    out,
+                    [json!({"type": "risk_metrics", "prometheus": guard.format_risk_metrics()})],
+                ),
+                None => emit(
+                    out,
+                    [json!({"type": "risk_guard_error", "error": "risk guard not started"})],
+                ),
+            },
             Some("sim_target") => {
+                if let Some(risk_val) = cmd.get("risk") {
+                    let Some(guard) = &mut self.risk_guard else {
+                        return emit(
+                            out,
+                            [json!({"type": "risk_guard_error", "error": "risk guard not started"})],
+                        );
+                    };
+                    let decision = guard.evaluate_sim_target_json(cmd, risk_val);
+                    let event = guard.decision_event(&decision);
+                    emit(out, [event])?;
+                    if decision.allowed {
+                        if let Some(sim) = &mut self.execution {
+                            let mut exec_cmd = cmd.clone();
+                            if let Some(obj) = exec_cmd.as_object_mut() {
+                                obj.remove("risk");
+                                if decision.clamped_to_flatten {
+                                    obj.insert("weight".to_string(), json!(0.0));
+                                }
+                            }
+                            emit(out, sim.submit(&exec_cmd, now))?;
+                        }
+                    }
+                    return Ok(());
+                }
                 if let Some(sim) = &mut self.execution {
                     emit(out, sim.submit(cmd, now))?;
                 }

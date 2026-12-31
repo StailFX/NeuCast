@@ -95,6 +95,7 @@ def _env_options() -> dict[str, Any]:
         auto_watermark_ms=_parse_auto_watermark_ms(os.getenv("NEUCAST_AUTO_WATERMARK_MS")),
         perp_ws_klines=os.getenv("NEUCAST_PERP_WS_KLINES") == "1",
         risk_guard=os.getenv("NEUCAST_RISK_GUARD") == "1",
+        rust_risk_guard=os.getenv("NEUCAST_RUST_RISK_GUARD") == "1",
     )
 
 
@@ -109,7 +110,8 @@ class StreamingDaemon:
                  native_ws: bool = False, sim_execution: bool = False, compact_bars: bool = False,
                  rust_models: bool = False, fast_feeds: bool = False, fast_spot: bool = False,
                  book_ticker_standalone: bool = False, auto_watermark_ms: int | None = None,
-                 perp_ws_klines: bool = False, risk_guard: bool = False, hft_profile: str = "legacy",
+                 perp_ws_klines: bool = False, risk_guard: bool = False, rust_risk_guard: bool = False,
+                 hft_profile: str = "legacy",
                  oi_refresh_sec: float = 300.0, sim_variant: str = "books",
                  hft_weights_root: Path = arena.DEFAULT_HFT_WEIGHTS, perp_weights_root: Path = arena.DEFAULT_PERP_WEIGHTS) -> None:
         if auto_watermark_ms is not None and (
@@ -129,6 +131,11 @@ class StreamingDaemon:
         self.fast_feeds, self.fast_spot = fast_feeds, fast_spot
         self.book_ticker_standalone = book_ticker_standalone
         self.auto_watermark_ms, self.perp_ws_klines, self.risk_guard = auto_watermark_ms, perp_ws_klines, risk_guard
+        self.rust_risk_guard = rust_risk_guard
+        self._rust_risk_active = False
+        self._rust_risk_batch_marks_ms = 0
+        self._rust_risk_inline: dict[tuple[str, str], dict[str, Any]] = {}
+        self._rust_risk_rejected_evals: list[dict[str, Any]] = []
         self.bridge: StreamBridge | None = None
         self.journal: ExecutionJournal | None = None
         self.risk: PreTradeRiskGuard | None = None
@@ -217,6 +224,61 @@ class StreamingDaemon:
             if q is not None:
                 self.risk.update_mark(sym, mid_price=q[0], quote_age_ms=q[2], now_ms=risk_now_ms)
 
+    def _risk_limits_payload(self) -> dict[str, Any]:
+        assert self.risk is not None
+        lim = self.risk.limits
+        return {
+            "max_symbol_notional_usd": lim.max_symbol_notional_usd,
+            "max_total_symbol_notional_usd": lim.max_total_symbol_notional_usd,
+            "max_gross_notional_usd": lim.max_gross_notional_usd,
+            "max_daily_drawdown_usd": lim.max_daily_drawdown_usd,
+            "max_orders_per_10s": lim.max_orders_per_10s,
+            "max_orders_per_60s": lim.max_orders_per_60s,
+            "max_quote_age_ms": lim.max_quote_age_ms,
+            "max_spread_bps": lim.max_spread_bps,
+            "max_daily_turnover_usd": lim.max_daily_turnover_usd,
+        }
+
+    def _risk_reconcile_payload(
+        self,
+        positions: dict[tuple[str, str], float],
+        now_ms: int,
+        equity_usd: float | None = None,
+    ) -> dict[str, Any]:
+        return {
+            "op": "risk_reconcile",
+            "venue_positions": [
+                {"symbol": sym, "horizon": hz, "units": float(units)}
+                for (sym, hz), units in positions.items()
+            ],
+            "equity_usd": self._sim_equity_usd() if equity_usd is None else float(equity_usd),
+            "now_ms": int(now_ms),
+            "accept_authoritative": True,
+        }
+
+    async def _send_rust_risk(self, payload: dict[str, Any]) -> None:
+        if not self._rust_risk_active or self.bridge is None or self.stop.is_set():
+            return
+        try:
+            await self.bridge.send(payload)
+        except Exception as exc:  # noqa: BLE001
+            LOG.warning("Rust risk guard IPC failed, falling back to Python: %s", exc)
+            self._rust_risk_active = False
+
+    async def _mirror_rust_risk_marks(self, risk_now_ms: int) -> None:
+        if not self._rust_risk_active or self.bridge is None or self.stop.is_set():
+            return
+        for sym in MAJORS:
+            q = self._quote_for_risk(sym, risk_now_ms)
+            if q is not None:
+                await self._send_rust_risk({
+                    "op": "risk_update_mark",
+                    "symbol": sym,
+                    "mid_price": q[0],
+                    "quote_age_ms": q[2],
+                    "now_ms": risk_now_ms,
+                })
+
     def _gated_signal(self, signal: dict[str, Any], decision_ms: int) -> dict[str, Any]:
         """Mirror forward_hft._fill using this journal's actual SIM inventory."""
         assert self.journal is not None
@@ -237,10 +299,13 @@ class StreamingDaemon:
     def _risk_filter_signals(
         self, fresh: list[dict[str, Any]], decision_ms: int,
     ) -> tuple[list[dict[str, Any]], dict[tuple[str, str], float]]:
+        self._rust_risk_inline = {}
+        self._rust_risk_rejected_evals = []
         if self.risk is None or self.journal is None or self.state is None:
             return fresh, {}
         equity = self._sim_equity_usd()
         risk_now_ms = self._monotonic_risk_ms(decision_ms)
+        self._rust_risk_batch_marks_ms = risk_now_ms
         self._refresh_risk_marks(risk_now_ms)
         approved: list[dict[str, Any]] = []
         approved_units: dict[tuple[str, str], float] = {}
@@ -255,10 +320,11 @@ class StreamingDaemon:
             else:
                 mid_price, spread_bps, quote_age_ms = q
             target_units = float(signal["weight"]) * 10_000.0 / mid_price
+            close_sec = int(signal["close_sec"])
             decision = self.risk.evaluate(
                 symbol=sym,
                 horizon=hz,
-                close_sec=int(signal["close_sec"]),
+                close_sec=close_sec,
                 target_units=target_units,
                 mid_price=mid_price,
                 quote_age_ms=quote_age_ms,
@@ -269,8 +335,32 @@ class StreamingDaemon:
             if decision.allowed:
                 if decision.approved_units is not None:
                     approved_units[(sym, hz)] = float(decision.approved_units)
+                if self._rust_risk_active:
+                    self._rust_risk_inline[(sym, hz)] = {
+                        "mid_price": mid_price,
+                        "quote_age_ms": quote_age_ms,
+                        "spread_bps": spread_bps,
+                        "equity_usd": equity,
+                        "now_ms": risk_now_ms,
+                        "target_units": target_units,
+                        "attempt": 0,
+                    }
                 approved.append(dict(signal, weight=0.0) if decision.clamped_to_flatten else signal)
             else:
+                if self._rust_risk_active:
+                    self._rust_risk_rejected_evals.append({
+                        "op": "risk_evaluate",
+                        "symbol": sym,
+                        "horizon": hz,
+                        "close_sec": close_sec,
+                        "target_units": target_units,
+                        "mid_price": mid_price,
+                        "quote_age_ms": quote_age_ms,
+                        "spread_bps": spread_bps,
+                        "now_ms": risk_now_ms,
+                        "equity_usd": equity,
+                        "attempt": 0,
+                    })
                 LOG.warning("Risk guard rejected SIM target %s/%s: %s", sym, hz, decision.reason)
         return approved, approved_units
 
@@ -434,10 +524,18 @@ class StreamingDaemon:
                         fresh = [self._gated_signal(signal, decision_ms) for signal in fresh]
                     target_signals, approved_units = self._risk_filter_signals(fresh, decision_ms)
                     targets = self.journal.targets(target_signals, decision_ms)
+                    if self._rust_risk_active:
+                        await self._mirror_rust_risk_marks(self._rust_risk_batch_marks_ms)
+                        for eval_cmd in self._rust_risk_rejected_evals:
+                            await self._send_rust_risk(eval_cmd)
                     for target in targets:
                         key = (str(target["symbol"]), str(target["horizon"]))
                         if key in approved_units:
                             self._risk_pending_units[key] = approved_units[key]
+                        if self._rust_risk_active and key in self._rust_risk_inline:
+                            target["risk"] = self._rust_risk_inline[key]
+                    self._rust_risk_inline = {}
+                    self._rust_risk_rejected_evals = []
                     for target in targets:
                         if self.stop.is_set():
                             return
@@ -547,6 +645,14 @@ class StreamingDaemon:
             self._staged_hft_bundles = None
             LOG.warning("Rust model reload rejected (preserving prior models): %s", message.get("error"))
             return
+        if mtype == "risk_guard_error":
+            LOG.warning("Rust risk guard error, falling back to Python: %s", message.get("error"))
+            self._rust_risk_active = False
+            return
+        if mtype in ("risk_decision", "risk_mark_result", "risk_reconcile_result", "risk_metrics", "risk_kill_switch_reset"):
+            if mtype == "risk_decision" and message.get("allowed") is False:
+                LOG.warning("Rust risk guard rejected target: %s", message.get("reason"))
+            return
         if mtype == "sim_execution" and self.journal is not None:
             observed_ms = int(time.time() * 1000)
             async with self._state_lock:
@@ -559,13 +665,17 @@ class StreamingDaemon:
                     merged = {**self.journal.positions_units(), **self._risk_pending_units}
                     merged = {k: v for k, v in merged.items() if v != 0.0}
                     risk_now_ms = self._monotonic_risk_ms(observed_ms)
+                    equity = self._sim_equity_usd()
                     self._refresh_risk_marks(risk_now_ms)
                     self.risk.reconcile_positions(
                         merged,
-                        equity_usd=self._sim_equity_usd(),
+                        equity_usd=equity,
                         now_ms=risk_now_ms,
                         accept_authoritative=True,
                     )
+                    if self._rust_risk_active:
+                        await self._mirror_rust_risk_marks(risk_now_ms)
+                        await self._send_rust_risk(self._risk_reconcile_payload(merged, risk_now_ms, equity))
                 self._metrics()
             return
         if mtype == "bar_closed":
@@ -592,7 +702,10 @@ class StreamingDaemon:
                           hft_profile=self.hft_profile)
             self._risk_quotes[sym] = quote
             if self.risk is not None:
-                self._refresh_risk_marks(self._monotonic_risk_ms(recv_ms))
+                risk_now_ms = self._monotonic_risk_ms(recv_ms)
+                self._refresh_risk_marks(risk_now_ms)
+                if self._rust_risk_active:
+                    await self._mirror_rust_risk_marks(risk_now_ms)
             self._metrics()
 
     async def _reader(self, bridge: StreamBridge) -> None:
@@ -619,8 +732,9 @@ class StreamingDaemon:
             commands.append((self._load_models_command(), "models_ready"))
         if self.sim_execution:
             commands.append(({"op": "start_execution"}, "sim_ready"))
+        feed_commands: list[tuple[dict[str, Any], str]] = []
         if self.fast_feeds:
-            commands.append(
+            feed_commands.append(
                 ({
                     "op": "start_fast_feeds",
                     "spot_fast": self.fast_spot,
@@ -628,7 +742,7 @@ class StreamingDaemon:
                 }, "fast_feeds_ready")
             )
         elif self.native_ws:
-            commands.append(({"op": "start_feeds"}, "native_ready"))
+            feed_commands.append(({"op": "start_feeds"}, "native_ready"))
         for payload, expected in commands:
             if payload is not None:
                 await bridge.send(payload)
@@ -639,6 +753,34 @@ class StreamingDaemon:
                 loaded = result.get("loaded")
                 if type(loaded) is not int or loaded <= 0:
                     raise RuntimeError(f"stream-core loaded zero models from {self.cache.hft_weights_root}")
+        self._rust_risk_active = False
+        if self.risk_guard and self.rust_risk_guard and self.risk is not None:
+            try:
+                await bridge.send({
+                    "op": "start_risk_guard",
+                    "is_dry_run_only": True,
+                    "limits": self._risk_limits_payload(),
+                })
+                rg_res = await asyncio.wait_for(bridge.recv(), timeout=10)
+                if rg_res and rg_res.get("type") == "risk_guard_ready":
+                    positions = self.journal.positions_units() if self.journal is not None else {}
+                    init_now = self._risk_now_ms if self._risk_now_ms > 0 else self._monotonic_risk_ms(int(time.time() * 1000))
+                    await bridge.send(self._risk_reconcile_payload(positions, init_now))
+                    rec_res = await asyncio.wait_for(bridge.recv(), timeout=10)
+                    if rec_res and rec_res.get("type") == "risk_reconcile_result":
+                        self._rust_risk_active = True
+                    else:
+                        LOG.warning("Rust risk guard initial reconcile rejected (%s), falling back to Python", rec_res)
+                else:
+                    LOG.warning("Rust risk guard startup rejected (%s), falling back to Python", rg_res)
+            except Exception as exc:  # noqa: BLE001
+                LOG.warning("Rust risk guard startup failed, falling back to Python: %s", exc)
+                self._rust_risk_active = False
+        for payload, expected in feed_commands:
+            await bridge.send(payload)
+            result = await asyncio.wait_for(bridge.recv(), timeout=10)
+            if not result or result.get("type") != expected:
+                raise RuntimeError(f"stream-core missing {expected}: {result}")
 
     async def _arm_auto_watermark(self, bridge: StreamBridge) -> None:
         assert self.auto_watermark_ms is not None
