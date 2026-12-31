@@ -40,6 +40,8 @@ import numpy as np
 import pandas as pd
 
 from app.highfreq.portfolio_engine import (
+    PORTFOLIO_V52_FULL_MAKER_CONFIG,
+    PORTFOLIO_V52_PURE_PERP_CONFIG,
     PortfolioEngineConfig,
     _cap_perp,
     _portfolio_targets,
@@ -702,9 +704,159 @@ def load_arena_horizons_summary(state_dir: Path | None) -> list[dict[str, Any]]:
     return [r for r in rows if isinstance(r, dict) and isinstance(r.get("horizon"), str)]
 
 
+def load_v52_live_summary(state_dir: Path | None) -> dict[str, Any] | None:
+    """Read latest V5.2 Guarded live parallel summary from ``<state_dir>/v52_live_summary.json``."""
+    if state_dir is None:
+        return None
+    path = state_dir / "v52_live_summary.json"
+    if not path.exists():
+        return None
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError):
+        return None
+    return raw if isinstance(raw, dict) else None
+
+
+def _sanitize_guarded_ledger_row(row: dict[str, Any]) -> dict[str, Any]:
+    """Drop optional None stress keys so compute_guarded_v52_cross_from_ledger validates cleanly."""
+    clean = dict(row)
+    for opt in ("sync_stress_loss_bps", "real_stress_loss_bps", "carry_stress_loss_bps", "active_indep_stress_loss_bps"):
+        if opt in clean and clean[opt] is None:
+            del clean[opt]
+    return clean
+
+
+def step_v52_parallel_tracks(
+    state_dir: Path,
+    aligned: dict[str, pd.DataFrame],
+    idx: pd.DatetimeIndex,
+    *,
+    initial_capital_usd: float = 10_000.0,
+) -> dict[str, Any]:
+    """Advance both verified V5.2 Guarded SIM tracks (Retail 2x PurePerp + Fund 3x Cross)."""
+    from app.highfreq.high_leverage_futures import (
+        V52_AGGRESSIVE_FUND_3X,
+        V52_CONSERVATIVE_RETAIL_2X,
+        _replay_guarded_account,
+        compute_guarded_v52_cross_from_ledger,
+    )
+
+    v52_root = state_dir / "v52"
+    v52_root.mkdir(parents=True, exist_ok=True)
+    tracks = (
+        ("retail_2x", PORTFOLIO_V52_PURE_PERP_CONFIG, V52_CONSERVATIVE_RETAIL_2X),
+        ("fund_3x", PORTFOLIO_V52_FULL_MAKER_CONFIG, V52_AGGRESSIVE_FUND_3X),
+    )
+    summary: dict[str, Any] = {
+        "schema": "neucast.v52.live_summary.v1",
+        "is_paper_only": True,
+        "initial_capital_usd": float(initial_capital_usd),
+        "updated_at_utc": datetime.now(timezone.utc).isoformat(),
+    }
+
+    for track_key, eng_cfg, guard_cfg in tracks:
+        tdir = v52_root / f"v52_{track_key}"
+        tdir.mkdir(parents=True, exist_ok=True)
+        st_path = tdir / "state.json"
+        led_path = tdir / "ledger.jsonl"
+
+        st = load_paper_state(st_path, initial_capital_usd=initial_capital_usd)
+        st, new_rows = step_paper_portfolio(st, aligned, idx, config=eng_cfg)
+        if new_rows:
+            with open(led_path, "a", encoding="utf-8") as lf:
+                for r in new_rows:
+                    lf.write(json.dumps(r, ensure_ascii=False) + "\n")
+                lf.flush()
+                os.fsync(lf.fileno())
+            _atomic_write_text(st_path, json.dumps(st.to_dict(), indent=2, ensure_ascii=False) + "\n")
+
+        ledger_rows: list[dict[str, Any]] = []
+        if led_path.exists():
+            for ln in led_path.read_text(encoding="utf-8").splitlines():
+                if ln.strip():
+                    ledger_rows.append(_sanitize_guarded_ledger_row(json.loads(ln)))
+
+        replay = compute_guarded_v52_cross_from_ledger(
+            ledger_rows,
+            guard_cfg,
+            initial_capital_usd=initial_capital_usd,
+        )
+        raw_perp = pd.Series([r["perp_gross_bps"] for r in ledger_rows], dtype=float) / 1e4
+        rv14 = (raw_perp.shift(1).rolling(14 * 6, min_periods=18).std().fillna(0) * math.sqrt(365 * 6)).to_numpy()
+        gross_acc = _replay_guarded_account(ledger_rows, guard_cfg, initial_capital_usd, 0.0, 0.0, rv14)
+        eq_gross = float(gross_acc["equity_usd"])
+        eq_ret = float(replay["equity_retail_usd"])
+        eq_mak = float(replay["equity_maker_usd"])
+        eq_fund = float(replay["equity_fund_usd"])
+        cap = float(initial_capital_usd)
+        summary[track_key] = {
+            "profile_id": guard_cfg.profile_id,
+            "n_bars_processed": int(st.n_bars_processed),
+            "last_bar_ts": st.last_bar_ts,
+            "equity_gross_usd": round(eq_gross, 4),
+            "equity_retail_usd": round(eq_ret, 4),
+            "equity_maker_usd": round(eq_mak, 4),
+            "equity_fund_usd": round(eq_fund, 4),
+            "return_gross_pct": round((eq_gross / cap - 1.0) * 100.0, 4),
+            "return_retail_pct": round((eq_ret / cap - 1.0) * 100.0, 4),
+            "return_maker_pct": round((eq_mak / cap - 1.0) * 100.0, 4),
+            "return_fund_pct": round((eq_fund / cap - 1.0) * 100.0, 4),
+            "max_dd_pct": round(float(replay["max_dd_pct"]), 4),
+            "effective_leverage": round(float(replay["effective_leverage"]), 4),
+            "carry_leverage": round(float(replay["carry_leverage"]), 4),
+            "kill_switch_active": bool(replay["kill_switch_active"]),
+            "n_liquidations": int(replay["n_liquidations"]),
+        }
+
+    _atomic_write_text(
+        state_dir / "v52_live_summary.json",
+        json.dumps(summary, indent=2, ensure_ascii=False) + "\n",
+    )
+    return summary
+
+
+def _format_v52_live_block(v52_summary: dict[str, Any] | None) -> str:
+    if not isinstance(v52_summary, dict):
+        return ""
+    r2 = v52_summary.get("retail_2x")
+    f3 = v52_summary.get("fund_3x")
+    lines: list[str] = []
+    if isinstance(r2, dict):
+        eq_r = _safe_finite_float(r2.get("equity_retail_usd"))
+        rg = _safe_finite_float(r2.get("return_gross_pct"))
+        rr = _safe_finite_float(r2.get("return_retail_pct"))
+        lev = _safe_finite_float(r2.get("effective_leverage"))
+        nb = int(r2.get("n_bars_processed") or 0)
+        if eq_r is not None:
+            lev_str = f"{lev:.2f}×" if lev is not None else "н/д"
+            lines.append(
+                f"• <b>Розница 2× (PurePerp)</b> [{nb} св.]: <b>${eq_r:,.2f}</b> "
+                f"(0 б.п. {_fmt_signed_pct(rg) if rg is not None else 'н/д'} · "
+                f"5 б.п. {_fmt_signed_pct(rr) if rr is not None else 'н/д'}, плечо {lev_str})"
+            )
+    if isinstance(f3, dict):
+        eq_f = _safe_finite_float(f3.get("equity_fund_usd"))
+        rg = _safe_finite_float(f3.get("return_gross_pct"))
+        rf = _safe_finite_float(f3.get("return_fund_pct"))
+        lev = _safe_finite_float(f3.get("effective_leverage"))
+        nb = int(f3.get("n_bars_processed") or 0)
+        if eq_f is not None:
+            lev_str = f"{lev:.2f}×" if lev is not None else "н/д"
+            lines.append(
+                f"• <b>Фонд/VIP 3× (Cross)</b> [{nb} св.]: <b>${eq_f:,.2f}</b> "
+                f"(0 б.п. {_fmt_signed_pct(rg) if rg is not None else 'н/д'} · "
+                f"Фонд {_fmt_signed_pct(rf) if rf is not None else 'н/д'}, плечо {lev_str})"
+            )
+    if not lines:
+        return ""
+    return "🚀 <b>Живые профили V5.2 Guarded (4ч · 2× / 3×):</b>\n" + "\n".join(lines)
+
+
 def _format_all_horizons_block(
     horizons: list[dict[str, Any]],
     *,
+    live_4h_gross_pct: float | None = None,
     live_4h_ret_pct: float | None = None,
     live_4h_mak_pct: float | None = None,
 ) -> str:
@@ -723,21 +875,27 @@ def _format_all_horizons_block(
             continue
         tf_ru, desc, tag, show_mm = _HORIZON_META[key]
         if key == "4h" and live_4h_ret_pct is not None and live_4h_mak_pct is not None:
+            gross_pct = live_4h_gross_pct
             ret_pct = live_4h_ret_pct
             alt_pct = live_4h_mak_pct
-            alt_label = "Мейкер"
+            alt_label = "Мейк"
         else:
+            eq_gross = _safe_finite_float(row.get("equity_gross_usd"))
+            gross_pct = _safe_finite_float(row.get("return_gross_pct"))
+            if gross_pct is None and eq_gross is not None:
+                gross_pct = (eq_gross / 10_000.0 - 1.0) * 100.0
             ret_pct = _safe_finite_float(row.get("return_retail_pct"))
             alt_pct = _safe_finite_float(
                 row.get("return_mm_rebate_pct") if show_mm else row.get("return_maker_pct")
             )
-            alt_label = "Фонд/ММ" if show_mm else "Мейкер"
+            alt_label = "Фонд/ММ" if show_mm else "Мейк"
 
+        gross_str = _fmt_signed_pct(gross_pct) if gross_pct is not None else "н/д"
         ret_str = _fmt_signed_pct(ret_pct) if ret_pct is not None else "н/д"
         alt_str = _fmt_signed_pct(alt_pct) if alt_pct is not None else "н/д"
         lines.append(
             f"• <b>{tf_ru}</b> ({desc}): "
-            f"Розница <b>{ret_str}</b> · {alt_label} <b>{alt_str}</b> <i>[{tag}]</i>"
+            f"0 б.п. <b>{gross_str}</b> · {alt_label} <b>{alt_str}</b> · Розн <b>{ret_str}</b> <i>[{tag}]</i>"
         )
 
     lines.append(
@@ -752,11 +910,15 @@ def format_telegram_report(
     last_entry: dict[str, Any],
     *,
     arena_horizons: list[dict[str, Any]] | None = None,
+    v52_summary: dict[str, Any] | None = None,
 ) -> str:
     """Build a human-friendly Russian HTML Telegram summary for a closed 4h bar + all horizons."""
     init_cap = float(state.initial_capital_usd or 10_000.0)
     eq_ret = float(state.equity_retail_usd)
     eq_mak = float(state.equity_maker_usd)
+    gross_pnl_pct = float(state.cum_gross_pnl_pct)
+    eq_gross = init_cap * (1.0 + gross_pnl_pct / 100.0)
+    gross_diff_usd = eq_gross - init_cap
     ret_diff_usd = eq_ret - init_cap
     mak_diff_usd = eq_mak - init_cap
     ret_pnl_pct = (ret_diff_usd / init_cap) * 100.0
@@ -809,8 +971,9 @@ def format_telegram_report(
         f"💰 <b>За последние 4 часа (горизонт 4ч):</b> <b>{_fmt_signed_usd(bar_ret_usd)}</b> ({_fmt_signed_pct(bar_ret_bps / 100.0)})\n"
         f"<i>С комиссией мейкера: {_fmt_signed_usd(bar_mak_usd)} · из них фандинг: {_fmt_signed_usd(bar_fund_usd)}</i>\n\n"
         f"📊 <b>Баланс 4ч портфеля (старт ${init_cap:,.0f}):</b>\n"
-        f"• Обычный тариф (5 б.п.): <b>${eq_ret:,.2f}</b> ({_fmt_signed_usd(ret_diff_usd)} / {_fmt_signed_pct(ret_pnl_pct)}, просадка {dd_ret})\n"
-        f"• Тариф мейкера (2 б.п.): <b>${eq_mak:,.2f}</b> ({_fmt_signed_usd(mak_diff_usd)} / {_fmt_signed_pct(mak_pnl_pct)}, просадка {dd_mak})\n\n"
+        f"• Без комиссии (0 б.п.): <b>${eq_gross:,.2f}</b> ({_fmt_signed_usd(gross_diff_usd)} / {_fmt_signed_pct(gross_pnl_pct)})\n"
+        f"• Тариф мейкера (2 б.п.): <b>${eq_mak:,.2f}</b> ({_fmt_signed_usd(mak_diff_usd)} / {_fmt_signed_pct(mak_pnl_pct)}, просадка {dd_mak})\n"
+        f"• Обычный тариф (5 б.п.): <b>${eq_ret:,.2f}</b> ({_fmt_signed_usd(ret_diff_usd)} / {_fmt_signed_pct(ret_pnl_pct)}, просадка {dd_ret})\n\n"
         f"🛡 <b>Нагрузка и риск (4ч портфель):</b>\n"
         f"• Фьючерсы: <b>{state.gross_perp_leverage:.2f}×</b> · Арбитраж фандинга: <b>{state.gross_spot_exposure:.2f}×</b>\n"
         f"• Перекос к рынку: <b>{beta_desc}</b> ({beta_sign})\n\n"
@@ -818,8 +981,12 @@ def format_telegram_report(
         f"📉 <b>Ставки на падение (4ч):</b> {html_lib.escape(short_str)}\n"
         f"💵 <b>Фандинг-корзина ({len(carry_coins)}):</b> {html_lib.escape(carry_str)}"
     )
+    v52_block = _format_v52_live_block(v52_summary)
+    if v52_block:
+        report += "\n\n" + v52_block
     horizons_block = _format_all_horizons_block(
         arena_horizons or [],
+        live_4h_gross_pct=gross_pnl_pct,
         live_4h_ret_pct=ret_pnl_pct,
         live_4h_mak_pct=mak_pnl_pct,
     )
@@ -890,6 +1057,18 @@ def run_once(
     )
     state, new_entries = step_paper_portfolio(state, aligned, idx, config=live_cfg)
 
+    v52_summary: dict[str, Any] | None = None
+    try:
+        v52_summary = step_v52_parallel_tracks(
+            state_dir,
+            aligned,
+            idx,
+            initial_capital_usd=initial_capital_usd,
+        )
+    except Exception as exc:
+        logger.warning("V5.2 parallel SIM tracks skipped (non-fatal): %s", exc)
+        v52_summary = load_v52_live_summary(state_dir)
+
     if new_entries:
         with open(ledger_path, "a", encoding="utf-8") as lf:
             for row in new_entries:
@@ -903,6 +1082,7 @@ def run_once(
                 state,
                 new_entries[-1],
                 arena_horizons=load_arena_horizons_summary(state_dir),
+                v52_summary=v52_summary,
             )
             sender = telegram_sender or send_telegram_notification
             sender(msg)
@@ -978,6 +1158,7 @@ def main() -> None:
                     state,
                     last_entry,
                     arena_horizons=load_arena_horizons_summary(args.state_dir),
+                    v52_summary=load_v52_live_summary(args.state_dir),
                 )
             )
             logger.info("Sent manual Telegram status snapshot: ok=%s", ok)

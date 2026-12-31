@@ -165,12 +165,12 @@ def test_telegram_report_includes_all_six_horizons_when_arena_exists(tmp_path: P
     (arena_dir / "arena_state.json").write_text(
         json.dumps({
             "horizons_summary": [
-                {"horizon": "1m", "return_retail_pct": -14.27, "return_mm_rebate_pct": 3.16},
-                {"horizon": "5m", "return_retail_pct": -15.07, "return_mm_rebate_pct": 6.40},
-                {"horizon": "15m", "return_retail_pct": -4.97, "return_mm_rebate_pct": 1.58},
-                {"horizon": "1h", "return_retail_pct": 0.24, "return_maker_pct": 0.44},
-                {"horizon": "4h", "return_retail_pct": -0.07, "return_maker_pct": -0.004},
-                {"horizon": "1d", "return_retail_pct": -1.14, "return_maker_pct": -1.07},
+                {"horizon": "1m", "equity_gross_usd": 10150.0, "return_retail_pct": -14.27, "return_mm_rebate_pct": 3.16},
+                {"horizon": "5m", "equity_gross_usd": 10405.0, "return_retail_pct": -15.07, "return_mm_rebate_pct": 6.40},
+                {"horizon": "15m", "equity_gross_usd": 10095.0, "return_retail_pct": -4.97, "return_mm_rebate_pct": 1.58},
+                {"horizon": "1h", "equity_gross_usd": 10058.0, "return_retail_pct": 0.24, "return_maker_pct": 0.44},
+                {"horizon": "4h", "equity_gross_usd": 10004.0, "return_retail_pct": -0.07, "return_maker_pct": -0.004},
+                {"horizon": "1d", "equity_gross_usd": 9901.0, "return_retail_pct": -1.14, "return_maker_pct": -1.07},
             ]
         }),
         encoding="utf-8",
@@ -179,6 +179,7 @@ def test_telegram_report_includes_all_six_horizons_when_arena_exists(tmp_path: P
     state.n_bars_processed = 35
     state.equity_retail_usd = 9_992.66
     state.equity_maker_usd = 9_999.63
+    state.cum_gross_pnl_pct = 0.04
     entry = {
         "bar_ts": "2026-12-31T04:00:00+00:00",
         "net_retail_bps": 1.07,
@@ -186,9 +187,22 @@ def test_telegram_report_includes_all_six_horizons_when_arena_exists(tmp_path: P
         "funding_ret_bps": 0.80,
         "active_carry_coins": ["BTCUSDT", "ETHUSDT"],
     }
-    msg = format_telegram_report(state, entry, arena_horizons=load_arena_horizons_summary(tmp_path))
+    v52_mock = {
+        "retail_2x": {"n_bars_processed": 1, "equity_retail_usd": 10042.5, "return_gross_pct": 0.55, "return_retail_pct": 0.43, "effective_leverage": 2.0},
+        "fund_3x": {"n_bars_processed": 1, "equity_fund_usd": 10088.0, "return_gross_pct": 0.85, "return_fund_pct": 0.88, "effective_leverage": 3.0},
+    }
+    msg = format_telegram_report(
+        state,
+        entry,
+        arena_horizons=load_arena_horizons_summary(tmp_path),
+        v52_summary=v52_mock,
+    )
     assert "Горизонт 4ч" in msg
+    assert "Без комиссии (0 б.п.)" in msg
+    assert "Живые профили V5.2 Guarded" in msg
+    assert "Розница 2×" in msg and "Фонд/VIP 3×" in msg
     assert "Срез по всем 6 горизонтам" in msg
+    assert "0 б.п. <b>+4.05%</b>" in msg
     for marker in ("<b>1м</b>", "<b>5м</b>", "<b>15м</b>", "<b>1ч</b>", "<b>4ч</b>", "<b>1д</b>"):
         assert marker in msg
     assert len(msg) < 4096
@@ -199,3 +213,24 @@ def test_telegram_report_includes_all_six_horizons_when_arena_exists(tmp_path: P
     fallback = format_telegram_report(state, entry, arena_horizons=load_arena_horizons_summary(tmp_path))
     assert "Горизонт 4ч" in fallback
     assert "Срез по всем 6 горизонтам" not in fallback
+
+
+def test_run_once_updates_v52_parallel_tracks_idempotently(tmp_path: Path) -> None:
+    from app.highfreq.portfolio_live_runner import load_v52_live_summary
+
+    syms = ("BTCUSDT", "ETHUSDT", "BNBUSDT", "SOLUSDT", "XRPUSDT", "ADAUSDT")
+    fetcher, _ = _make_mock_binance_fetcher(syms, n_closed_bars=420, include_inflight_bar=True, seed=11)
+    run_once(tmp_path, symbols=syms, http_get_json=fetcher)
+    v52 = load_v52_live_summary(tmp_path)
+    assert v52 is not None
+    assert v52["is_paper_only"] is True
+    assert v52["retail_2x"]["n_bars_processed"] == 1
+    assert v52["fund_3x"]["n_bars_processed"] == 1
+    assert v52["retail_2x"]["n_liquidations"] == 0
+    assert v52["fund_3x"]["n_liquidations"] == 0
+    # Repeat tick on same bar must be strictly idempotent for V5.2 tracks too
+    run_once(tmp_path, symbols=syms, http_get_json=fetcher)
+    v52_again = load_v52_live_summary(tmp_path)
+    assert v52_again is not None
+    assert v52_again["retail_2x"]["n_bars_processed"] == 1
+    assert v52_again["fund_3x"]["n_bars_processed"] == 1

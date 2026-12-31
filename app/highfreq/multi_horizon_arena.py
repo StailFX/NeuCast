@@ -1512,12 +1512,17 @@ def format_arena_telegram_digest(snapshot: dict[str, Any]) -> str:
         diff_str = f"+${diff_usd:,.2f}" if diff_usd > 0.005 else (f"−${abs(diff_usd):,.2f}" if diff_usd < -0.005 else "$0.00")
         pct_str = f"+{ret_m:.2f}%" if ret_m > 0 else (f"−{abs(ret_m):.2f}%" if ret_m < 0 else "0.00%")
         acc = f" · точность {h['live_dir_acc_pct']:.1f}%" if h.get("live_dir_acc_pct") is not None else ""
+        gross_tag = ""
+        if "equity_gross_usd" in h and h["equity_gross_usd"] is not None:
+            g_ret = (float(h["equity_gross_usd"]) / 10_000.0 - 1.0) * 100.0
+            g_str = f"+{g_ret:.2f}%" if g_ret > 0 else (f"−{abs(g_ret):.2f}%" if g_ret < 0 else "0.00%")
+            gross_tag = f" · 0 б.п.: {g_str}"
         mm_tag = ""
-        if hz in ("1m", "5m") and "equity_mm_rebate_usd" in h:
+        if hz in ("1m", "5m", "15m") and "equity_mm_rebate_usd" in h:
             mm_tag = f" · фонд/MM: ${float(h['equity_mm_rebate_usd']):,.2f}"
         rows.append(
             f"{dot} <b>{label}:</b> <b>${eq_m:,.2f}</b> ({diff_str} / {pct_str})\n"
-            f"   <i>свечей: {nb} · позиций: {np_act}{acc}{mm_tag}</i>"
+            f"   <i>свечей: {nb} · позиций: {np_act}{gross_tag}{acc}{mm_tag}</i>"
         )
 
     turbo = snapshot.get("turbo_4h_35x")

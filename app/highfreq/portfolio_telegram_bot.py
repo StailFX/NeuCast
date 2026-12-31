@@ -40,6 +40,7 @@ from app.highfreq.portfolio_live_runner import (
     format_telegram_report,
     load_arena_horizons_summary,
     load_paper_state,
+    load_v52_live_summary,
 )
 
 logger = logging.getLogger("neucast.portfolio_bot")
@@ -169,6 +170,7 @@ def build_command_reply(
                 state,
                 last_entry,
                 arena_horizons=load_arena_horizons_summary(state_dir),
+                v52_summary=load_v52_live_summary(state_dir),
             )
             + f"\n\n📊 <a href=\"{html_lib.escape(DASHBOARD_URL)}\">Открыть веб-терминал</a>"
         )
