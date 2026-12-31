@@ -13,7 +13,10 @@ from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
 
-import yaml
+try:
+    import yaml
+except ModuleNotFoundError:  # pragma: no cover - exercised in minimal CI envs without PyYAML
+    yaml = None
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 ALERTING_DIR = REPO_ROOT / "deploy" / "grafana" / "alerting"
@@ -631,8 +634,109 @@ def validate_telegram_html(message: str) -> None:
         raise TelegramHTMLValidationError(f"Unrendered Go template delimiter in output: {plain!r}")
 
 
+def _parse_yaml_scalar(raw: str) -> Any:
+    val = raw.strip()
+    if len(val) >= 2 and val[0] == val[-1] and val[0] in {"'", '"'}:
+        return val[1:-1]
+    if val in {"true", "True"}:
+        return True
+    if val in {"false", "False"}:
+        return False
+    if re.fullmatch(r"-?\d+", val):
+        return int(val)
+    return val
+
+
+def _parse_grafana_templates_yaml(text: str) -> dict[str, Any]:
+    """Minimal stdlib parser for Grafana alerting template YAML when PyYAML is absent."""
+    lines = text.splitlines()
+    result: dict[str, Any] = {}
+    templates: list[dict[str, Any]] = []
+    in_templates = False
+    current: dict[str, Any] | None = None
+    i = 0
+    n = len(lines)
+    while i < n:
+        line = lines[i]
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            i += 1
+            continue
+        indent = len(line) - len(line.lstrip(" "))
+        if indent == 0:
+            in_templates = False
+            current = None
+            if ":" not in stripped:
+                raise ValueError(f"Invalid top-level YAML line: {line!r}")
+            key, rest = stripped.split(":", 1)
+            key = key.strip()
+            rest = rest.strip()
+            if key == "templates" and not rest:
+                in_templates = True
+                result["templates"] = templates
+            else:
+                result[key] = _parse_yaml_scalar(rest)
+            i += 1
+            continue
+        if not in_templates:
+            raise ValueError(f"Unexpected indented YAML line outside templates: {line!r}")
+        if stripped.startswith("- "):
+            current = {}
+            templates.append(current)
+            item_body = stripped[2:].strip()
+            if item_body:
+                key, rest = item_body.split(":", 1)
+                current[key.strip()] = _parse_yaml_scalar(rest)
+            i += 1
+            continue
+        if current is None or ":" not in stripped:
+            raise ValueError(f"Invalid template entry YAML line: {line!r}")
+        key, rest = stripped.split(":", 1)
+        key = key.strip()
+        rest = rest.strip()
+        if rest in {"|", "|-", "|+"}:
+            chomp = rest[1:]
+            i += 1
+            block_indent: int | None = None
+            raw_block: list[str] = []
+            while i < n:
+                bline = lines[i]
+                if not bline.strip():
+                    raw_block.append("")
+                    i += 1
+                    continue
+                bindent = len(bline) - len(bline.lstrip(" "))
+                if bindent <= indent:
+                    break
+                if block_indent is None:
+                    block_indent = bindent
+                raw_block.append(bline[block_indent:] if len(bline) >= block_indent else "")
+                i += 1
+            trailing_blanks = 0
+            while raw_block and raw_block[-1] == "":
+                raw_block.pop()
+                trailing_blanks += 1
+            content = "\n".join(raw_block)
+            if chomp == "-":
+                pass
+            elif chomp == "+":
+                content += "\n" * (1 + trailing_blanks)
+            elif content or trailing_blanks:
+                content += "\n"
+            current[key] = content
+            continue
+        current[key] = _parse_yaml_scalar(rest)
+        i += 1
+    return result
+
+
 def load_templates_file(path: Path = DEFAULT_TEMPLATES_PATH) -> dict[str, Any]:
-    data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    raw_text = path.read_text(encoding="utf-8")
+    data = (
+        yaml.safe_load(raw_text)
+        if yaml is not None
+        else _parse_grafana_templates_yaml(raw_text)
+    )
     if not isinstance(data, dict) or data.get("apiVersion") != 1:
         raise ValueError(f"{path}: expected apiVersion: 1 mapping")
     templates = data.get("templates")

@@ -19,6 +19,7 @@ from tools.render_grafana_telegram_preview import (
     TEMPLATE_CALL_RE,
     TelegramHTMLValidationError,
     TemplateSyntaxError,
+    _parse_grafana_templates_yaml,
     build_alert_from_rule,
     build_notification_payload,
     get_primary_template_source,
@@ -700,6 +701,21 @@ def test_validators_reject_broken_go_templates_and_invalid_telegram_html() -> No
         validate_telegram_html("<b>unclosed bold")
     with pytest.raises(TelegramHTMLValidationError):
         validate_telegram_html("<div>unsupported tag</div>")
+
+
+def test_stdlib_yaml_fallback_matches_templates_file(monkeypatch: pytest.MonkeyPatch) -> None:
+    import tools.render_grafana_telegram_preview as preview_mod
+
+    raw = DEFAULT_TEMPLATES_PATH.read_text(encoding="utf-8")
+    parsed_fallback = _parse_grafana_templates_yaml(raw)
+    if preview_mod.yaml is not None:
+        assert parsed_fallback == preview_mod.yaml.safe_load(raw)
+    monkeypatch.setattr(preview_mod, "yaml", None)
+    loaded = load_templates_file(DEFAULT_TEMPLATES_PATH)
+    assert loaded == parsed_fallback
+    assert loaded["apiVersion"] == 1
+    assert loaded["templates"][0]["name"] == "neucast-telegram"
+    assert '{{ define "neucast.telegram.message" -}}' in loaded["templates"][0]["template"]
 
 
 def test_preview_cli_exits_cleanly(capsys: pytest.CaptureFixture[str]) -> None:
