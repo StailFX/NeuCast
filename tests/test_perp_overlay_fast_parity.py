@@ -4,10 +4,12 @@ from __future__ import annotations
 import http.server
 import json
 import socketserver
+import ssl
 import threading
 import time
 from pathlib import Path
 from typing import Any
+from unittest.mock import Mock
 
 import numpy as np
 import pandas as pd
@@ -29,6 +31,7 @@ from app.highfreq.stream.perp_overlay import (
     _evaluate_15m,
     _pooled_http_get_json,
 )
+from tests import test_stream_bundle_cache as bundle_fixtures
 from tests.test_stream_bundle_cache import _write_perp_bundle
 from tests.test_stream_perp_overlay import _build_full_series, _spot_bars_from_klines
 
@@ -529,6 +532,53 @@ def test_15m_3sym_all_features_exact_parity_including_nans_ties_dups_warmups() -
             assert lat_vs_ref < 1e-12, f"{label}/{sym} latest vs legacy diff={lat_vs_ref:.3e}"
 
 
+@pytest.mark.parametrize("case", [
+    "flat_btc", "flat_high", "near_flat", "quiet",
+    "inf_in_funding_ewm", "inf_in_peer_last_close", "infs_all_cols", "positive_infs", "early_floor",
+])
+def test_price_and_infinity_parity(case: str) -> None:
+    bars = _make_15m_stress_universe()
+    btc = bars["BTCUSDT"]
+    rng = np.random.default_rng(17)
+    if case == "inf_in_funding_ewm":
+        btc.loc[[10, 20], "funding_obs"] = [np.inf, -np.inf]
+    elif case == "inf_in_peer_last_close":
+        bars["SOLUSDT"] = btc.copy()
+        bars["SOLUSDT"].loc[len(btc) - 1, "close"] = np.inf
+    elif case == "early_floor":
+        # A clipped price can affect pandas' running variance after leaving every window.
+        btc.loc[20, "close"] = -np.inf
+    elif case in ("infs_all_cols", "positive_infs"):
+        btc["n_trades"] = btc["n_trades"].astype(float)
+        for offset, col in enumerate([*_KLINE_COLS[1:], "funding_obs", "spot_close"]):
+            btc.loc[len(btc) - 1 - offset, col] = np.inf
+            if case == "infs_all_cols":
+                btc.loc[len(btc) - 11 - offset, col] = -np.inf
+    else:
+        if case == "quiet":
+            close = 1e5 * np.exp(rng.normal(0.0, 5e-5, len(btc)).cumsum())
+        elif case == "near_flat":
+            close = 1e5 + 1e-7 * rng.normal(size=len(btc))
+        else:
+            close = 95123.45 if case == "flat_btc" else 333333.33
+        for col in ("open", "high", "low", "close", "spot_close"):
+            btc[col] = close
+
+    with np.errstate(invalid="ignore", divide="ignore"):
+        latest = build_perp_intraday_features_latest(bars, list(bars), bar_seconds=900)
+        for sym in bars:
+            ref = _legacy_build_perp_intraday_features(bars, sym, bar_seconds=900)
+            full = build_perp_intraday_features(bars, sym, bar_seconds=900)
+            if sym == "BTCUSDT" and case in ("flat_btc", "flat_high", "near_flat", "quiet"):
+                ema = ["ema8_24_diff", "ema24_72_diff"]
+                np.testing.assert_array_equal(full[ema], ref[ema])
+                np.testing.assert_array_equal(latest[sym][ref.columns.get_indexer(ema)], ref[ema].iloc[-1])
+            for actual, expected in ((full.to_numpy(), ref.to_numpy()), (latest[sym], ref.iloc[-1].to_numpy())):
+                errors = np.abs(actual - expected).reshape(-1, len(PERP_INTRADAY_FEATURES))
+                row, col = np.unravel_index(errors.argmax(), errors.shape)
+                assert errors.max() < 1e-12, (sym, row, PERP_INTRADAY_FEATURES[col], errors.max())
+
+
 def test_1h_15sym_all_features_exact_parity_misaligned_zerovol_ties_extremes() -> None:
     rng = np.random.default_rng(2026)
     syms = arena.DEFAULT_UNIVERSE_15
@@ -636,7 +686,14 @@ def test_portable_perp_bundle_ndarray_and_dataframe_exact_parity(tmp_path: Path)
 # ---------------------------------------------------------------------------
 
 
-def test_evaluate_15m_and_1h_exact_parity_vs_legacy(tmp_path: Path) -> None:
+@pytest.mark.parametrize("columns", [
+    PERP_INTRADAY_FEATURES, PERP_INTRADAY_FEATURES[::-1], PERP_INTRADAY_FEATURES[::-1][:20],
+], ids=["canonical", "reordered", "reordered_subset"])
+def test_evaluate_15m_and_1h_exact_parity_vs_legacy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, columns: list[str]
+) -> None:
+    # Train the fixture models and their scalers with the requested input order and width.
+    monkeypatch.setattr(bundle_fixtures, "PERP_INTRADAY_FEATURES", columns)
     # Setup 15m bundles
     p15 = tmp_path / "perp_15m"
     for idx, sym in enumerate(MAJORS):
@@ -703,6 +760,40 @@ def test_evaluate_15m_and_1h_exact_parity_vs_legacy(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 # 5. Thread-safe HTTP keep-alive connection pool test
 # ---------------------------------------------------------------------------
+
+
+def test_pooled_http_get_json_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    fallback = Mock(return_value={"ok": True})
+    monkeypatch.setattr(perp_overlay, "_HTTP_POOL", None)
+    monkeypatch.setattr(perp_overlay, "urllib3", None)
+    monkeypatch.setattr(perp_overlay, "_ARENA_DEFAULT_HTTP_GET_JSON", fallback)
+    url = "https://example.invalid/"
+    assert _pooled_http_get_json(url, timeout=1.5) == {"ok": True}
+    fallback.assert_called_once_with(url, timeout=1.5)
+
+
+@pytest.mark.parametrize("status", [302, 429])
+def test_pooled_http_get_json_rejects_non_2xx(monkeypatch: pytest.MonkeyPatch, status: int) -> None:
+    pool = Mock()
+    pool.request.return_value = Mock(status=status, data=b"not JSON")
+    monkeypatch.setattr(perp_overlay, "_HTTP_POOL", pool)
+    with pytest.raises(RuntimeError, match=f"HTTP {status}"):
+        _pooled_http_get_json("https://example.invalid/")
+    pool.request.assert_called_once()
+
+
+def test_pooled_http_get_json_verified_tls_and_stale_retry(monkeypatch: pytest.MonkeyPatch) -> None:
+    urllib3 = pytest.importorskip("urllib3")
+    factory = Mock()
+    monkeypatch.setattr(perp_overlay, "_HTTP_POOL", None)
+    monkeypatch.setattr(urllib3, "PoolManager", factory)
+    request = factory.return_value.request
+    request.side_effect = [urllib3.exceptions.ProtocolError("EOF"), Mock(status=200, data=b"{}")]
+    assert _pooled_http_get_json("https://example.invalid/") == {}
+    assert request.call_count == 2
+    context = factory.call_args.kwargs["ssl_context"]
+    assert context.verify_mode == ssl.CERT_REQUIRED
+    assert context.check_hostname
 
 
 def test_pooled_http_get_json_reuses_keepalive_connections() -> None:

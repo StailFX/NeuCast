@@ -23,8 +23,6 @@ from typing import Any
 import numpy as np
 import pandas as pd
 from catboost import CatBoostClassifier
-from numpy.lib.stride_tricks import sliding_window_view
-from scipy.signal import lfilter
 
 PERP_INTRADAY_FEATURES: list[str] = [
     "ret_1", "ret_2", "ret_3", "ret_6", "ret_12", "ret_24", "ret_48",
@@ -44,7 +42,6 @@ PERP_INTRADAY_FEATURES: list[str] = [
 ]
 _PERP_FEATURE_INDEX: dict[str, int] = {name: i for i, name in enumerate(PERP_INTRADAY_FEATURES)}
 _N_PERP_FEATURES: int = len(PERP_INTRADAY_FEATURES)
-_ROLLING_CHUNK_ROWS: int = 2048
 
 
 @dataclass(slots=True)
@@ -323,200 +320,91 @@ def _shift1d(arr: np.ndarray, k: int, fill: float = np.nan) -> np.ndarray:
 
 
 def _ewm_mean_np(x: np.ndarray, span: int) -> np.ndarray:
-    """Exact NumPy equivalent of ``pd.Series(x).ewm(span=span, adjust=False).mean()``."""
-    n = x.size
-    if n == 0:
-        return np.empty(0, dtype=np.float64)
-    alpha = 2.0 / (float(span) + 1.0)
-    one_m_a = 1.0 - alpha
-    if np.isfinite(x).all():
-        y, _ = lfilter([alpha], [1.0, -one_m_a], x, zi=[x[0] * one_m_a])
-        return np.asarray(y, dtype=np.float64)
+    return pd.Series(x, copy=False).ewm(span=span, adjust=False).mean().to_numpy()
 
-    out = np.full(n, np.nan, dtype=np.float64)
-    weighted = np.nan
-    nobs = 0
-    old_wt = 1.0
-    for i in range(n):
-        cur = float(x[i])
-        is_obs = not np.isnan(cur)
-        if nobs == 0:
-            if is_obs:
-                weighted = cur
-                nobs = 1
-                old_wt = 1.0
-                out[i] = weighted
-        else:
-            old_wt *= one_m_a
-            if is_obs:
-                if weighted != cur:
-                    weighted = (old_wt * weighted + alpha * cur) / (old_wt + alpha)
-                old_wt = 1.0
-                nobs += 1
-            out[i] = weighted
-    return out
+
+def _ewm_last(x: np.ndarray, span: int) -> float:
+    """Final adjust=False mean for a nonempty live window."""
+    if not np.isfinite(x).all():
+        # Pandas decays the old weight across gaps, including infinities.
+        return float(_ewm_mean_np(x, span)[-1])
+
+    # With no gaps pandas resets the weight after each observation. The
+    # denominator is (1 - alpha) + alpha == 1. Keep the equality guard
+    # because a one-ULP change on flat prices is amplified by 1 / rv24.
+    alpha = 2.0 / (span + 1.0)
+    decay = 1.0 - alpha
+    values = iter(x.tolist())
+    weighted = next(values)
+    for cur in values:
+        if weighted != cur:
+            weighted = decay * weighted + alpha * cur
+    return weighted
+
+
+def _clip_scalar(value: float, lower: float, upper: float) -> float:
+    """Scalar clip that leaves NaN unchanged, like np.clip."""
+    if value < lower:
+        return lower
+    if value > upper:
+        return upper
+    return value
+
+
+def _finite_window(seg: np.ndarray) -> np.ndarray:
+    """Pandas rolling reductions exclude both infinities as well as NaNs."""
+    valid = np.isfinite(seg)
+    return seg if valid.all() else seg[valid]
 
 
 def _window_mean_scalar(seg: np.ndarray, min_periods: int) -> float:
-    if seg.size < min_periods:
-        return np.nan
-    if not np.isnan(seg).any():
-        return float(seg.mean())
-    valid = seg[~np.isnan(seg)]
-    if valid.size < min_periods:
-        return np.nan
-    return float(valid.mean())
+    valid = _finite_window(seg)
+    return float(valid.mean()) if valid.size >= min_periods else np.nan
 
 
 def _window_std_scalar(seg: np.ndarray, min_periods: int) -> float:
-    if seg.size < min_periods:
-        return np.nan
-    if not np.isnan(seg).any():
-        cnt = seg.size
-        if cnt <= 1:
-            return np.nan
-        d = seg - seg.mean()
-        return float(np.sqrt(max(0.0, float(np.dot(d, d)) / (cnt - 1))))
-    valid = seg[~np.isnan(seg)]
-    cnt = valid.size
-    if cnt < min_periods or cnt <= 1:
-        return np.nan
-    d = valid - valid.mean()
-    return float(np.sqrt(max(0.0, float(np.dot(d, d)) / (cnt - 1))))
+    return _window_mean_std_scalar(seg, min_periods)[1]
 
 
 def _window_mean_std_scalar(seg: np.ndarray, min_periods: int) -> tuple[float, float]:
-    if seg.size < min_periods:
+    valid = _finite_window(seg)
+    if valid.size < min_periods:
         return np.nan, np.nan
-    if not np.isnan(seg).any():
-        cnt = seg.size
-        m = float(seg.mean())
-        if cnt <= 1:
-            return m, np.nan
-        d = seg - m
-        return m, float(np.sqrt(max(0.0, float(np.dot(d, d)) / (cnt - 1))))
-    valid = seg[~np.isnan(seg)]
-    cnt = valid.size
-    if cnt < min_periods:
-        return np.nan, np.nan
-    m = float(valid.mean())
-    if cnt <= 1:
-        return m, np.nan
-    d = valid - m
-    return m, float(np.sqrt(max(0.0, float(np.dot(d, d)) / (cnt - 1))))
+    mean = float(valid.mean())
+    if valid.size <= 1:
+        return mean, np.nan
+    d = valid - mean
+    return mean, float(np.sqrt(np.dot(d, d) / (valid.size - 1)))
 
 
 def _window_cov_var_scalar(x_seg: np.ndarray, y_seg: np.ndarray, min_periods: int) -> tuple[float, float]:
-    """Exact scalar equivalent of ``x.rolling(W, min_periods=M).cov(y)`` and ``y.rolling(W, min_periods=M).var()``."""
-    if y_seg.size < min_periods:
+    """Covariance uses pairwise observations, variance uses all finite y."""
+    y_valid = np.isfinite(y_seg)
+    yv = y_seg if y_valid.all() else y_seg[y_valid]
+    if yv.size < min_periods or yv.size <= 1:
         return np.nan, np.nan
-    # var(y)
-    if not np.isnan(y_seg).any():
-        ycnt = y_seg.size
-        if ycnt <= 1:
-            var_y = np.nan
-        else:
-            dy = y_seg - y_seg.mean()
-            var_y = max(0.0, float(np.dot(dy, dy)) / (ycnt - 1))
-    else:
-        yv = y_seg[~np.isnan(y_seg)]
-        if yv.size < min_periods or yv.size <= 1:
-            var_y = np.nan
-        else:
-            dy = yv - yv.mean()
-            var_y = max(0.0, float(np.dot(dy, dy)) / (yv.size - 1))
+    dy = yv - yv.mean()
+    var_y = float(np.dot(dy, dy) / (yv.size - 1))
 
-    # pairwise cov(x, y)
-    mask = ~(np.isnan(x_seg) | np.isnan(y_seg))
-    if bool(mask.all()):
-        cnt = x_seg.size
-        if cnt < min_periods or cnt <= 1:
-            cov_xy = np.nan
-        else:
-            cov_xy = float(np.dot(x_seg - x_seg.mean(), y_seg - y_seg.mean()) / (cnt - 1))
+    mask = np.isfinite(x_seg) & y_valid
+    if mask.all():
+        dx = x_seg - x_seg.mean()
     else:
-        cnt = int(mask.sum())
-        if cnt < min_periods or cnt <= 1:
-            cov_xy = np.nan
-        else:
-            xv = x_seg[mask]
-            yv = y_seg[mask]
-            cov_xy = float(np.dot(xv - xv.mean(), yv - yv.mean()) / (cnt - 1))
-    return cov_xy, var_y
+        xv = x_seg[mask]
+        if xv.size < min_periods or xv.size <= 1:
+            return np.nan, var_y
+        yv = y_seg[mask]
+        dx = xv - xv.mean()
+        dy = yv - yv.mean()
+    return float(np.dot(dx, dy) / (dx.size - 1)), var_y
 
 
 def _rolling_sum_np(x: np.ndarray, window: int, min_periods: int) -> np.ndarray:
-    n = x.size
-    out = np.full(n, np.nan, dtype=np.float64)
-    if n == 0:
-        return out
-    isnan = np.isnan(x)
-    if not isnan.any():
-        pre_end = min(n, window - 1)
-        if pre_end >= min_periods:
-            cs = np.cumsum(x[:pre_end])
-            out[min_periods - 1 : pre_end] = cs[min_periods - 1 : pre_end]
-        if n >= window:
-            out[window - 1 :] = sliding_window_view(x, window).sum(axis=1)
-        return out
-
-    valid = ~isnan
-    x0 = np.where(valid, x, 0.0)
-    pre_end = min(n, window - 1)
-    if pre_end > 0:
-        cs_x = np.cumsum(x0[:pre_end])
-        cs_c = np.cumsum(valid[:pre_end])
-        ok = cs_c >= min_periods
-        out[:pre_end] = np.where(ok, cs_x, np.nan)
-    if n >= window:
-        vx = sliding_window_view(x0, window)
-        vc = sliding_window_view(valid, window)
-        cnt = vc.sum(axis=1)
-        s = vx.sum(axis=1)
-        out[window - 1 :] = np.where(cnt >= min_periods, s, np.nan)
-    return out
+    return pd.Series(x, copy=False).rolling(window, min_periods=min_periods).sum().to_numpy()
 
 
 def _rolling_mean_np(x: np.ndarray, window: int, min_periods: int) -> np.ndarray:
-    n = x.size
-    out = np.full(n, np.nan, dtype=np.float64)
-    if n == 0:
-        return out
-    isnan = np.isnan(x)
-    if not isnan.any():
-        pre_end = min(n, window - 1)
-        if pre_end >= min_periods:
-            cs = np.cumsum(x[:pre_end])
-            idx = np.arange(min_periods, pre_end + 1, dtype=np.float64)
-            out[min_periods - 1 : pre_end] = cs[min_periods - 1 : pre_end] / idx
-        if n >= window:
-            v = sliding_window_view(x, window)
-            m = v.shape[0]
-            if m <= _ROLLING_CHUNK_ROWS:
-                out[window - 1 :] = v.mean(axis=1)
-            else:
-                for start in range(0, m, _ROLLING_CHUNK_ROWS):
-                    end = min(m, start + _ROLLING_CHUNK_ROWS)
-                    out[window - 1 + start : window - 1 + end] = v[start:end].mean(axis=1)
-        return out
-
-    valid = ~isnan
-    x0 = np.where(valid, x, 0.0)
-    pre_end = min(n, window - 1)
-    if pre_end > 0:
-        cs_x = np.cumsum(x0[:pre_end])
-        cs_c = np.cumsum(valid[:pre_end])
-        out[:pre_end] = np.where(cs_c >= min_periods, cs_x / np.maximum(cs_c, 1), np.nan)
-    if n >= window:
-        vx = sliding_window_view(x0, window)
-        vc = sliding_window_view(valid, window)
-        m = vx.shape[0]
-        for start in range(0, m, _ROLLING_CHUNK_ROWS):
-            end = min(m, start + _ROLLING_CHUNK_ROWS)
-            cnt = vc[start:end].sum(axis=1)
-            s = vx[start:end].sum(axis=1)
-            out[window - 1 + start : window - 1 + end] = np.where(cnt >= min_periods, s / np.maximum(cnt, 1), np.nan)
-    return out
+    return pd.Series(x, copy=False).rolling(window, min_periods=min_periods).mean().to_numpy()
 
 
 def _rolling_mean_std_np(
@@ -526,115 +414,20 @@ def _rolling_mean_std_np(
     *,
     return_mean: bool = False,
 ) -> tuple[np.ndarray, np.ndarray] | np.ndarray:
-    n = x.size
-    mean_out = np.full(n, np.nan, dtype=np.float64) if return_mean else None
-    std_out = np.full(n, np.nan, dtype=np.float64)
-    if n == 0:
-        return (mean_out, std_out) if return_mean else std_out  # type: ignore[return-value]
-
-    isnan = np.isnan(x)
-    has_any_nan = bool(isnan.any())
-    only_first_nan = has_any_nan and n > 1 and not bool(isnan[1:].any())
-
-    if not has_any_nan or only_first_nan:
-        offset = 1 if only_first_nan else 0
-        xs = x[offset:]
-        ns = xs.size
-        pre_end = min(ns, window - 1)
-        for i in range(pre_end):
-            cnt = i + 1
-            if cnt >= min_periods:
-                seg = xs[:cnt]
-                m_val = float(seg.mean())
-                if mean_out is not None:
-                    mean_out[offset + i] = m_val
-                if cnt > 1:
-                    d = seg - m_val
-                    std_out[offset + i] = float(np.sqrt(max(0.0, float(np.dot(d, d)) / (cnt - 1))))
-        if ns >= window:
-            v = sliding_window_view(xs, window)
-            m_rows = v.shape[0]
-            denom = float(window - 1)
-            for start in range(0, m_rows, _ROLLING_CHUNK_ROWS):
-                end = min(m_rows, start + _ROLLING_CHUNK_ROWS)
-                vc = v[start:end]
-                mc = vc.mean(axis=1)
-                if mean_out is not None:
-                    mean_out[offset + window - 1 + start : offset + window - 1 + end] = mc
-                if window > 1:
-                    dc = vc - mc[:, None]
-                    ss = np.einsum("ij,ij->i", dc, dc)
-                    std_out[offset + window - 1 + start : offset + window - 1 + end] = np.sqrt(np.maximum(ss / denom, 0.0))
-        return (mean_out, std_out) if return_mean else std_out  # type: ignore[return-value]
-
-    valid = ~isnan
-    x0 = np.where(valid, x, 0.0)
-    pre_end = min(n, window - 1)
-    for i in range(pre_end):
-        m_val, s_val = _window_mean_std_scalar(x[: i + 1], min_periods)
-        if mean_out is not None:
-            mean_out[i] = m_val
-        std_out[i] = s_val
-    if n >= window:
-        vx = sliding_window_view(x0, window)
-        vm = sliding_window_view(valid, window)
-        m_rows = vx.shape[0]
-        for start in range(0, m_rows, _ROLLING_CHUNK_ROWS):
-            end = min(m_rows, start + _ROLLING_CHUNK_ROWS)
-            vxc = vx[start:end]
-            vmc = vm[start:end]
-            cnt = vmc.sum(axis=1)
-            mc = np.where(cnt > 0, vxc.sum(axis=1) / np.maximum(cnt, 1), 0.0)
-            if mean_out is not None:
-                mean_out[window - 1 + start : window - 1 + end] = np.where(cnt >= min_periods, mc, np.nan)
-            dc = np.where(vmc, vxc - mc[:, None], 0.0)
-            ss = np.einsum("ij,ij->i", dc, dc)
-            std_out[window - 1 + start : window - 1 + end] = np.where(
-                (cnt >= min_periods) & (cnt > 1),
-                np.sqrt(np.maximum(ss / np.maximum(cnt - 1, 1), 0.0)),
-                np.nan,
-            )
-    return (mean_out, std_out) if return_mean else std_out  # type: ignore[return-value]
+    # Keep pandas' running variance state. A close clipped to 1e-9 can
+    # affect rounding long after the large return has left the window.
+    rolling = pd.Series(x, copy=False).rolling(window, min_periods=min_periods)
+    std = rolling.std().to_numpy()
+    return (rolling.mean().to_numpy(), std) if return_mean else std
 
 
 def _rolling_cov_var_np(x: np.ndarray, y: np.ndarray, window: int, min_periods: int) -> tuple[np.ndarray, np.ndarray]:
-    """Exact NumPy equivalent of ``x.rolling(W, min_periods=M).cov(y)`` and ``y.rolling(W, min_periods=M).var()``."""
-    n = x.size
-    cov_out = np.full(n, np.nan, dtype=np.float64)
-    var_out = np.full(n, np.nan, dtype=np.float64)
-    if n == 0:
-        return cov_out, var_out
-
-    x_nan = np.isnan(x)
-    y_nan = np.isnan(y)
-    # Fast path when y has no NaNs and x has at most x[0] NaN
-    if not y_nan.any() and (not x_nan.any() or (n > 1 and not x_nan[1:].any())):
-        pre_end = min(n, window)
-        for i in range(pre_end):
-            c_val, v_val = _window_cov_var_scalar(x[: i + 1], y[: i + 1], min_periods)
-            cov_out[i] = c_val
-            var_out[i] = v_val
-        if n > window:
-            vx = sliding_window_view(x[1:], window)
-            vy = sliding_window_view(y[1:], window)
-            m_rows = vx.shape[0]
-            denom = float(window - 1)
-            for start in range(0, m_rows, _ROLLING_CHUNK_ROWS):
-                end = min(m_rows, start + _ROLLING_CHUNK_ROWS)
-                vxc = vx[start:end]
-                vyc = vy[start:end]
-                dx = vxc - vxc.mean(axis=1, keepdims=True)
-                dy = vyc - vyc.mean(axis=1, keepdims=True)
-                cov_out[window + start : window + end] = np.einsum("ij,ij->i", dx, dy) / denom
-                var_out[window + start : window + end] = np.maximum(np.einsum("ij,ij->i", dy, dy) / denom, 0.0)
-        return cov_out, var_out
-
-    for i in range(n):
-        a = max(0, i - window + 1)
-        c_val, v_val = _window_cov_var_scalar(x[a : i + 1], y[a : i + 1], min_periods)
-        cov_out[i] = c_val
-        var_out[i] = v_val
-    return cov_out, var_out
+    """Use the same full-history variance and pairwise covariance as pandas."""
+    xs = pd.Series(x, copy=False)
+    ys = pd.Series(y, copy=False)
+    cov = xs.rolling(window, min_periods=min_periods).cov(ys)
+    var = ys.rolling(window, min_periods=min_periods).var()
+    return cov.to_numpy(), var.to_numpy()
 
 
 def _reindex_int64_fill0(
@@ -720,6 +513,17 @@ def _build_perp_intraday_features_latest_arrays(
     if not target_symbols:
         return {}
 
+    # A floored close (including -inf) produces an extreme log return.
+    # Replay the full rolling history for targets and their BTC/ETH factors
+    # in this rare case, since a tail-only variance loses pandas' rounding.
+    price_symbols = set(target_symbols) | {"BTCUSDT", "ETHUSDT"}
+    if any((arrays_by_symbol[s].close <= 1e-9).any() for s in price_symbols if s in arrays_by_symbol):
+        return {
+            sym: _full_feature_matrix(arrays_by_symbol, sym, bar_seconds)[-1].copy()
+            if arrays_by_symbol[sym].close.size else np.empty(0, dtype=np.float64)
+            for sym in target_symbols
+        }
+
     sorted_syms = sorted(arrays_by_symbol.keys())
     sym_to_peer_idx = {s: i for i, s in enumerate(sorted_syms)}
     n_peers = len(sorted_syms)
@@ -780,7 +584,7 @@ def _build_perp_intraday_features_latest_arrays(
             if np.isnan(pti_val):
                 pti_val = 0.0
             else:
-                pti_val = float(min(1.0, max(-1.0, pti_val)))
+                pti_val = _clip_scalar(pti_val, -1.0, 1.0)
             t_row[j] = pti_val
 
             if psym == "BTCUSDT" or psym == "ETHUSDT":
@@ -797,10 +601,10 @@ def _build_perp_intraday_features_latest_arrays(
                 else:
                     prv24_safe = max(prv24, 1e-4)
                     raw_r1 = float(np.log(pc[pos] / pc[pos - 1])) if pos >= 1 else np.nan
-                    pzr1 = 0.0 if np.isnan(raw_r1) else float(min(6.0, max(-6.0, raw_r1 / prv24_safe)))
+                    pzr1 = 0.0 if np.isnan(raw_r1) else _clip_scalar(raw_r1 / prv24_safe, -6.0, 6.0)
                     if psym == "BTCUSDT":
                         raw_r4 = float(np.log(pc[pos] / pc[pos - 4])) if pos >= 4 else np.nan
-                        pzr4 = 0.0 if np.isnan(raw_r4) else float(min(6.0, max(-6.0, raw_r4 / (2.0 * prv24_safe))))
+                        pzr4 = 0.0 if np.isnan(raw_r4) else _clip_scalar(raw_r4 / (2.0 * prv24_safe), -6.0, 6.0)
                     else:
                         pzr4 = 0.0
                 if psym == "BTCUSDT":
@@ -897,30 +701,30 @@ def _build_perp_intraday_features_latest_arrays(
         out[13] = rv_6
         out[14] = rv_24
         out[15] = rv_72
-        out[16] = np.clip(rv_6 / rv48_safe, 0.0, 5.0)
+        out[16] = _clip_scalar(rv_6 / rv48_safe, 0.0, 5.0)
 
-        zret_1 = np.clip(ret_1 / rv24_safe, -6.0, 6.0)
+        zret_1 = _clip_scalar(ret_1 / rv24_safe, -6.0, 6.0)
         if last >= 1:
             rv24_prev = _window_std_scalar(r1[max(0, last - 24) : last], 6)
             if np.isnan(rv24_prev) or np.isnan(r1[last - 1]):
                 zret_lag1 = 0.0
             else:
-                zret_lag1 = float(min(6.0, max(-6.0, float(r1[last - 1]) / max(rv24_prev, 1e-4))))
+                zret_lag1 = _clip_scalar(float(r1[last - 1]) / max(rv24_prev, 1e-4), -6.0, 6.0)
         else:
             zret_lag1 = 0.0
 
-        zret_4 = np.clip(ret_4 / (rv24_safe * 2.0), -6.0, 6.0)
+        zret_4 = _clip_scalar(ret_4 / (rv24_safe * 2.0), -6.0, 6.0)
         out[7] = zret_1
         out[8] = zret_lag1
-        out[9] = np.clip(ret_2 / (rv24_safe * sqrt2), -6.0, 6.0)
+        out[9] = _clip_scalar(ret_2 / (rv24_safe * sqrt2), -6.0, 6.0)
         out[10] = zret_4
-        out[11] = np.clip(ret_12 / (rv24_safe * sqrt12), -6.0, 6.0)
-        out[12] = np.clip(ret_24 / (rv24_safe * sqrt24), -6.0, 6.0)
+        out[11] = _clip_scalar(ret_12 / (rv24_safe * sqrt12), -6.0, 6.0)
+        out[12] = _clip_scalar(ret_24 / (rv24_safe * sqrt24), -6.0, 6.0)
 
         # Bollinger z20 (precomputed in batched DataFrame rolling above)
         ma20, sd20 = bb_stats[sym]
         sd20_safe = np.nan if np.isnan(sd20) else max(sd20, 1e-9)
-        out[17] = np.clip((c_last - ma20) / sd20_safe, -5.0, 5.0)
+        out[17] = _clip_scalar((c_last - ma20) / sd20_safe, -5.0, 5.0)
 
         # RSI 14
         if n > 1:
@@ -934,11 +738,11 @@ def _build_perp_intraday_features_latest_arrays(
             out[18] = np.nan
 
         # EMAs
-        e8_last = float(_ewm_mean_np(c, 8)[-1])
-        e24_last = float(_ewm_mean_np(c, 24)[-1])
-        e72_last = float(_ewm_mean_np(c, 72)[-1])
-        out[19] = np.clip((e8_last / e24_last - 1.0) / rv24_safe, -6.0, 6.0)
-        out[20] = np.clip((e24_last / e72_last - 1.0) / rv24_safe, -6.0, 6.0)
+        e8_last = _ewm_last(c, 8)
+        e24_last = _ewm_last(c, 24)
+        e72_last = _ewm_last(c, 72)
+        out[19] = _clip_scalar((e8_last / e24_last - 1.0) / rv24_safe, -6.0, 6.0)
+        out[20] = _clip_scalar((e24_last / e72_last - 1.0) / rv24_safe, -6.0, 6.0)
 
         # Candle geometry
         o_last = float(o[last])
@@ -955,8 +759,8 @@ def _build_perp_intraday_features_latest_arrays(
         # Taker order flow & volume
         ti1 = np.clip((2.0 * tb - vol) / vol, -1.0, 1.0)
         ti1_last = float(ti1[last])
-        ti_ema4_last = float(_ewm_mean_np(ti1, 4)[-1])
-        ti_ema12_last = float(_ewm_mean_np(ti1, 12)[-1])
+        ti_ema4_last = _ewm_last(ti1, 4)
+        ti_ema12_last = _ewm_last(ti1, 12)
         out[25] = ti1_last
         out[26] = ti_ema4_last
         out[27] = ti_ema12_last
@@ -964,19 +768,19 @@ def _build_perp_intraday_features_latest_arrays(
 
         qv_ma = _window_mean_scalar(qvol[max(0, n - 24) : n], 6)
         qv_ma_safe = np.nan if np.isnan(qv_ma) else max(qv_ma, 1.0)
-        qvol_rel = np.clip(float(qvol[last]) / qv_ma_safe, 0.05, 15.0)
-        out[29] = np.clip(ti1_last * np.sqrt(qvol_rel), -4.0, 4.0)
-        out[31] = np.clip(np.log(qvol_rel), -4.0, 4.0)
+        qvol_rel = _clip_scalar(float(qvol[last]) / qv_ma_safe, 0.05, 15.0)
+        out[29] = _clip_scalar(ti1_last * np.sqrt(qvol_rel), -4.0, 4.0)
+        out[31] = _clip_scalar(np.log(qvol_rel), -4.0, 4.0)
 
         tr_ma = _window_mean_scalar(ntrades[max(0, n - 24) : n], 6)
         tr_ma_safe = np.nan if np.isnan(tr_ma) else max(tr_ma, 1.0)
-        out[32] = np.clip(np.log(np.clip(float(ntrades[last]) / tr_ma_safe, 0.05, 15.0)), -4.0, 4.0)
+        out[32] = _clip_scalar(np.log(_clip_scalar(float(ntrades[last]) / tr_ma_safe, 0.05, 15.0)), -4.0, 4.0)
 
         ti4_mean = _window_mean_scalar(ti1[max(0, n - 4) : n], 2)
         ti24_std = _window_std_scalar(ti1[max(0, n - 24) : n], 6)
         ti24_std_safe = np.nan if np.isnan(ti24_std) else max(ti24_std, 1e-3)
-        ti4_z = np.clip(ti4_mean / ti24_std_safe, -4.0, 4.0)
-        out[30] = np.clip(zret_4 - ti4_z, -6.0, 6.0)
+        ti4_z = _clip_scalar(ti4_mean / ti24_std_safe, -4.0, 4.0)
+        out[30] = _clip_scalar(zret_4 - ti4_z, -6.0, 6.0)
 
         # Funding
         if arr.funding_obs is not None:
@@ -985,11 +789,11 @@ def _build_perp_intraday_features_latest_arrays(
             fnd = np.zeros(n, dtype=np.float64)
         f_ema24 = _ewm_mean_np(fnd, f_span)
         f_ema_last = float(f_ema24[last])
-        out[33] = np.clip(float(fnd[last]), -50.0, 50.0)
-        out[34] = np.clip(f_ema_last, -50.0, 50.0)
+        out[33] = _clip_scalar(float(fnd[last]), -50.0, 50.0)
+        out[34] = _clip_scalar(f_ema_last, -50.0, 50.0)
         f_mn, f_sd = _window_mean_std_scalar(f_ema24[max(0, n - f_win) : n], f_mp)
         f_sd_safe = np.nan if np.isnan(f_sd) else max(f_sd, 0.05)
-        out[35] = np.clip((f_ema_last - f_mn) / f_sd_safe, -5.0, 5.0)
+        out[35] = _clip_scalar((f_ema_last - f_mn) / f_sd_safe, -5.0, 5.0)
 
         # Basis (use pandas rolling when spot_close is present for exact Welford parity on near-constant basis)
         if arr.spot_close is not None:
@@ -1002,9 +806,9 @@ def _build_perp_intraday_features_latest_arrays(
             b_mn = float(b_roll24.mean().to_numpy(dtype=np.float64, copy=False)[last])
             b_sd = float(b_roll24.std().to_numpy(dtype=np.float64, copy=False)[last])
             b_sd_safe = np.nan if np.isnan(b_sd) else max(b_sd, 0.2)
-            out[36] = np.clip(b_last, -150.0, 150.0)
-            out[37] = np.clip(b_last - b_lag4, -80.0, 80.0)
-            out[38] = np.clip((b_last - b_mn) / b_sd_safe, -5.0, 5.0)
+            out[36] = _clip_scalar(b_last, -150.0, 150.0)
+            out[37] = _clip_scalar(b_last - b_lag4, -80.0, 80.0)
+            out[38] = _clip_scalar((b_last - b_mn) / b_sd_safe, -5.0, 5.0)
         else:
             out[36] = 0.0
             out[37] = 0.0
@@ -1050,23 +854,23 @@ def _build_perp_intraday_features_latest_arrays(
                     if np.isnan(cov_v) or np.isnan(var_v):
                         beta = 1.0
                     else:
-                        beta = float(min(3.0, max(0.1, cov_v / max(var_v, 1e-8))))
+                        beta = _clip_scalar(cov_v / max(var_v, 1e-8), 0.1, 3.0)
                 res_tail[k_i] = r1[j_abs] - beta * btc_win[j_abs - win_start]
 
-        out[46] = np.clip(float(res_tail[-1]) / rv24_safe, -6.0, 6.0)
-        valid_res = res_tail[~np.isnan(res_tail)]
+        out[46] = _clip_scalar(float(res_tail[-1]) / rv24_safe, -6.0, 6.0)
+        valid_res = res_tail[np.isfinite(res_tail)]
         if valid_res.size >= 2:
-            out[47] = np.clip(float(valid_res.sum()) / (rv24_safe * sqrt6), -6.0, 6.0)
+            out[47] = _clip_scalar(float(valid_res.sum()) / (rv24_safe * sqrt6), -6.0, 6.0)
         else:
             out[47] = np.nan
 
         # Cross-sectional features
         if n_peers >= 2:
             sym_j = sym_to_peer_idx[sym]
-            out[42] = np.clip(mkt_mean / rv24_safe, -6.0, 6.0)
+            out[42] = _clip_scalar(mkt_mean / rv24_safe, -6.0, 6.0)
             out[45] = mkt_ti
             out[48] = disp
-            out[49] = float(min(5.0, max(-5.0, (float(r_row[sym_j]) - mkt_mean) / max(disp, 1e-4))))
+            out[49] = _clip_scalar((float(r_row[sym_j]) - mkt_mean) / np.maximum(disp, 1e-4), -5.0, 5.0)
             if n_peers >= 3:
                 denom_p = max(1.0, float(n_peers - 1))
                 out[50] = (float(np.sum(r_row <= r_row[sym_j])) - 1.0) / denom_p - 0.5
@@ -1144,7 +948,17 @@ def build_perp_intraday_features(
     if raw_df.empty:
         return pd.DataFrame(columns=PERP_INTRADAY_FEATURES)
 
-    arr = _target_sorted_arrays(_extract_bar_arrays_from_df(raw_df, peer_only=False))
+    arrays = {
+        sym: _extract_bar_arrays_from_df(df, peer_only=(sym != symbol))
+        for sym, df in bars_by_symbol.items()
+    }
+    return pd.DataFrame(_full_feature_matrix(arrays, symbol, bar_seconds), columns=PERP_INTRADAY_FEATURES)
+
+
+def _full_feature_matrix(
+    arrays_by_symbol: dict[str, _PerpBarArrays], symbol: str, bar_seconds: int
+) -> np.ndarray:
+    arr = _target_sorted_arrays(arrays_by_symbol[symbol])
     osec = arr.open_sec
     n = osec.size
     bars_per_8h = max(1, int(round(28_800 / max(60, int(bar_seconds)))))
@@ -1276,7 +1090,7 @@ def build_perp_intraday_features(
         mat[:, 38] = 0.0
 
     # Cross-Asset Peer Alignment strictly on matching open_sec timestamps (zero lookahead!)
-    sorted_syms = sorted(bars_by_symbol.keys())
+    sorted_syms = sorted(arrays_by_symbol.keys())
     n_peers = len(sorted_syms)
     r_mat = np.empty((n, n_peers), dtype=np.float64)
     t_mat = np.empty((n, n_peers), dtype=np.float64)
@@ -1289,7 +1103,7 @@ def build_perp_intraday_features(
     eth_ti1 = np.zeros(n, dtype=np.float64)
 
     for j, psym in enumerate(sorted_syms):
-        p_arr = _extract_bar_arrays_from_df(bars_by_symbol[psym], peer_only=True)
+        p_arr = arrays_by_symbol[psym]
         p_osec, pc, pvol, ptb = _peer_dedup_sorted(p_arr)
         pn = p_osec.size
         pr1_raw = np.full(pn, np.nan, dtype=np.float64)
@@ -1367,8 +1181,7 @@ def build_perp_intraday_features(
     mat[:, 54] = np.sin(2.0 * np.pi * dow / 7.0)
     mat[:, 55] = np.cos(2.0 * np.pi * dow / 7.0)
 
-    mat = np.where(np.isfinite(mat), mat, 0.0)
-    return pd.DataFrame(mat, columns=PERP_INTRADAY_FEATURES)
+    return np.where(np.isfinite(mat), mat, 0.0)
 
 
 @dataclass

@@ -6,6 +6,7 @@ import contextlib
 import json
 import logging
 import math
+import ssl
 import threading
 import urllib.parse
 from dataclasses import dataclass, field
@@ -48,7 +49,9 @@ def _get_http_pool() -> Any:
         return None
     with _HTTP_POOL_LOCK:
         if _HTTP_POOL is None:
-            _HTTP_POOL = urllib3.PoolManager(num_pools=4, maxsize=16, block=False)
+            _HTTP_POOL = urllib3.PoolManager(
+                num_pools=4, maxsize=16, block=False, ssl_context=ssl.create_default_context()
+            )
         return _HTTP_POOL
 
 
@@ -63,7 +66,7 @@ def _pooled_http_get_json(url: str, timeout: float = 4.0) -> Any:
         except urllib3.exceptions.ProtocolError:
             if attempt == 1:
                 raise
-    if resp.status >= 400:
+    if not (200 <= resp.status < 300):
         raise RuntimeError(f"HTTP {resp.status} for {url}")
     return json.loads(resp.data.decode("utf-8"))
 
