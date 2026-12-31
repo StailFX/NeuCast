@@ -203,6 +203,14 @@ def _parse_block(
             nodes.append(_Node("with", with_expr, body=body, else_body=else_body))
             continue
 
+        if expr.startswith("template "):
+            match = re.fullmatch(r'template\s+"([^"]+)"(?:\s+(.+))?', expr)
+            if not match:
+                raise TemplateSyntaxError(f"Invalid template invocation: {expr!r}")
+            nodes.append(_Node("template", (match.group(1), (match.group(2) or ".").strip())))
+            idx += 1
+            continue
+
         nodes.append(_Node("action", expr))
         idx += 1
 
@@ -381,13 +389,60 @@ def _eval_atom(token: str, dot: Any, root: Any, env: dict[str, Any]) -> Any:
 
 
 _FUNCTIONS = frozenset(
-    {"eq", "ne", "gt", "lt", "ge", "le", "len", "slice", "and", "or", "not", "index", "html"}
+    {
+        "eq",
+        "ne",
+        "gt",
+        "lt",
+        "ge",
+        "le",
+        "len",
+        "slice",
+        "reReplaceAll",
+        "and",
+        "or",
+        "not",
+        "index",
+        "html",
+    }
 )
+
+
+def _go_repl_to_python(repl: str) -> str:
+    """Convert Go regexp ReplaceAllString replacement syntax ($1, $2, $$) to Python re.sub."""
+    out: list[str] = []
+    pos = 0
+    length = len(repl)
+    while pos < length:
+        if repl[pos] == "$" and pos + 1 < length:
+            nxt = repl[pos + 1]
+            if nxt == "$":
+                out.append("$")
+                pos += 2
+                continue
+            if nxt.isdigit():
+                end = pos + 1
+                while end < length and repl[end].isdigit():
+                    end += 1
+                out.append(rf"\g<{repl[pos + 1 : end]}>")
+                pos = end
+                continue
+        if repl[pos] == "\\":
+            out.append("\\\\")
+        else:
+            out.append(repl[pos])
+        pos += 1
+    return "".join(out)
 
 
 def _call_func(name: str, args: list[Any]) -> Any:
     if name == "len":
-        return len(args[0]) if args and args[0] is not None else 0
+        if not args or args[0] is None:
+            return 0
+        if isinstance(args[0], str):
+            # Go's built-in len(string) counts UTF-8 bytes; matching that keeps bounds conservative.
+            return len(args[0].encode("utf-8"))
+        return len(args[0])
     if name == "slice":
         seq = args[0]
         if len(args) == 1:
@@ -397,6 +452,11 @@ def _call_func(name: str, args: list[Any]) -> Any:
         if len(args) == 3:
             return seq[int(args[1]) : int(args[2])]
         raise TemplateSyntaxError(f"slice expects 1..3 arguments, got {len(args)}")
+    if name == "reReplaceAll":
+        if len(args) != 3:
+            raise TemplateSyntaxError(f"reReplaceAll expects 3 arguments, got {len(args)}")
+        pattern, repl, text = str(args[0]), str(args[1]), "" if args[2] is None else str(args[2])
+        return re.sub(pattern, _go_repl_to_python(repl), text)
     if name == "not":
         return not _is_truthy(args[0])
     if name == "eq":
@@ -472,11 +532,18 @@ def _render_nodes(
     dot: Any,
     root: Any,
     env: dict[str, Any],
+    defines: dict[str, list[_Node]],
 ) -> str:
     out: list[str] = []
     for node in nodes:
         if node.kind == "text":
             out.append(node.value)
+        elif node.kind == "template":
+            tmpl_name, arg_expr = node.value
+            if tmpl_name not in defines:
+                raise TemplateSyntaxError(f"Undefined template invocation: {tmpl_name!r}")
+            arg_val = _eval_pipeline(arg_expr, dot, root, env)
+            out.append(_render_nodes(defines[tmpl_name], arg_val, arg_val, {}, defines))
         elif node.kind == "action":
             expr = node.value
             assign = re.match(r"^(\$[A-Za-z_][A-Za-z0-9_]*)\s*(:=|=)\s*(.+)$", expr)
@@ -489,20 +556,20 @@ def _render_nodes(
         elif node.kind == "if":
             cond = _eval_pipeline(node.value, dot, root, env)
             branch = node.body if _is_truthy(cond) else node.else_body
-            out.append(_render_nodes(branch, dot, root, env))
+            out.append(_render_nodes(branch, dot, root, env, defines))
         elif node.kind == "with":
             val = _eval_pipeline(node.value, dot, root, env)
             if _is_truthy(val):
-                out.append(_render_nodes(node.body, val, root, env))
+                out.append(_render_nodes(node.body, val, root, env, defines))
             else:
-                out.append(_render_nodes(node.else_body, dot, root, env))
+                out.append(_render_nodes(node.else_body, dot, root, env, defines))
         elif node.kind == "range":
             items = _eval_pipeline(node.value, dot, root, env)
             if items:
                 for item in items:
-                    out.append(_render_nodes(node.body, item, root, env))
+                    out.append(_render_nodes(node.body, item, root, env, defines))
             else:
-                out.append(_render_nodes(node.else_body, dot, root, env))
+                out.append(_render_nodes(node.else_body, dot, root, env, defines))
         else:
             raise TemplateSyntaxError(f"Unsupported AST node kind: {node.kind!r}")
     return "".join(out)
@@ -515,7 +582,7 @@ def render_go_template(
 ) -> str:
     """Validate and execute a Grafana Go text/template against a notification payload."""
     defines = validate_go_template(source, expected_define=define_name)
-    return _render_nodes(defines[define_name], data, data, {})
+    return _render_nodes(defines[define_name], data, data, {}, defines)
 
 
 class _TelegramHTMLChecker(HTMLParser):

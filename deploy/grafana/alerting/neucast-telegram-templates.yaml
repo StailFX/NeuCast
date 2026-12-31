@@ -4,6 +4,21 @@ templates:
   - orgId: 1
     name: neucast-telegram
     template: |
+      {{ define "neucast.safe.title" -}}
+      {{- reReplaceAll "[\r\n]+" " " . | reReplaceAll "(?s)^(.{100}).+$" "$1…" | html | reReplaceAll "(?s)^(.{120}).+$" "$1…" | reReplaceAll "&[A-Za-z0-9#]{0,6}…$" "…" -}}
+      {{- end }}
+      {{ define "neucast.safe.impact" -}}
+      {{- reReplaceAll "[\r\n]+" " " . | reReplaceAll "(?s)^(.{170}).+$" "$1…" | html | reReplaceAll "(?s)^(.{190}).+$" "$1…" | reReplaceAll "&[A-Za-z0-9#]{0,6}…$" "…" -}}
+      {{- end }}
+      {{ define "neucast.safe.action" -}}
+      {{- reReplaceAll "[\r\n]+" " " . | reReplaceAll "(?s)^(.{175}).+$" "$1…" | html | reReplaceAll "(?s)^(.{195}).+$" "$1…" | reReplaceAll "&[A-Za-z0-9#]{0,6}…$" "…" -}}
+      {{- end }}
+      {{ define "neucast.safe.symbol" -}}
+      {{- reReplaceAll "[\r\n]+" " " . | reReplaceAll "(?s)^(.{24}).+$" "$1…" | html | reReplaceAll "(?s)^(.{32}).+$" "$1…" | reReplaceAll "&[A-Za-z0-9#]{0,6}…$" "…" -}}
+      {{- end }}
+      {{ define "neucast.safe.horizon" -}}
+      {{- reReplaceAll "[\r\n]+" " " . | reReplaceAll "(?s)^(.{12}).+$" "$1…" | html | reReplaceAll "(?s)^(.{16}).+$" "$1…" | reReplaceAll "&[A-Za-z0-9#]{0,6}…$" "…" -}}
+      {{- end }}
       {{ define "neucast.telegram.message" -}}
       {{- if gt (len .Alerts.Firing) 0 -}}
       {{- $isCritical := false -}}
@@ -18,54 +33,60 @@ templates:
       ⚠️ <b>Внимание в NeuCast{{- if gt (len .Alerts.Firing) 1 }} ({{ len .Alerts.Firing }}){{ end }}</b>
       {{- end -}}
       {{- $firingShown := .Alerts.Firing -}}
-      {{- if gt (len $firingShown) 5 -}}{{- $firingShown = slice $firingShown 0 5 -}}{{- end -}}
+      {{- if gt (len $firingShown) 4 -}}{{- $firingShown = slice $firingShown 0 4 -}}{{- end -}}
       {{- range $firingShown -}}
       {{- $isNoData := or (eq .Labels.alertname "DatasourceNoData") (eq .Annotations.grafana_state_reason "NoData") (eq .Annotations.grafana_state_reason "MissingSeries") (eq .Labels.grafana_state_reason "NoData") (eq .Labels.grafana_state_reason "MissingSeries") -}}
       {{- $isDsError := or (eq .Labels.alertname "DatasourceError") (eq .Annotations.grafana_state_reason "Error") (eq .Labels.grafana_state_reason "Error") -}}
       {{- $title := or .Annotations.summary .Labels.rulename .Labels.alertname "Сработало уведомление" -}}
       {{- if $isNoData }}
 
-      {{ if gt (len $.Alerts.Firing) 1 }}• {{ end }}<b>Нет данных от мониторинга</b>{{- if and $title (ne $title "DatasourceNoData") }} — {{ $title | html }}{{ end }}{{- if .Labels.symbol }} ({{ .Labels.symbol | html }}{{- if .Labels.horizon }}, {{ .Labels.horizon | html }}{{ end }}){{- else if .Labels.horizon }} ({{ .Labels.horizon | html }}){{- end }}
+      {{ if gt (len $.Alerts.Firing) 1 }}• {{ end }}<b>Нет данных от мониторинга</b>{{- if and $title (ne $title "DatasourceNoData") }} — {{ template "neucast.safe.title" $title }}{{ end }}{{- if .Labels.symbol }} ({{ template "neucast.safe.symbol" .Labels.symbol }}{{- if .Labels.horizon }}, {{ template "neucast.safe.horizon" .Labels.horizon }}{{ end }}){{- else if .Labels.horizon }} ({{ template "neucast.safe.horizon" .Labels.horizon }}){{- end }}
       <b>Что это значит:</b> Мониторинг перестал получать свежие метрики — реальный статус не подтверждён.
       <b>Что сделать:</b> Открой дашборд и проверь, работают ли сборщик и экспортёр метрик в Токио.
       {{- else if $isDsError }}
 
-      {{ if gt (len $.Alerts.Firing) 1 }}• {{ end }}<b>Ошибка мониторинга</b>{{- if and $title (ne $title "DatasourceError") }} — {{ $title | html }}{{ end }}{{- if .Labels.symbol }} ({{ .Labels.symbol | html }}{{- if .Labels.horizon }}, {{ .Labels.horizon | html }}{{ end }}){{- else if .Labels.horizon }} ({{ .Labels.horizon | html }}){{- end }}
+      {{ if gt (len $.Alerts.Firing) 1 }}• {{ end }}<b>Ошибка мониторинга</b>{{- if and $title (ne $title "DatasourceError") }} — {{ template "neucast.safe.title" $title }}{{ end }}{{- if .Labels.symbol }} ({{ template "neucast.safe.symbol" .Labels.symbol }}{{- if .Labels.horizon }}, {{ template "neucast.safe.horizon" .Labels.horizon }}{{ end }}){{- else if .Labels.horizon }} ({{ template "neucast.safe.horizon" .Labels.horizon }}){{- end }}
       <b>Что это значит:</b> Не удалось прочитать метрики — состояние сервиса сейчас неизвестно.
       <b>Что сделать:</b> Открой дашборд и проверь доступность Prometheus и Grafana в Токио.
       {{- else }}
 
-      {{ if gt (len $.Alerts.Firing) 1 }}• {{ end }}<b>{{ $title | html }}</b>{{- if .Labels.symbol }} ({{ .Labels.symbol | html }}{{- if .Labels.horizon }}, {{ .Labels.horizon | html }}{{ end }}){{- else if .Labels.horizon }} ({{ .Labels.horizon | html }}){{- end }}
+      {{ if gt (len $.Alerts.Firing) 1 }}• {{ end }}<b>{{ template "neucast.safe.title" $title }}</b>{{- if .Labels.symbol }} ({{ template "neucast.safe.symbol" .Labels.symbol }}{{- if .Labels.horizon }}, {{ template "neucast.safe.horizon" .Labels.horizon }}{{ end }}){{- else if .Labels.horizon }} ({{ template "neucast.safe.horizon" .Labels.horizon }}){{- end }}
       {{- if .Annotations.impact }}
-      <b>Что это значит:</b> {{ .Annotations.impact | html }}
+      <b>Что это значит:</b> {{ template "neucast.safe.impact" .Annotations.impact }}
       {{- else if .Annotations.description }}
-      <b>Подробности:</b> {{ .Annotations.description | html }}
+      <b>Подробности:</b> {{ template "neucast.safe.impact" .Annotations.description }}
       {{- end }}
       {{- if .Annotations.action }}
-      <b>Что сделать:</b> {{ .Annotations.action | html }}
+      <b>Что сделать:</b> {{ template "neucast.safe.action" .Annotations.action }}
       {{- end -}}
       {{- end -}}
       {{- end -}}
-      {{- if gt (len .Alerts.Firing) 5 }}
+      {{- if gt (len .Alerts.Firing) 4 }}
 
-      … и ещё {{ len (slice .Alerts.Firing 5) }} событий — подробности на дашборде.
+      … и ещё {{ len (slice .Alerts.Firing 4) }} событий — подробности на дашборде.
       {{- end -}}
       {{- if gt (len .Alerts.Resolved) 0 -}}
       {{- $resolvedMixed := .Alerts.Resolved -}}
-      {{- if gt (len $resolvedMixed) 5 -}}{{- $resolvedMixed = slice $resolvedMixed 0 5 -}}{{- end }}
+      {{- if gt (len $resolvedMixed) 3 -}}{{- $resolvedMixed = slice $resolvedMixed 0 3 -}}{{- end }}
 
       🟢 <b>Обновление по ранее сработавшим:</b>
       {{- range $resolvedMixed -}}
-      {{- $rUncertain := or (eq .Labels.alertname "DatasourceNoData") (eq .Labels.alertname "DatasourceError") (eq .Annotations.grafana_state_reason "MissingSeries") (eq .Annotations.grafana_state_reason "NoData") (eq .Annotations.grafana_state_reason "Error") (eq .Labels.grafana_state_reason "MissingSeries") (eq .Labels.grafana_state_reason "NoData") (eq .Labels.grafana_state_reason "Error") }}
-      • {{ or .Annotations.summary .Labels.rulename .Labels.alertname "Уведомление" | html }}{{- if .Labels.symbol }} ({{ .Labels.symbol | html }}{{- if .Labels.horizon }}, {{ .Labels.horizon | html }}{{ end }}){{- else if .Labels.horizon }} ({{ .Labels.horizon | html }}){{- end }}{{- if $rUncertain }} — нет данных от мониторинга, статус не подтверждён.{{- else }} — снова в норме.{{- end }}
+      {{- $rUncertain := or (eq .Labels.alertname "DatasourceNoData") (eq .Labels.alertname "DatasourceError") (eq .Annotations.grafana_state_reason "MissingSeries") (eq .Annotations.grafana_state_reason "NoData") (eq .Annotations.grafana_state_reason "Error") (eq .Labels.grafana_state_reason "MissingSeries") (eq .Labels.grafana_state_reason "NoData") (eq .Labels.grafana_state_reason "Error") -}}
+      {{- $rTitle := or .Annotations.summary .Labels.rulename .Labels.alertname "Уведомление" }}
+      • {{ template "neucast.safe.title" $rTitle }}{{- if .Labels.symbol }} ({{ template "neucast.safe.symbol" .Labels.symbol }}{{- if .Labels.horizon }}, {{ template "neucast.safe.horizon" .Labels.horizon }}{{ end }}){{- else if .Labels.horizon }} ({{ template "neucast.safe.horizon" .Labels.horizon }}){{- end }}{{- if $rUncertain }} — нет данных от мониторинга, статус не подтверждён.{{- else }} — снова в норме.{{- end }}
       {{- end -}}
-      {{- if gt (len .Alerts.Resolved) 5 }}
-      … и ещё {{ len (slice .Alerts.Resolved 5) }} событий — подробности на дашборде.
+      {{- if gt (len .Alerts.Resolved) 3 }}
+      … и ещё {{ len (slice .Alerts.Resolved 3) }} событий — подробности на дашборде.
       {{- end -}}
       {{- end -}}
-      {{- if $dashURL }}
+      {{- $safeDashURL := "" -}}
+      {{- if $dashURL -}}
+      {{- $escapedURL := $dashURL | html -}}
+      {{- if le (len $escapedURL) 240 -}}{{- $safeDashURL = $escapedURL -}}{{- end -}}
+      {{- end -}}
+      {{- if $safeDashURL }}
 
-      📊 <a href="{{ $dashURL | html }}">Открыть дашборд</a>
+      📊 <a href="{{ $safeDashURL }}">Открыть дашборд</a>
       {{- end -}}
       {{- else -}}
       {{- $dashURL := "" -}}
@@ -80,25 +101,31 @@ templates:
       🟢 <b>Всё восстановилось{{- if gt (len .Alerts.Resolved) 1 }} ({{ len .Alerts.Resolved }}){{ end }}</b>
       {{- end -}}
       {{- $resolvedShown := .Alerts.Resolved -}}
-      {{- if gt (len $resolvedShown) 5 -}}{{- $resolvedShown = slice $resolvedShown 0 5 -}}{{- end -}}
+      {{- if gt (len $resolvedShown) 4 -}}{{- $resolvedShown = slice $resolvedShown 0 4 -}}{{- end -}}
       {{- range $resolvedShown -}}
       {{- $rNoData := or (eq .Labels.alertname "DatasourceNoData") (eq .Annotations.grafana_state_reason "MissingSeries") (eq .Annotations.grafana_state_reason "NoData") (eq .Labels.grafana_state_reason "MissingSeries") (eq .Labels.grafana_state_reason "NoData") -}}
-      {{- $rError := or (eq .Labels.alertname "DatasourceError") (eq .Annotations.grafana_state_reason "Error") (eq .Labels.grafana_state_reason "Error") }}
+      {{- $rError := or (eq .Labels.alertname "DatasourceError") (eq .Annotations.grafana_state_reason "Error") (eq .Labels.grafana_state_reason "Error") -}}
+      {{- $rTitle := or .Annotations.summary .Labels.rulename .Labels.alertname "Уведомление" }}
 
-      <b>{{ or .Annotations.summary .Labels.rulename .Labels.alertname "Уведомление" | html }}</b>{{- if .Labels.symbol }} ({{ .Labels.symbol | html }}{{- if .Labels.horizon }}, {{ .Labels.horizon | html }}{{ end }}){{- else if .Labels.horizon }} ({{ .Labels.horizon | html }}){{- end }}{{- if $rNoData }} — нет данных от мониторинга, статус не подтверждён.{{- else if $rError }} — ошибка мониторинга, статус не подтверждён.{{- else }} — снова в норме.{{- end }}
+      <b>{{ template "neucast.safe.title" $rTitle }}</b>{{- if .Labels.symbol }} ({{ template "neucast.safe.symbol" .Labels.symbol }}{{- if .Labels.horizon }}, {{ template "neucast.safe.horizon" .Labels.horizon }}{{ end }}){{- else if .Labels.horizon }} ({{ template "neucast.safe.horizon" .Labels.horizon }}){{- end }}{{- if $rNoData }} — нет данных от мониторинга, статус не подтверждён.{{- else if $rError }} — ошибка мониторинга, статус не подтверждён.{{- else }} — снова в норме.{{- end }}
       {{- end -}}
-      {{- if gt (len .Alerts.Resolved) 5 }}
+      {{- if gt (len .Alerts.Resolved) 4 }}
 
-      … и ещё {{ len (slice .Alerts.Resolved 5) }} событий — подробности на дашборде.
+      … и ещё {{ len (slice .Alerts.Resolved 4) }} событий — подробности на дашборде.
       {{- end -}}
       {{- if $hasUncertain }}
       Нет данных от мониторинга — проверь дашборд, статус не подтверждён.
       {{- else }}
       Данные и сервисы работают штатно, делать ничего не нужно.
       {{- end -}}
-      {{- if $dashURL }}
+      {{- $safeDashURL := "" -}}
+      {{- if $dashURL -}}
+      {{- $escapedURL := $dashURL | html -}}
+      {{- if le (len $escapedURL) 240 -}}{{- $safeDashURL = $escapedURL -}}{{- end -}}
+      {{- end -}}
+      {{- if $safeDashURL }}
 
-      📊 <a href="{{ $dashURL | html }}">Открыть дашборд</a>
+      📊 <a href="{{ $safeDashURL }}">Открыть дашборд</a>
       {{- end -}}
       {{- end -}}
       {{- end }}

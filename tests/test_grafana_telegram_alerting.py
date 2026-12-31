@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import html as html_lib
 import json
 import re
 from pathlib import Path
@@ -355,6 +356,10 @@ def test_dashboard_uid_and_panel_id_are_strictly_paired_and_valid() -> None:
                 )
 
 
+    assert "__dashboardUid__" not in rules_by_uid["v3-risk-kill-switch"]["annotations"]
+    assert "__panelId__" not in rules_by_uid["v3-risk-kill-switch"]["annotations"]
+
+
 def test_all_rules_have_human_russian_annotations_without_jargon_or_raw_angle_brackets() -> None:
     rules_by_uid = get_rules_by_uid(DEFAULT_RULES_PATH)
     assert len(rules_by_uid) == 15
@@ -481,6 +486,10 @@ def test_template_handles_multi_alert_mixed_state_html_escaping_and_test_fallbac
     assert "Открыть дашборд" not in rendered_test
 
 
+def _plain_text(html_msg: str) -> str:
+    return html_lib.unescape(re.sub(r"<[^>]+>", "", html_msg))
+
+
 def test_grouped_20_alerts_respect_telegram_4096_char_cap_with_overflow() -> None:
     template_source = get_primary_template_source(DEFAULT_TEMPLATES_PATH)
     rules_by_uid = get_rules_by_uid(DEFAULT_RULES_PATH)
@@ -492,9 +501,9 @@ def test_grouped_20_alerts_respect_telegram_4096_char_cap_with_overflow() -> Non
     ]
     rendered_firing = render_go_template(template_source, build_notification_payload(firing=firing_20))
     validate_telegram_html(rendered_firing)
-    assert len(rendered_firing) <= 3800
+    assert len(rendered_firing) < 4096 and len(_plain_text(rendered_firing)) < 4096
     assert "⚠️ <b>Внимание в NeuCast (20)</b>" in rendered_firing
-    assert "… и ещё 15 событий — подробности на дашборде." in rendered_firing
+    assert "… и ещё 16 событий — подробности на дашборде." in rendered_firing
 
     resolved_20 = [
         build_alert_from_rule(rule, status="resolved", extra_labels={"symbol": f"PAIR{i:02d}USDT"})
@@ -504,15 +513,87 @@ def test_grouped_20_alerts_respect_telegram_4096_char_cap_with_overflow() -> Non
         template_source, build_notification_payload(resolved=resolved_20)
     )
     validate_telegram_html(rendered_resolved)
-    assert len(rendered_resolved) <= 3800
+    assert len(rendered_resolved) < 4096 and len(_plain_text(rendered_resolved)) < 4096
     assert "🟢 <b>Всё восстановилось (20)</b>" in rendered_resolved
-    assert "… и ещё 15 событий — подробности на дашборде." in rendered_resolved
+    assert "… и ещё 16 событий — подробности на дашборде." in rendered_resolved
 
     rendered_mixed_40 = render_go_template(
         template_source, build_notification_payload(firing=firing_20, resolved=resolved_20)
     )
     validate_telegram_html(rendered_mixed_40)
-    assert len(rendered_mixed_40) <= 3800
+    assert len(rendered_mixed_40) < 4096 and len(_plain_text(rendered_mixed_40)) < 4096
+    assert "… и ещё 16 событий — подробности на дашборде." in rendered_mixed_40
+    assert "… и ещё 17 событий — подробности на дашборде." in rendered_mixed_40
+
+
+def test_adversarial_huge_html_special_fields_strictly_bounded_and_valid_html() -> None:
+    template_source = get_primary_template_source(DEFAULT_TEMPLATES_PATH)
+    poison = '<script>&"\'Кириллица\n' * 120
+    assert len(poison) > 1000
+    huge_url = "https://grafana.neucast.local/d/test?" + ("a=<script>&b=\"'&" * 100)
+
+    def make_adversarial(status: str, idx: int) -> dict[str, object]:
+        return {
+            "Status": status,
+            "Labels": {
+                "severity": "critical",
+                "alertname": f"adv-{idx}-{poison}",
+                "symbol": f"SYM{idx}{poison}",
+                "horizon": f"1m{poison}",
+            },
+            "Annotations": {
+                "summary": f"Сводка {idx} {poison}",
+                "impact": f"Влияние {idx} {poison}",
+                "action": f"Действие {idx} {poison}",
+                "description": poison,
+            },
+            "DashboardURL": huge_url,
+        }
+
+    # Test 5 firing + 5 resolved and 20 firing + 20 resolved with worst-case payloads.
+    for count in (5, 20):
+        payload = build_notification_payload(
+            firing=[make_adversarial("firing", i) for i in range(count)],
+            resolved=[make_adversarial("resolved", i) for i in range(count)],
+        )
+        rendered = render_go_template(template_source, payload)
+        validate_telegram_html(rendered)
+        assert len(rendered) < 4096, f"count={count} exceeded 4096 raw chars: {len(rendered)}"
+        assert len(_plain_text(rendered)) < 4096
+        assert "<script>" not in rendered
+        # No truncated/broken HTML entity left right before ellipsis.
+        assert not re.search(r"&[A-Za-z0-9#]+…", rendered), rendered
+        assert not re.search(r"&(?![A-Za-z0-9#]+;)", rendered), rendered
+        # Huge adversarial URL is safely omitted rather than truncated into a broken href.
+        assert "Открыть дашборд" not in rendered
+
+    # Pure entity-expansion stress test: 100% '"' / '&' / '<' characters across all fields.
+    max_expand = '"&<>' * 500
+    payload_max_expand = build_notification_payload(
+        firing=[
+            {
+                "Status": "firing",
+                "Labels": {"severity": "critical", "symbol": max_expand, "horizon": max_expand},
+                "Annotations": {"summary": max_expand, "impact": max_expand, "action": max_expand},
+                "DashboardURL": "https://grafana.neucast.local/d/hf-overview?a=1&b=2",
+            }
+            for _ in range(20)
+        ],
+        resolved=[
+            {
+                "Status": "resolved",
+                "Labels": {"severity": "critical", "symbol": max_expand, "horizon": max_expand},
+                "Annotations": {"summary": max_expand},
+                "DashboardURL": "https://grafana.neucast.local/d/hf-overview?a=1&b=2",
+            }
+            for _ in range(20)
+        ],
+    )
+    rendered_expand = render_go_template(template_source, payload_max_expand)
+    validate_telegram_html(rendered_expand)
+    assert len(rendered_expand) <= 3700 < 4096
+    assert not re.search(r"&(?![A-Za-z0-9#]+;)", rendered_expand), rendered_expand
+    assert "Открыть дашборд" in rendered_expand
 
 
 def test_nodata_datasource_error_and_missing_series_never_claim_false_recovery() -> None:
