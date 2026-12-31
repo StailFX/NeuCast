@@ -189,6 +189,15 @@ fn out_of_order_and_subsecond_timestamps_do_not_rewind_or_inflate() {
         DEFAULT_INITIAL_TARGET * (59.0 / 60.0) + 49_900.0 / 4.0,
         1e-12,
     );
+
+    // Multi-second gap (elapsed = 100) uses libm powf for bit-exact CPython parity
+    let mut gap = RollingVPIN::new();
+    gap.add_trade(10_000.0, true, 1.0, 1_000);
+    gap.add_trade(100.0, false, 1.0, 101_000);
+    let decay = 59.0_f64 / 60.0_f64;
+    let expected = ((DEFAULT_INITIAL_TARGET * decay + 10_000.0 / 4.0) * decay.powf(99.0))
+        .max(MIN_TARGET);
+    assert_eq!(gap.target().to_bits(), expected.to_bits());
 }
 
 #[test]

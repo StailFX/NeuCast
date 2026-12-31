@@ -37,6 +37,8 @@ VALID_VENUES: frozenset[str] = frozenset({"spot", "usdm"})
 VALID_SYMBOLS: frozenset[str] = frozenset(MAJORS)
 MAX_SPREAD_BPS: float = 10_000.0
 _PG_INT4_MAX: int = 2_147_483_647
+_PG_INT8_MAX: int = (1 << 63) - 1
+_MAX_TS_SEC: int = 253_402_300_799  # 9999-12-31T23:59:59Z (safe Postgres TIMESTAMPTZ & exact f64)
 
 SPOT_UPSERT_SQL = """
 INSERT INTO highfreq_ofi_1s (
@@ -107,7 +109,10 @@ def _strict_float(
 ) -> float | None:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    f = float(value)
+    try:
+        f = float(value)
+    except (OverflowError, ValueError):
+        return None
     if not math.isfinite(f):
         return None
     if strictly_positive and f <= 0.0:
@@ -182,7 +187,7 @@ def parse_second_bar(event: Any) -> SecondBarRow | None:
     if venue not in VALID_VENUES or symbol not in VALID_SYMBOLS:
         return None
 
-    ts_sec = _strict_int(event.get("ts_sec"), min_val=0)
+    ts_sec = _strict_int(event.get("ts_sec"), min_val=0, max_val=_MAX_TS_SEC)
     ofi = _strict_float(event.get("ofi"))
     microprice = _strict_float(event.get("microprice"), strictly_positive=True)
     depth_imb = _strict_float(event.get("depth_imb"))
@@ -221,7 +226,7 @@ def parse_second_bar(event: Any) -> SecondBarRow | None:
                 return None
         raw_nf = event.get("next_funding_ms")
         if raw_nf is not None:
-            next_funding_ms = _strict_int(raw_nf, min_val=0)
+            next_funding_ms = _strict_int(raw_nf, min_val=0, max_val=_PG_INT8_MAX)
             if next_funding_ms is None:
                 return None
 
@@ -251,7 +256,7 @@ def parse_second_bar_line(line: str | bytes) -> SecondBarRow | None:
         return None
     try:
         obj = json.loads(text)
-    except json.JSONDecodeError:
+    except (json.JSONDecodeError, ValueError, RecursionError):
         return None
     return parse_second_bar(obj)
 
@@ -383,7 +388,7 @@ class RustIngestSink:
             return False
         try:
             obj = json.loads(text)
-        except json.JSONDecodeError:
+        except (json.JSONDecodeError, ValueError, RecursionError):
             self.events_dropped_invalid += 1
             return False
         return await self.handle_event(obj)
@@ -407,14 +412,13 @@ class RustIngestSink:
         rows = list(buf)
         buf.clear()
 
-        if venue == "spot":
-            sql = SPOT_UPSERT_SQL
-            records = [r.to_spot_record() for r in rows]
-        else:
-            sql = USDM_UPSERT_SQL
-            records = [r.to_usdm_record() for r in rows]
-
         try:
+            if venue == "spot":
+                sql = SPOT_UPSERT_SQL
+                records = [r.to_spot_record() for r in rows]
+            else:
+                sql = USDM_UPSERT_SQL
+                records = [r.to_usdm_record() for r in rows]
             async with self._pool.acquire() as conn:
                 await conn.executemany(sql, records)
         except asyncio.CancelledError:

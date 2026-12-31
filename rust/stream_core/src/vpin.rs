@@ -184,7 +184,8 @@ impl RollingVPIN {
                     let decay = 59.0_f64 / 60.0_f64;
                     let target = (self.target * decay + self.second_volume / 4.0)
                         .clamp(MIN_TARGET, MAX_TARGET);
-                    self.target = (target * decay.powi((elapsed - 1) as i32)).max(MIN_TARGET);
+                    // Match CPython `decay ** (elapsed - 1)` which calls libm pow(double, double).
+                    self.target = (target * decay.powf((elapsed - 1) as f64)).max(MIN_TARGET);
                 }
                 self.second_volume = 0.0;
             }

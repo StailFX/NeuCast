@@ -524,3 +524,131 @@ def test_end_to_end_rust_binary_to_rust_ingest_sink() -> None:
     # 10 BTC * $50k = $500k/s one-sided buys: adaptive target grows across secs 0..2 -> 4/5 = 0.8
     assert spot_recs[-1][7] == pytest.approx(0.8)
     assert usdm_recs[-1][10] == pytest.approx(50_005.0)
+
+
+def test_rust_ingest_sink_adversarial_nested_json_and_huge_ints() -> None:
+    """B1/B2 regressions: deeply nested JSON, 10**400 ints, and PG int8/timestamptz bounds."""
+    nested = "[" * 5000 + "]" * 5000
+    assert parse_second_bar_line(nested) is None
+
+    # Huge integer JSON literal (>4300 digits triggers ValueError on Python 3.11+ and OverflowError in float())
+    huge_literal = '{"type":"second_bar","venue":"spot","symbol":"BTCUSDT","ts_sec":' + ("1" + "0" * 5000) + "}"
+    assert parse_second_bar_line(huge_literal) is None
+
+    valid_spot = {
+        "type": "second_bar",
+        "venue": "spot",
+        "symbol": "BTCUSDT",
+        "ts_sec": 1_700_000_001,
+        "ofi": 1.0,
+        "microprice": 50_000.0,
+        "depth_imb": 0.1,
+        "spread_bps": 0.2,
+        "trade_imb": 0.5,
+        "vpin": 0.25,
+        "n_updates": 4,
+    }
+    valid_usdm = {
+        **valid_spot,
+        "venue": "usdm",
+        "mark_price": 50_001.0,
+        "funding_rate": 0.0001,
+        "next_funding_ms": 1_700_028_800_000,
+    }
+
+    # 10**400 in every float field and integer field must cleanly return None (never OverflowError)
+    for field in ("ofi", "microprice", "depth_imb", "spread_bps", "trade_imb", "vpin", "ts_sec"):
+        assert parse_second_bar({**valid_spot, field: 10**400}) is None
+    for field in ("mark_price", "funding_rate", "next_funding_ms"):
+        assert parse_second_bar({**valid_usdm, field: 10**400}) is None
+
+    # Out-of-range Postgres TIMESTAMPTZ (ts_sec) and BIGINT (next_funding_ms)
+    assert parse_second_bar({**valid_spot, "ts_sec": 1 << 63}) is None
+    assert parse_second_bar({**valid_spot, "ts_sec": 253_402_300_800}) is None
+    assert parse_second_bar({**valid_usdm, "next_funding_ms": 1 << 63}) is None
+
+    # Exact upper boundaries are accepted and convertible without error
+    at_max_ts = parse_second_bar({**valid_spot, "ts_sec": 253_402_300_799})
+    assert at_max_ts is not None
+    assert math.isfinite(at_max_ts.to_spot_record()[0])
+    at_max_nf = parse_second_bar({**valid_usdm, "next_funding_ms": (1 << 63) - 1})
+    assert at_max_nf is not None
+    assert at_max_nf.to_usdm_record()[12] == (1 << 63) - 1
+
+    # Sink handle_line must survive deeply nested JSON and huge-int lines without raising
+    pool = _FakePool()
+    sink = RustIngestSink(pool=pool, flush_batch=2)
+
+    async def _run() -> None:
+        assert await sink.handle_line(nested) is False
+        assert await sink.handle_line(huge_literal) is False
+        assert await sink.handle_event({**valid_spot, "ofi": 10**400}) is False
+        assert await sink.handle_event({**valid_usdm, "next_funding_ms": 1 << 63}) is False
+        assert sink.events_dropped_invalid == 4
+        # Subsequent valid row still flushes cleanly
+        assert await sink.handle_event(valid_spot) is True
+        await sink.close()
+
+    asyncio.run(_run())
+    assert sink.spot_rows_written == 1
+
+
+def test_python_rust_vpin_parity_after_multisecond_gap_and_1e18_spike() -> None:
+    """B3 regression: elapsed=100 multi-second gap + 1e18 spike must keep exact 0.0 VPIN diff."""
+    binary = _stream_binary()
+    t0_sec = 1_750_000_000
+
+    async def _run() -> tuple[dict[int, float], dict[int, float]]:
+        py_spot = Aggregator("postgresql://unused", ["BTCUSDT", "ETHUSDT", "BNBUSDT"], flush_batch_size=3600)
+        rust_vpin: dict[int, float] = {}
+
+        async with StreamBridge(binary) as bridge:
+            await bridge.send({"op": "go_live"})
+            assert (await asyncio.wait_for(bridge.recv(), timeout=5.0))["type"] == "ready"
+            await bridge.send({"op": "emit_1s_rows", "enabled": True})
+            assert await asyncio.wait_for(bridge.recv(), timeout=5.0) == {
+                "type": "emit_1s_ready", "enabled": True,
+            }
+
+            async def step(sec_off: int, trades: list[tuple[float, float, bool]]) -> None:
+                ms = (t0_sec + sec_off) * 1000 + 100
+                snap = L2Snapshot(ms, ms, "BTCUSDT", bids=((49_999.5, 2.0),), asks=((50_000.5, 2.0),))
+                await py_spot.on_snapshot(snap)
+                await bridge.send(_ws_depth_cmd("spot", "BTCUSDT", ms, 49_999.5, 50_000.5))
+                for idx, (px, qty, maker) in enumerate(trades):
+                    tms = ms + 50 + idx * 10
+                    await py_spot.on_trade(Trade(tms, tms, "BTCUSDT", px, qty, maker))
+                    await bridge.send(_ws_trade_cmd("spot", "BTCUSDT", tms, px, qty, maker))
+
+            # Initial flow at t=0
+            await step(0, [(50_000.0, 4.0, False), (50_000.0, 2.0, True)])
+            # Exact elapsed = 100 second gap -> triggers decay ** 99 -> followed by 1e18 spike!
+            await step(100, [(1.0, 1e18, False)])
+            # Follow-up balanced trades across several seconds (reveals any remainder/capacity drift!)
+            for sec_off in range(101, 115):
+                await step(sec_off, [(50_000.0, 2.0, True), (50_000.0, 2.0, False)])
+            # Second multi-second gap (elapsed = 257) + another 1e18 sweep + recovery
+            await step(371, [(1.0, 1e18, True)])
+            for sec_off in range(372, 382):
+                await step(sec_off, [(50_000.0, 1.5, False), (50_000.0, 1.5, True)])
+
+            await py_spot.flush(include_inflight=True)
+            await bridge.send({"op": "watermark", "now_ms": (t0_sec + 390) * 1000})
+            await bridge.send({"op": "emit_1s_rows", "enabled": False})
+
+            while True:
+                ev = await asyncio.wait_for(bridge.recv(), timeout=5.0)
+                assert ev is not None
+                if ev.get("type") == "emit_1s_ready" and ev.get("enabled") is False:
+                    break
+                if ev.get("type") == "second_bar" and ev["venue"] == "spot" and ev["symbol"] == "BTCUSDT":
+                    rust_vpin[ev["ts_sec"]] = ev["vpin"]
+
+        py_vpin = {r.second_ms // 1000: r.vpin for r in py_spot._pending_writes}
+        return py_vpin, rust_vpin
+
+    py_vpin, rust_vpin = asyncio.run(_run())
+    assert len(py_vpin) == 27
+    assert set(py_vpin) == set(rust_vpin)
+    max_diff = max(abs(py_vpin[ts] - rust_vpin[ts]) for ts in py_vpin)
+    assert max_diff == 0.0
