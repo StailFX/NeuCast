@@ -1,8 +1,9 @@
 """Offline regression and integration checks for the SIM-only HFT profiles."""
+import asyncio
 import json
 from dataclasses import FrozenInstanceError, replace
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import numpy as np
 import pytest
@@ -91,8 +92,10 @@ def test_gate_fail_closed_even_with_warm_cache(tmp_path, monkeypatch, profile):
         assert cache.get_hft_bundle(BTC, 1, prefer_cached=True) is expected
     assert BundleCache(tmp_path, hft_profile=profile, require_gate_passed=False).get_hft_bundle(BTC, 1) is model
     pointer.write_text(json.dumps(dict(ptr, gate_passed=True)))
-    index.write_text("invalid")
+    index.write_text(json.dumps({"bundles": []}))
     assert cache.get_hft_bundle(BTC, 1) is model
+    index.write_text("invalid")
+    assert cache.get_hft_bundle(BTC, 1) is expected
     if profile != "legacy":
         pointer.write_text("{")
         assert cache.get_hft_bundle(BTC, 1, prefer_cached=True) is None
@@ -327,9 +330,6 @@ def test_preload_only_enabled_layers(monkeypatch):
 
 
 def test_strict_profiles_avoid_ungated_native_registry(tmp_path):
-    import asyncio
-    from unittest.mock import AsyncMock
-
     d = daemon.StreamingDaemon("unused", hft_profile="fund_mm", rust_models=True, hft_weights_root=tmp_path)
     bridge = AsyncMock()
     bridge.recv.side_effect = [{"type": "ready"}]
@@ -342,3 +342,99 @@ def test_explicit_legacy_and_default_match():
     for ts, target in [(60, .3), (120, -.3), (86400, 0.)]:
         assert _trade(default, ts, target, profile=None) == _trade(explicit, ts, target, profile="legacy")
     assert default == explicit
+
+
+@pytest.mark.parametrize("label,prob", [(0, 1e-4), (1, 1 - 1e-4)])
+def test_platt_constant_fold(label, prob):
+    a, b = ml.fit_platt_calibration(np.array([.3, .7]), np.full(2, label))
+    filtered = ml.fit_platt_calibration(np.array([.3, .7, np.nan]), np.array([label, label, 1-label]))
+    assert filtered == (a, b)
+    assert a == 0.
+    assert b == pytest.approx(np.log(prob / (1 - prob)))
+
+
+def test_platt_filters_invalid_pairs_and_empty_fold():
+    p = np.array([.2, .8, np.nan, np.inf, .9, .8, .7])
+    y = np.array([0, 1, 1, 0, np.nan, 2, np.inf])
+    assert ml.fit_platt_calibration(p, y) == pytest.approx(ml.fit_platt_calibration(p[:2], y[:2]))
+    assert ml.fit_platt_calibration(p[2:], y[2:]) == (1., 0.)
+    assert ml.fit_platt_calibration(np.array([]), np.array([])) == (1., 0.)
+
+
+@pytest.mark.parametrize("scale", [
+    True, np.bool_(True), np.array([True, True]), [True, 5.], ((np.bool_(True), 2.),),
+    "5.0", b"5.0", [5., "2"], np.array([1., 2.], dtype=object), np.array([2+1j]), np.complex64(2),
+])
+def test_realized_scale_rejects_non_real_before_cast(scale):
+    with pytest.raises(ValueError):
+        _model().predict_expected_return_bps(np.array([.75, .25]), scale)
+
+
+def test_realized_scale_mixed_real_types():
+    result = _model().predict_expected_return_bps(np.array([.75, .25]), [np.int32(2), np.float32(3)])
+    np.testing.assert_array_equal(result[0], [1., -1.5])
+
+
+@pytest.mark.parametrize("profile", ["retail", "fund_mm"])
+def test_pointer_and_index_must_agree_on_gate_and_identity(tmp_path, monkeypatch, profile):
+    cache = BundleCache(tmp_path, hft_profile=profile)
+    slot = BTC + "_1m"
+    pointer = tmp_path / slot / ".active.json"
+    pointer.parent.mkdir()
+    index = tmp_path / "bundles_index.json"
+    ptr = dict(slot=slot, bundle_relpath=f"{slot}/v1", active_version="v1", manifest_sha256="abc")
+    pointer.write_text(json.dumps(dict(ptr, gate_passed=True)))
+    model = _model()
+    monkeypatch.setattr(ml.PortableHFTBundle, "load", lambda path: model)
+    assert cache.get_hft_bundle(BTC, 1) is model
+    good = dict(ptr, gate_passed=True)
+    for entries in [[dict(good, gate_passed=False)], [ptr], [good, good],
+                    [dict(good, active_version="old")], [dict(good, manifest_sha256="old")],
+                    [dict(good, bundle_relpath=f"{slot}/old")], [dict(slot=slot, gate_passed=True)],
+                    [dict(good, gate_passed=1)], [None], {}]:
+        index.write_text(json.dumps({"bundles": entries}))
+        assert cache.get_hft_bundle(BTC, 1, prefer_cached=True) is None
+    index.write_text(json.dumps({"bundles": [dict(good, slot="other")]}))
+    assert cache.get_hft_bundle(BTC, 1) is model
+    pointer.write_text(json.dumps(ptr))
+    assert cache.get_hft_bundle(BTC, 1) is None
+    for identity in ({}, {"active_version": "v1"}, {"manifest_sha256": "abc"}, {"bundle_relpath": "v1"}):
+        index.write_text(json.dumps({"bundles": [dict(slot=slot, gate_passed=True, **identity)]}))
+        assert cache.get_hft_bundle(BTC, 1) is (model if identity else None)
+
+
+@pytest.mark.parametrize("profile,horizon,tier", [("retail", "15m", "maker"), ("fund_mm", "1m", "rebate")])
+@pytest.mark.parametrize("variant", ["books", "gated"])
+def test_active_horizon_equity_drives_drawdown(profile, horizon, tier, variant):
+    d = daemon.StreamingDaemon("unused", hft_profile=profile, sim_variant=variant, risk_guard=True)
+    d.state = {"hft": {}}
+    engine.step_hft(d.state["hft"], [], [], profile=profile)
+    equity = d.state["hft"][variant][horizon]["equity_usd"]
+    equity[tier] = 10500.
+    assert d._sim_equity_usd() == 10500.
+    assert order(d.risk, equity_usd=d._sim_equity_usd()).allowed
+    equity[tier] = 10300.
+    assert d._sim_equity_usd() == 10300.
+    assert order(d.risk, 1, 2, equity_usd=d._sim_equity_usd()).reason == "kill_switch"
+
+
+@pytest.mark.parametrize("profile", ["legacy", "retail", "fund_mm"])
+def test_native_keeps_full_bars_for_ewma_only(profile):
+    d = daemon.StreamingDaemon("unused", hft_profile=profile, compact_bars=True)
+    bridge = AsyncMock()
+    bridge.recv.side_effect = [{"type": "ready"}, {"type": "compact_ready"}]
+    asyncio.run(d._start_native(bridge))
+    if profile == "fund_mm":
+        bridge.send.assert_not_awaited()
+        assert not d.compact_bars
+    else:
+        bridge.send.assert_awaited_once_with({"op": "compact_bars"})
+        assert d.compact_bars
+
+
+def test_kill_switch_reason_precedes_turnover_cap():
+    guard = PreTradeRiskGuard(RiskLimits(max_daily_turnover_usd=1000))
+    assert order(guard).allowed
+    assert order(guard, 1, 2, equity_usd=9500).reason == "kill_switch"
+    assert 'neucast_stream_risk_rejected_total{reason="daily_turnover_cap"} 0' in guard.format_risk_metrics()
+    assert order(guard, 2, -.5, equity_usd=9500).clamped_to_flatten

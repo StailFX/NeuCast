@@ -199,8 +199,43 @@ def fit_platt_calibration(p_raw: np.ndarray, y: np.ndarray) -> tuple[float, floa
     """Fit on validation probabilities only."""
     from sklearn.linear_model import LogisticRegression
 
-    fit = LogisticRegression(C=5.0).fit(_logit(p_raw).reshape(-1, 1), y)
+    p_raw = np.asarray(p_raw, dtype=float).reshape(-1)
+    y = np.asarray(y, dtype=float).reshape(-1)
+    if p_raw.size != y.size:
+        raise ValueError("Platt probabilities and labels must have the same length")
+    valid = np.isfinite(p_raw) & np.isfinite(y) & ((y == 0) | (y == 1))
+    y_valid = y[valid]
+    if not y_valid.size:
+        return 1.0, 0.0
+    if np.unique(y_valid).size < 2:
+        # _logit clips the constant class probability away from zero and one.
+        return 0.0, float(_logit(np.array([y_valid.mean()]))[0])
+
+    fit = LogisticRegression(C=5.0).fit(_logit(p_raw[valid]).reshape(-1, 1), y_valid)
     return float(fit.coef_[0, 0]), float(fit.intercept_[0])
+
+
+def _real_scale_element(value: Any) -> bool:
+    # NumPy otherwise promotes mixed booleans and numbers to a numeric dtype.
+    if isinstance(value, (list, tuple)):
+        return all(_real_scale_element(item) for item in value)
+    return (isinstance(value, (int, float, np.number))
+            and not isinstance(value, (bool, np.bool_, np.complexfloating)))
+
+
+def _realized_scale_array(value: Any) -> np.ndarray:
+    if isinstance(value, (bool, np.bool_, str, bytes)) or (
+        isinstance(value, (list, tuple)) and not _real_scale_element(value)
+    ):
+        raise ValueError("realized_abs_bps must contain real numbers")
+    raw = np.asarray(value)
+    if (raw.dtype == bool or not np.issubdtype(raw.dtype, np.number)
+            or np.issubdtype(raw.dtype, np.complexfloating)):
+        raise ValueError("realized_abs_bps must contain real numbers")
+    scale = raw.astype(float, copy=False)
+    if not np.all(np.isfinite(scale) & (scale > 0)):
+        raise ValueError("realized_abs_bps must be finite and positive")
+    return scale
 
 
 def _calibration_type(spec: dict[str, Any]) -> str:
@@ -315,9 +350,7 @@ class PortableHFTBundle:
         if realized_abs_bps is None:
             mean_abs = float(self.spec["mean_abs_move_bps"])
         else:
-            mean_abs = np.asarray(realized_abs_bps, dtype=float)
-            if not np.all(np.isfinite(mean_abs) & (mean_abs > 0)):
-                raise ValueError("realized_abs_bps must be finite and positive")
+            mean_abs = _realized_scale_array(realized_abs_bps)
             if self.spec.get("bar_minutes") == 1:
                 mean_abs = np.clip(mean_abs, 1.5, 35.0)
         exp_bps = (2.0 * p_up - 1.0) * mean_abs

@@ -100,8 +100,6 @@ class PreTradeRiskGuard:
 
     def _exposure_gate(self, book, target, spread):
         limits = self.limits
-        if self.kill_switch_active:
-            return "kill_switch"
         if spread > limits.max_spread_bps:
             return "spread_circuit_breaker"
         totals = Counter()
@@ -164,6 +162,8 @@ class PreTradeRiskGuard:
         if clamp:
             target_units = 0.0
         elif flip or abs(target_units) > abs(old):
+            if self.kill_switch_active:
+                return self._reject("kill_switch")
             if (limits.max_daily_turnover_usd is not None
                     and self._daily_turnover_usd + abs(target_units - old) * mid_price > limits.max_daily_turnover_usd):
                 return self._reject("daily_turnover_cap")

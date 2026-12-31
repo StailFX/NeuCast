@@ -172,10 +172,13 @@ class StreamingDaemon:
         variant = "books" if self.hft_profile == "legacy" else self.sim_variant
         tier = "taker" if self.hft_profile == "legacy" else self.constraints.fee_tier
         books = self.state.get("hft", {}).get(variant, {})
+        # Idle books stay at starting capital and would mask a higher daily peak.
+        active = {"retail": "15m", "fund_mm": "1m"}.get(self.hft_profile)
         equities = [
             float(b["equity_usd"][tier])
-            for b in books.values()
-            if isinstance(b, dict)
+            for horizon, b in books.items()
+            if (active is None or horizon == active)
+            and isinstance(b, dict)
             and isinstance(b.get("equity_usd"), dict)
             and isinstance(b["equity_usd"].get(tier), (int, float))
             and not isinstance(b["equity_usd"].get(tier), bool)
@@ -587,6 +590,9 @@ class StreamingDaemon:
     async def _start_native(self, bridge: StreamBridge) -> None:
         # seed_bridge ends with go_live. There are no producers until ready.
         commands: list[tuple[dict[str, Any] | None, str]] = [(None, "ready")]
+        if self.compact_bars and self.hft_profile == "fund_mm":
+            LOG.info("Keeping full 1m bars in fund_mm for causal EWMA volatility scaling")
+            self.compact_bars = False
         if self.compact_bars:
             commands.append(({"op": "compact_bars"}, "compact_ready"))
         if self.rust_models and not self.cache.supports_native_scoring():

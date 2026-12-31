@@ -66,21 +66,42 @@ def _valid_rust_predictions(event: dict[str, Any]) -> dict[str, tuple[float, flo
 
 
 def _index_passed(root: Path, slot: str, ptr: dict, bdir: Path) -> bool:
+    """A matching index entry must approve the same bundle as the pointer."""
     path = root / "bundles_index.json"
-    if not path.is_file():
+    try:
+        index = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return ptr.get("gate_passed") is True
+    except (OSError, ValueError):
         return False
-    entries = json.loads(path.read_text(encoding="utf-8"))["bundles"]
-    matches = [entry for entry in entries if entry.get("slot") == slot]
+
+    entries = index.get("bundles") if isinstance(index, dict) else None
+    if not isinstance(entries, list) or not all(isinstance(e, dict) and e.get("slot") for e in entries):
+        return False
+    matches = [entry for entry in entries if entry["slot"] == slot]
+    if not matches:
+        return ptr.get("gate_passed") is True
     if len(matches) != 1 or matches[0].get("gate_passed") is not True:
         return False
+
     entry = matches[0]
+    identified = False
     for key in ("active_version", "manifest_sha256"):
-        if key in ptr and key in entry and ptr[key] != entry[key]:
-            return False
+        if key in entry:
+            if not isinstance(entry[key], str) or not entry[key].strip():
+                return False
+            if key in ptr:
+                if entry[key] != ptr[key]:
+                    return False
+                identified = True
     if "bundle_relpath" in entry:
+        if not isinstance(entry["bundle_relpath"], str):
+            return False
         rel = Path(entry["bundle_relpath"])
+        if rel.is_absolute() or not rel.parts or ".." in rel.parts:
+            return False
         return (root if rel.parts[0] == slot else root / slot) / rel == bdir
-    return True
+    return identified
 
 
 def _resolve_active_pointer(root: Path, slot: str, *, require_gate_passed: bool = False) -> tuple[int, str, Path] | None:
@@ -107,9 +128,9 @@ def _resolve_active_pointer(root: Path, slot: str, *, require_gate_passed: bool 
     if resolved_dir != resolved_root and resolved_root not in resolved_dir.parents:
         raise ValueError(f"bundle_relpath escapes root: {raw_rel!r}")
     if require_gate_passed:
-        passed = ptr["gate_passed"] if "gate_passed" in ptr else _index_passed(root, slot, ptr, bdir)
-        if ptr.get("slot", slot) != slot or passed is not True:
-            LOG.warning("HFT slot %s has no affirmative gate_passed", slot)
+        if (ptr.get("slot", slot) != slot or ptr.get("gate_passed", True) is not True
+                or not _index_passed(root, slot, ptr, bdir)):
+            LOG.warning("HFT slot %s has missing or conflicting gate_passed or bundle identity", slot)
             return None
     return st.st_mtime_ns, raw_rel, bdir
 
