@@ -1,0 +1,1187 @@
+{
+  "apiVersion": 1,
+  "groups": [
+    {
+      "orgId": 1,
+      "name": "neucast-hf-critical",
+      "folder": "NeuCast",
+      "interval": "1m",
+      "rules": [
+        {
+          "uid": "ingest-dead-rule",
+          "title": "Остановился приём данных с Binance",
+          "condition": "B",
+          "data": [
+            {
+              "refId": "A",
+              "relativeTimeRange": {
+                "from": 300,
+                "to": 0
+              },
+              "datasourceUid": "prom-tokyo",
+              "model": {
+                "expr": "rate(neucast_hf_ws_frames_total{job=\"hf_ingest\"}[2m])",
+                "instant": true,
+                "refId": "A"
+              }
+            },
+            {
+              "refId": "B",
+              "relativeTimeRange": {
+                "from": 0,
+                "to": 0
+              },
+              "datasourceUid": "__expr__",
+              "model": {
+                "type": "threshold",
+                "refId": "B",
+                "expression": "A",
+                "conditions": [
+                  {
+                    "evaluator": {
+                      "params": [
+                        0.01
+                      ],
+                      "type": "lt"
+                    },
+                    "operator": {
+                      "type": "and"
+                    },
+                    "query": {
+                      "params": [
+                        "B"
+                      ]
+                    },
+                    "reducer": {
+                      "params": [],
+                      "type": "last"
+                    },
+                    "type": "query"
+                  }
+                ]
+              }
+            }
+          ],
+          "noDataState": "Alerting",
+          "execErrState": "Error",
+          "for": "5m",
+          "annotations": {
+            "summary": "Остановился приём данных с Binance",
+            "impact": "Сборщик данных с биржи не получает свежие котировки уже 5 минут — графики и симуляция работают без новых цен.",
+            "action": "Открой дашборд и проверь, работает ли сборщик данных на сервере в Токио.",
+            "description": "Сборщик данных с биржи не получает свежие котировки уже 5 минут — графики и симуляция работают без новых цен. Открой дашборд и проверь, работает ли сборщик данных на сервере в Токио.",
+            "__dashboardUid__": "hf-overview"
+          },
+          "labels": {
+            "severity": "critical"
+          }
+        },
+        {
+          "uid": "reconnect-storm-rule",
+          "title": "Связь с Binance часто обрывается",
+          "condition": "B",
+          "data": [
+            {
+              "refId": "A",
+              "relativeTimeRange": {
+                "from": 3600,
+                "to": 0
+              },
+              "datasourceUid": "prom-tokyo",
+              "model": {
+                "expr": "increase(neucast_hf_ws_reconnects_total{job=\"hf_ingest\"}[1h])",
+                "instant": true,
+                "refId": "A"
+              }
+            },
+            {
+              "refId": "B",
+              "relativeTimeRange": {
+                "from": 0,
+                "to": 0
+              },
+              "datasourceUid": "__expr__",
+              "model": {
+                "type": "threshold",
+                "refId": "B",
+                "expression": "A",
+                "conditions": [
+                  {
+                    "evaluator": {
+                      "params": [
+                        5
+                      ],
+                      "type": "gt"
+                    },
+                    "operator": {
+                      "type": "and"
+                    },
+                    "query": {
+                      "params": [
+                        "B"
+                      ]
+                    },
+                    "reducer": {
+                      "params": [],
+                      "type": "last"
+                    },
+                    "type": "query"
+                  }
+                ]
+              }
+            }
+          ],
+          "noDataState": "OK",
+          "execErrState": "OK",
+          "for": "0m",
+          "annotations": {
+            "summary": "Связь с Binance часто обрывается",
+            "impact": "За последний час подключение к бирже переподключалось слишком часто — возможны кратковременные задержки или пропуски котировок.",
+            "action": "Открой дашборд и посмотри, стабилизировалась ли связь. Если обрывы продолжаются, проверь сеть на сервере в Токио.",
+            "description": "За последний час подключение к бирже переподключалось слишком часто — возможны кратковременные задержки или пропуски котировок. Открой дашборд и посмотри, стабилизировалась ли связь. Если обрывы продолжаются, проверь сеть на сервере в Токио.",
+            "__dashboardUid__": "hf-overview"
+          },
+          "labels": {
+            "severity": "warning"
+          }
+        },
+        {
+          "uid": "disk-full-rule",
+          "title": "Заканчивается место на диске в Токио (больше 75%)",
+          "condition": "B",
+          "data": [
+            {
+              "refId": "A",
+              "relativeTimeRange": {
+                "from": 300,
+                "to": 0
+              },
+              "datasourceUid": "prom-tokyo",
+              "model": {
+                "expr": "1 - (node_filesystem_avail_bytes{mountpoint=\"/\"} / node_filesystem_size_bytes{mountpoint=\"/\"})",
+                "instant": true,
+                "refId": "A"
+              }
+            },
+            {
+              "refId": "B",
+              "relativeTimeRange": {
+                "from": 0,
+                "to": 0
+              },
+              "datasourceUid": "__expr__",
+              "model": {
+                "type": "threshold",
+                "refId": "B",
+                "expression": "A",
+                "conditions": [
+                  {
+                    "evaluator": {
+                      "params": [
+                        0.75
+                      ],
+                      "type": "gt"
+                    },
+                    "operator": {
+                      "type": "and"
+                    },
+                    "query": {
+                      "params": [
+                        "B"
+                      ]
+                    },
+                    "reducer": {
+                      "params": [],
+                      "type": "last"
+                    },
+                    "type": "query"
+                  }
+                ]
+              }
+            }
+          ],
+          "noDataState": "OK",
+          "execErrState": "OK",
+          "for": "10m",
+          "annotations": {
+            "summary": "Заканчивается место на диске в Токио (больше 75%)",
+            "impact": "Свободное место на сервере в Токио подходит к порогу — если диск заполнится, запись архивов и базы данных остановится.",
+            "action": "Проверь выгрузку архивов в облако, размер базы и старые логи на сервере в Токио, пока ещё есть запас места.",
+            "description": "Свободное место на сервере в Токио подходит к порогу — если диск заполнится, запись архивов и базы данных остановится. Проверь выгрузку архивов в облако, размер базы и старые логи на сервере в Токио, пока ещё есть запас места.",
+            "__dashboardUid__": "hf-overview"
+          },
+          "labels": {
+            "severity": "critical"
+          }
+        },
+        {
+          "uid": "ofi-stalled-rule",
+          "title": "Данные перестали записываться в базу",
+          "condition": "B",
+          "data": [
+            {
+              "refId": "A",
+              "relativeTimeRange": {
+                "from": 300,
+                "to": 0
+              },
+              "datasourceUid": "prom-tokyo",
+              "model": {
+                "expr": "sum(rate(neucast_hf_ofi_rows_written_total{job=\"hf_ingest\"}[5m]))",
+                "instant": true,
+                "refId": "A"
+              }
+            },
+            {
+              "refId": "B",
+              "relativeTimeRange": {
+                "from": 0,
+                "to": 0
+              },
+              "datasourceUid": "__expr__",
+              "model": {
+                "type": "threshold",
+                "refId": "B",
+                "expression": "A",
+                "conditions": [
+                  {
+                    "evaluator": {
+                      "params": [
+                        0.5
+                      ],
+                      "type": "lt"
+                    },
+                    "operator": {
+                      "type": "and"
+                    },
+                    "query": {
+                      "params": [
+                        "B"
+                      ]
+                    },
+                    "reducer": {
+                      "params": [],
+                      "type": "last"
+                    },
+                    "type": "query"
+                  }
+                ]
+              }
+            }
+          ],
+          "noDataState": "OK",
+          "execErrState": "OK",
+          "for": "5m",
+          "annotations": {
+            "summary": "Данные перестали записываться в базу",
+            "impact": "Поток секундных рыночных данных не сохраняется в базу уже 5 минут — история и расчёты моделей перестали обновляться.",
+            "action": "Открой дашборд и проверь состояние базы данных и сборщика котировок на сервере в Токио.",
+            "description": "Поток секундных рыночных данных не сохраняется в базу уже 5 минут — история и расчёты моделей перестали обновляться. Открой дашборд и проверь состояние базы данных и сборщика котировок на сервере в Токио.",
+            "__dashboardUid__": "hf-overview"
+          },
+          "labels": {
+            "severity": "critical"
+          }
+        },
+        {
+          "uid": "tokyo-minute-coverage",
+          "title": "Есть пропуски в минутных данных",
+          "condition": "B",
+          "noDataState": "Alerting",
+          "execErrState": "Error",
+          "annotations": {
+            "summary": "Есть пропуски в минутных данных",
+            "impact": "За последние 15 минут часть минутных свечей собралась не полностью — в истории торгов появились пробелы.",
+            "action": "Открой дашборд качества данных и проверь, восстановился ли непрерывный поток по проблемной паре.",
+            "description": "За последние 15 минут часть минутных свечей собралась не полностью — в истории торгов появились пробелы. Открой дашборд качества данных и проверь, восстановился ли непрерывный поток по проблемной паре.",
+            "__dashboardUid__": "neucast-tokyo-quality",
+            "__panelId__": "1"
+          },
+          "labels": {
+            "severity": "warning",
+            "site": "tokyo"
+          },
+          "isPaused": false,
+          "for": "0m",
+          "data": [
+            {
+              "refId": "A",
+              "relativeTimeRange": {
+                "from": 600,
+                "to": 0
+              },
+              "datasourceUid": "prom-tokyo",
+              "model": {
+                "refId": "A",
+                "expr": "neucast_quality_missing_complete_minutes",
+                "instant": true,
+                "range": false,
+                "datasource": {
+                  "type": "prometheus",
+                  "uid": "prom-tokyo"
+                }
+              }
+            },
+            {
+              "refId": "B",
+              "relativeTimeRange": {
+                "from": 0,
+                "to": 0
+              },
+              "datasourceUid": "__expr__",
+              "model": {
+                "refId": "B",
+                "type": "threshold",
+                "expression": "A",
+                "datasource": {
+                  "type": "__expr__",
+                  "uid": "__expr__"
+                },
+                "conditions": [
+                  {
+                    "evaluator": {
+                      "type": "gt",
+                      "params": [
+                        0
+                      ]
+                    },
+                    "operator": {
+                      "type": "and"
+                    },
+                    "query": {
+                      "params": [
+                        "B"
+                      ]
+                    },
+                    "reducer": {
+                      "type": "last",
+                      "params": []
+                    },
+                    "type": "query"
+                  }
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "uid": "tokyo-ofi-freshness",
+          "title": "Свежие рыночные данные не поступают",
+          "condition": "B",
+          "noDataState": "Alerting",
+          "execErrState": "Error",
+          "annotations": {
+            "summary": "Свежие рыночные данные не поступают",
+            "impact": "Последние секундные обновления рынка задержались почти на две минуты — графики и сигналы отстают от реального рынка.",
+            "action": "Открой дашборд качества данных и проверь, работают ли сборщик котировок и запись в базу в Токио.",
+            "description": "Последние секундные обновления рынка задержались почти на две минуты — графики и сигналы отстают от реального рынка. Открой дашборд качества данных и проверь, работают ли сборщик котировок и запись в базу в Токио.",
+            "__dashboardUid__": "neucast-tokyo-quality",
+            "__panelId__": "2"
+          },
+          "labels": {
+            "severity": "critical",
+            "site": "tokyo"
+          },
+          "isPaused": false,
+          "for": "1m",
+          "data": [
+            {
+              "refId": "A",
+              "relativeTimeRange": {
+                "from": 600,
+                "to": 0
+              },
+              "datasourceUid": "prom-tokyo",
+              "model": {
+                "refId": "A",
+                "expr": "time() - neucast_quality_ofi_last_event_timestamp_seconds",
+                "instant": true,
+                "range": false,
+                "datasource": {
+                  "type": "prometheus",
+                  "uid": "prom-tokyo"
+                }
+              }
+            },
+            {
+              "refId": "B",
+              "relativeTimeRange": {
+                "from": 0,
+                "to": 0
+              },
+              "datasourceUid": "__expr__",
+              "model": {
+                "refId": "B",
+                "type": "threshold",
+                "expression": "A",
+                "datasource": {
+                  "type": "__expr__",
+                  "uid": "__expr__"
+                },
+                "conditions": [
+                  {
+                    "evaluator": {
+                      "type": "gt",
+                      "params": [
+                        105
+                      ]
+                    },
+                    "operator": {
+                      "type": "and"
+                    },
+                    "query": {
+                      "params": [
+                        "B"
+                      ]
+                    },
+                    "reducer": {
+                      "type": "last",
+                      "params": []
+                    },
+                    "type": "query"
+                  }
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "uid": "tokyo-raw-handoff",
+          "title": "Пропуск части истории стакана BTC",
+          "condition": "B",
+          "noDataState": "Alerting",
+          "execErrState": "Error",
+          "annotations": {
+            "summary": "Пропуск части истории стакана BTC",
+            "impact": "На стыке соседних файлов архива стакана BTC потерялась часть обновлений — возможен небольшой разрыв в сырой истории.",
+            "action": "Открой дашборд качества данных и проверь, единичный ли это сбой или пропуски повторяются.",
+            "description": "На стыке соседних файлов архива стакана BTC потерялась часть обновлений — возможен небольшой разрыв в сырой истории. Открой дашборд качества данных и проверь, единичный ли это сбой или пропуски повторяются.",
+            "__dashboardUid__": "neucast-tokyo-quality",
+            "__panelId__": "3"
+          },
+          "labels": {
+            "severity": "warning",
+            "site": "tokyo"
+          },
+          "isPaused": false,
+          "for": "0m",
+          "data": [
+            {
+              "refId": "A",
+              "relativeTimeRange": {
+                "from": 600,
+                "to": 0
+              },
+              "datasourceUid": "prom-tokyo",
+              "model": {
+                "refId": "A",
+                "expr": "neucast_quality_raw_handoff_missing_update_ids",
+                "instant": true,
+                "range": false,
+                "datasource": {
+                  "type": "prometheus",
+                  "uid": "prom-tokyo"
+                }
+              }
+            },
+            {
+              "refId": "B",
+              "relativeTimeRange": {
+                "from": 0,
+                "to": 0
+              },
+              "datasourceUid": "__expr__",
+              "model": {
+                "refId": "B",
+                "type": "threshold",
+                "expression": "A",
+                "datasource": {
+                  "type": "__expr__",
+                  "uid": "__expr__"
+                },
+                "conditions": [
+                  {
+                    "evaluator": {
+                      "type": "gt",
+                      "params": [
+                        0
+                      ]
+                    },
+                    "operator": {
+                      "type": "and"
+                    },
+                    "query": {
+                      "params": [
+                        "B"
+                      ]
+                    },
+                    "reducer": {
+                      "type": "last",
+                      "params": []
+                    },
+                    "type": "query"
+                  }
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "uid": "tokyo-raw-session-integrity",
+          "title": "Сбой записи сырого стакана BTC",
+          "condition": "B",
+          "noDataState": "Alerting",
+          "execErrState": "Error",
+          "annotations": {
+            "summary": "Сбой записи сырого стакана BTC",
+            "impact": "Последний фрагмент архива стакана BTC записался с ошибкой или не полностью — часть сырых данных может быть повреждена.",
+            "action": "Открой дашборд качества данных и проверь, нормально ли записываются следующие фрагменты архива.",
+            "description": "Последний фрагмент архива стакана BTC записался с ошибкой или не полностью — часть сырых данных может быть повреждена. Открой дашборд качества данных и проверь, нормально ли записываются следующие фрагменты архива.",
+            "__dashboardUid__": "neucast-tokyo-quality",
+            "__panelId__": "4"
+          },
+          "labels": {
+            "severity": "warning",
+            "site": "tokyo"
+          },
+          "isPaused": false,
+          "for": "0m",
+          "data": [
+            {
+              "refId": "A",
+              "relativeTimeRange": {
+                "from": 600,
+                "to": 0
+              },
+              "datasourceUid": "prom-tokyo",
+              "model": {
+                "refId": "A",
+                "expr": "neucast_quality_raw_issue_sessions",
+                "instant": true,
+                "range": false,
+                "datasource": {
+                  "type": "prometheus",
+                  "uid": "prom-tokyo"
+                }
+              }
+            },
+            {
+              "refId": "B",
+              "relativeTimeRange": {
+                "from": 0,
+                "to": 0
+              },
+              "datasourceUid": "__expr__",
+              "model": {
+                "refId": "B",
+                "type": "threshold",
+                "expression": "A",
+                "datasource": {
+                  "type": "__expr__",
+                  "uid": "__expr__"
+                },
+                "conditions": [
+                  {
+                    "evaluator": {
+                      "type": "gt",
+                      "params": [
+                        0
+                      ]
+                    },
+                    "operator": {
+                      "type": "and"
+                    },
+                    "query": {
+                      "params": [
+                        "B"
+                      ]
+                    },
+                    "reducer": {
+                      "type": "last",
+                      "params": []
+                    },
+                    "type": "query"
+                  }
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "uid": "tokyo-raw-stale",
+          "title": "Архив стакана BTC давно не обновлялся",
+          "condition": "B",
+          "noDataState": "Alerting",
+          "execErrState": "Error",
+          "annotations": {
+            "summary": "Архив стакана BTC давно не обновлялся",
+            "impact": "Уже больше 25 минут не появляется новый завершённый файл архива стакана BTC — запись сырой истории могла зависнуть.",
+            "action": "Открой дашборд качества данных и проверь на сервере в Токио, идёт ли запись архива и хватает ли места на диске.",
+            "description": "Уже больше 25 минут не появляется новый завершённый файл архива стакана BTC — запись сырой истории могла зависнуть. Открой дашборд качества данных и проверь на сервере в Токио, идёт ли запись архива и хватает ли места на диске.",
+            "__dashboardUid__": "neucast-tokyo-quality",
+            "__panelId__": "5"
+          },
+          "labels": {
+            "severity": "critical",
+            "site": "tokyo"
+          },
+          "isPaused": false,
+          "for": "2m",
+          "data": [
+            {
+              "refId": "A",
+              "relativeTimeRange": {
+                "from": 600,
+                "to": 0
+              },
+              "datasourceUid": "prom-tokyo",
+              "model": {
+                "refId": "A",
+                "expr": "time() - neucast_quality_raw_last_complete_timestamp_seconds",
+                "instant": true,
+                "range": false,
+                "datasource": {
+                  "type": "prometheus",
+                  "uid": "prom-tokyo"
+                }
+              }
+            },
+            {
+              "refId": "B",
+              "relativeTimeRange": {
+                "from": 0,
+                "to": 0
+              },
+              "datasourceUid": "__expr__",
+              "model": {
+                "refId": "B",
+                "type": "threshold",
+                "expression": "A",
+                "datasource": {
+                  "type": "__expr__",
+                  "uid": "__expr__"
+                },
+                "conditions": [
+                  {
+                    "evaluator": {
+                      "type": "gt",
+                      "params": [
+                        1500
+                      ]
+                    },
+                    "operator": {
+                      "type": "and"
+                    },
+                    "query": {
+                      "params": [
+                        "B"
+                      ]
+                    },
+                    "reducer": {
+                      "type": "last",
+                      "params": []
+                    },
+                    "type": "query"
+                  }
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "uid": "tokyo-raw-budget",
+          "title": "Сырые архивы BTC занимают больше 2 ГБ",
+          "condition": "B",
+          "noDataState": "Alerting",
+          "execErrState": "Error",
+          "annotations": {
+            "summary": "Сырые архивы BTC занимают больше 2 ГБ",
+            "impact": "Локальная папка с архивами стакана BTC выросла выше 2 ГБ — отправка в облако или автоочистка отстаёт, хотя до аварийного лимита ещё есть запас.",
+            "action": "Проверь на сервере в Токио, проходит ли выгрузка архивов в облачное хранилище и удаление уже отправленных файлов.",
+            "description": "Локальная папка с архивами стакана BTC выросла выше 2 ГБ — отправка в облако или автоочистка отстаёт, хотя до аварийного лимита ещё есть запас. Проверь на сервере в Токио, проходит ли выгрузка архивов в облачное хранилище и удаление уже отправленных файлов.",
+            "__dashboardUid__": "neucast-tokyo-quality",
+            "__panelId__": "6"
+          },
+          "labels": {
+            "severity": "critical",
+            "site": "tokyo"
+          },
+          "isPaused": false,
+          "for": "5m",
+          "data": [
+            {
+              "refId": "A",
+              "relativeTimeRange": {
+                "from": 600,
+                "to": 0
+              },
+              "datasourceUid": "prom-tokyo",
+              "model": {
+                "refId": "A",
+                "expr": "neucast_quality_raw_bytes",
+                "instant": true,
+                "range": false,
+                "datasource": {
+                  "type": "prometheus",
+                  "uid": "prom-tokyo"
+                }
+              }
+            },
+            {
+              "refId": "B",
+              "relativeTimeRange": {
+                "from": 0,
+                "to": 0
+              },
+              "datasourceUid": "__expr__",
+              "model": {
+                "refId": "B",
+                "type": "threshold",
+                "expression": "A",
+                "datasource": {
+                  "type": "__expr__",
+                  "uid": "__expr__"
+                },
+                "conditions": [
+                  {
+                    "evaluator": {
+                      "type": "gt",
+                      "params": [
+                        2147483648
+                      ]
+                    },
+                    "operator": {
+                      "type": "and"
+                    },
+                    "query": {
+                      "params": [
+                        "B"
+                      ]
+                    },
+                    "reducer": {
+                      "type": "last",
+                      "params": []
+                    },
+                    "type": "query"
+                  }
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "uid": "tokyo-backup-stale",
+          "title": "Не прошла ежедневная резервная копия базы",
+          "condition": "B",
+          "noDataState": "Alerting",
+          "execErrState": "Error",
+          "annotations": {
+            "summary": "Не прошла ежедневная резервная копия базы",
+            "impact": "Свежий бэкап базы данных не обновлялся больше суток — при сбое сервера последние накопленные данные могут быть не защищены.",
+            "action": "Проверь на сервере в Токио, хватает ли места на диске и почему не отработало расписание резервного копирования.",
+            "description": "Свежий бэкап базы данных не обновлялся больше суток — при сбое сервера последние накопленные данные могут быть не защищены. Проверь на сервере в Токио, хватает ли места на диске и почему не отработало расписание резервного копирования.",
+            "__dashboardUid__": "neucast-tokyo-quality",
+            "__panelId__": "7"
+          },
+          "labels": {
+            "severity": "critical",
+            "site": "tokyo"
+          },
+          "isPaused": false,
+          "for": "5m",
+          "data": [
+            {
+              "refId": "A",
+              "relativeTimeRange": {
+                "from": 600,
+                "to": 0
+              },
+              "datasourceUid": "prom-tokyo",
+              "model": {
+                "refId": "A",
+                "expr": "time() - neucast_quality_backup_timestamp_seconds",
+                "instant": true,
+                "range": false,
+                "datasource": {
+                  "type": "prometheus",
+                  "uid": "prom-tokyo"
+                }
+              }
+            },
+            {
+              "refId": "B",
+              "relativeTimeRange": {
+                "from": 0,
+                "to": 0
+              },
+              "datasourceUid": "__expr__",
+              "model": {
+                "refId": "B",
+                "type": "threshold",
+                "expression": "A",
+                "datasource": {
+                  "type": "__expr__",
+                  "uid": "__expr__"
+                },
+                "conditions": [
+                  {
+                    "evaluator": {
+                      "type": "gt",
+                      "params": [
+                        93600
+                      ]
+                    },
+                    "operator": {
+                      "type": "and"
+                    },
+                    "query": {
+                      "params": [
+                        "B"
+                      ]
+                    },
+                    "reducer": {
+                      "type": "last",
+                      "params": []
+                    },
+                    "type": "query"
+                  }
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "uid": "tokyo-quality-exporter-stale",
+          "title": "Не отвечает проверка качества данных",
+          "condition": "B",
+          "noDataState": "Alerting",
+          "execErrState": "Error",
+          "annotations": {
+            "summary": "Не отвечает проверка качества данных",
+            "impact": "Служба контроля качества данных не присылала отчёт больше 3 минут — мониторинг сейчас не видит пропуски и статус бэкапов.",
+            "action": "Проверь на сервере в Токио, запущена ли служба проверки качества данных, и перезапусти её при необходимости.",
+            "description": "Служба контроля качества данных не присылала отчёт больше 3 минут — мониторинг сейчас не видит пропуски и статус бэкапов. Проверь на сервере в Токио, запущена ли служба проверки качества данных, и перезапусти её при необходимости.",
+            "__dashboardUid__": "neucast-tokyo-quality"
+          },
+          "labels": {
+            "severity": "critical",
+            "site": "tokyo"
+          },
+          "isPaused": false,
+          "for": "2m",
+          "data": [
+            {
+              "refId": "A",
+              "relativeTimeRange": {
+                "from": 600,
+                "to": 0
+              },
+              "datasourceUid": "prom-tokyo",
+              "model": {
+                "refId": "A",
+                "expr": "time() - neucast_quality_last_success_timestamp_seconds",
+                "instant": true,
+                "range": false,
+                "datasource": {
+                  "type": "prometheus",
+                  "uid": "prom-tokyo"
+                }
+              }
+            },
+            {
+              "refId": "B",
+              "relativeTimeRange": {
+                "from": 0,
+                "to": 0
+              },
+              "datasourceUid": "__expr__",
+              "model": {
+                "refId": "B",
+                "type": "threshold",
+                "expression": "A",
+                "datasource": {
+                  "type": "__expr__",
+                  "uid": "__expr__"
+                },
+                "conditions": [
+                  {
+                    "evaluator": {
+                      "type": "gt",
+                      "params": [
+                        180
+                      ]
+                    },
+                    "operator": {
+                      "type": "and"
+                    },
+                    "query": {
+                      "params": [
+                        "B"
+                      ]
+                    },
+                    "reducer": {
+                      "type": "last",
+                      "params": []
+                    },
+                    "type": "query"
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "orgId": 1,
+      "name": "neucast-v3-stream",
+      "folder": "NeuCast",
+      "interval": "1m",
+      "rules": [
+        {
+          "uid": "v3-stream-stalled",
+          "title": "Остановилась потоковая симуляция V3",
+          "condition": "B",
+          "noDataState": "Alerting",
+          "execErrState": "Error",
+          "annotations": {
+            "summary": "Остановилась потоковая симуляция V3",
+            "impact": "Потоковая симуляция V3 не обновлялась больше 3 минут — сигналы и виртуальные сделки сейчас на паузе.",
+            "action": "Открой дашборд NeuCast Forward и проверь, запущена ли потоковая симуляция на сервере в Токио.",
+            "description": "Потоковая симуляция V3 не обновлялась больше 3 минут — сигналы и виртуальные сделки сейчас на паузе. Открой дашборд NeuCast Forward и проверь, запущена ли потоковая симуляция на сервере в Токио.",
+            "__dashboardUid__": "neucast-forward"
+          },
+          "labels": {
+            "severity": "critical",
+            "site": "tokyo",
+            "pipeline": "v3-stream"
+          },
+          "isPaused": false,
+          "for": "3m",
+          "data": [
+            {
+              "refId": "A",
+              "relativeTimeRange": {
+                "from": 600,
+                "to": 0
+              },
+              "datasourceUid": "prom-tokyo",
+              "model": {
+                "refId": "A",
+                "expr": "time() - neucast_stream_updated_seconds",
+                "instant": true,
+                "range": false,
+                "datasource": {
+                  "type": "prometheus",
+                  "uid": "prom-tokyo"
+                }
+              }
+            },
+            {
+              "refId": "B",
+              "relativeTimeRange": {
+                "from": 0,
+                "to": 0
+              },
+              "datasourceUid": "__expr__",
+              "model": {
+                "refId": "B",
+                "type": "threshold",
+                "expression": "A",
+                "datasource": {
+                  "type": "__expr__",
+                  "uid": "__expr__"
+                },
+                "conditions": [
+                  {
+                    "evaluator": {
+                      "type": "gt",
+                      "params": [
+                        180
+                      ]
+                    },
+                    "operator": {
+                      "type": "and"
+                    },
+                    "query": {
+                      "params": [
+                        "B"
+                      ]
+                    },
+                    "reducer": {
+                      "type": "last",
+                      "params": []
+                    },
+                    "type": "query"
+                  }
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "uid": "v3-stream-decision-lag-high",
+          "title": "Потоковая симуляция V3 начала тормозить",
+          "condition": "B",
+          "noDataState": "OK",
+          "execErrState": "OK",
+          "annotations": {
+            "summary": "Потоковая симуляция V3 начала тормозить",
+            "impact": "Задержка решений на минутных свечах превысила 2 секунды — сигналы формируются с опозданием и точность симуляции может снижаться.",
+            "action": "Открой дашборд NeuCast Forward на графиках задержек и проверь нагрузку на сервер в Токио.",
+            "description": "Задержка решений на минутных свечах превысила 2 секунды — сигналы формируются с опозданием и точность симуляции может снижаться. Открой дашборд NeuCast Forward на графиках задержек и проверь нагрузку на сервер в Токио.",
+            "__dashboardUid__": "neucast-forward"
+          },
+          "labels": {
+            "severity": "warning",
+            "site": "tokyo",
+            "pipeline": "v3-stream"
+          },
+          "isPaused": false,
+          "for": "5m",
+          "data": [
+            {
+              "refId": "A",
+              "relativeTimeRange": {
+                "from": 600,
+                "to": 0
+              },
+              "datasourceUid": "prom-tokyo",
+              "model": {
+                "refId": "A",
+                "expr": "neucast_stream_decision_lag_p95_seconds{horizon=\"1m\"}",
+                "instant": true,
+                "range": false,
+                "datasource": {
+                  "type": "prometheus",
+                  "uid": "prom-tokyo"
+                }
+              }
+            },
+            {
+              "refId": "B",
+              "relativeTimeRange": {
+                "from": 0,
+                "to": 0
+              },
+              "datasourceUid": "__expr__",
+              "model": {
+                "refId": "B",
+                "type": "threshold",
+                "expression": "A",
+                "datasource": {
+                  "type": "__expr__",
+                  "uid": "__expr__"
+                },
+                "conditions": [
+                  {
+                    "evaluator": {
+                      "type": "gt",
+                      "params": [
+                        2
+                      ]
+                    },
+                    "operator": {
+                      "type": "and"
+                    },
+                    "query": {
+                      "params": [
+                        "B"
+                      ]
+                    },
+                    "reducer": {
+                      "type": "last",
+                      "params": []
+                    },
+                    "type": "query"
+                  }
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "uid": "v3-risk-kill-switch",
+          "title": "Сработал защитный стоп-кран (Kill Switch)",
+          "condition": "B",
+          "noDataState": "OK",
+          "execErrState": "Error",
+          "annotations": {
+            "summary": "Сработал защитный стоп-кран (Kill Switch)",
+            "impact": "Риск-контроль заблокировал новые позиции из-за просадки или расхождения позиций — симуляция перешла в защитный режим.",
+            "action": "Открой дашборд NeuCast Forward, проверь причину срабатывания и убедись, что позиции в порядке, прежде чем снимать блокировку.",
+            "description": "Риск-контроль заблокировал новые позиции из-за просадки или расхождения позиций — симуляция перешла в защитный режим. Открой дашборд NeuCast Forward, проверь причину срабатывания и убедись, что позиции в порядке, прежде чем снимать блокировку.",
+            "__dashboardUid__": "neucast-forward"
+          },
+          "labels": {
+            "severity": "critical",
+            "site": "tokyo",
+            "pipeline": "v3-stream"
+          },
+          "isPaused": false,
+          "for": "1m",
+          "data": [
+            {
+              "refId": "A",
+              "relativeTimeRange": {
+                "from": 600,
+                "to": 0
+              },
+              "datasourceUid": "prom-tokyo",
+              "model": {
+                "refId": "A",
+                "expr": "neucast_stream_risk_kill_switch_active",
+                "instant": true,
+                "range": false,
+                "datasource": {
+                  "type": "prometheus",
+                  "uid": "prom-tokyo"
+                }
+              }
+            },
+            {
+              "refId": "B",
+              "relativeTimeRange": {
+                "from": 0,
+                "to": 0
+              },
+              "datasourceUid": "__expr__",
+              "model": {
+                "refId": "B",
+                "type": "threshold",
+                "expression": "A",
+                "datasource": {
+                  "type": "__expr__",
+                  "uid": "__expr__"
+                },
+                "conditions": [
+                  {
+                    "evaluator": {
+                      "type": "gt",
+                      "params": [
+                        0
+                      ]
+                    },
+                    "operator": {
+                      "type": "and"
+                    },
+                    "query": {
+                      "params": [
+                        "B"
+                      ]
+                    },
+                    "reducer": {
+                      "type": "last",
+                      "params": []
+                    },
+                    "type": "query"
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,59 @@
+apiVersion: 1
+
+templates:
+  - orgId: 1
+    name: neucast-telegram
+    template: |
+      {{ define "neucast.telegram.message" -}}
+      {{- if gt (len .Alerts.Firing) 0 -}}
+      {{- $isCritical := false -}}
+      {{- $dashURL := "" -}}
+      {{- range .Alerts.Firing -}}
+      {{- if eq .Labels.severity "critical" -}}{{- $isCritical = true -}}{{- end -}}
+      {{- if and (not $dashURL) .DashboardURL -}}{{- $dashURL = .DashboardURL -}}{{- end -}}
+      {{- end -}}
+      {{- if $isCritical -}}
+      🔴 <b>Проблема в NeuCast{{- if gt (len .Alerts.Firing) 1 }} ({{ len .Alerts.Firing }}){{ end }}</b>
+      {{- else -}}
+      ⚠️ <b>Внимание в NeuCast{{- if gt (len .Alerts.Firing) 1 }} ({{ len .Alerts.Firing }}){{ end }}</b>
+      {{- end -}}
+      {{- range .Alerts.Firing }}
+
+      {{ if gt (len $.Alerts.Firing) 1 }}• {{ end }}<b>{{ or .Annotations.summary .Labels.alertname "Сработало уведомление" | html }}</b>{{- if .Labels.symbol }} ({{ .Labels.symbol | html }}{{- if .Labels.horizon }}, {{ .Labels.horizon | html }}{{ end }}){{- else if .Labels.horizon }} ({{ .Labels.horizon | html }}){{- end }}
+      {{- if .Annotations.impact }}
+      <b>Что это значит:</b> {{ .Annotations.impact | html }}
+      {{- else if .Annotations.description }}
+      <b>Подробности:</b> {{ .Annotations.description | html }}
+      {{- end }}
+      {{- if .Annotations.action }}
+      <b>Что сделать:</b> {{ .Annotations.action | html }}
+      {{- end -}}
+      {{- end -}}
+      {{- if gt (len .Alerts.Resolved) 0 }}
+
+      🟢 <b>Уже восстановилось:</b>
+      {{- range .Alerts.Resolved }}
+      • {{ or .Annotations.summary .Labels.alertname "Уведомление" | html }}{{- if .Labels.symbol }} ({{ .Labels.symbol | html }}{{- if .Labels.horizon }}, {{ .Labels.horizon | html }}{{ end }}){{- else if .Labels.horizon }} ({{ .Labels.horizon | html }}){{- end }} — снова в норме.
+      {{- end -}}
+      {{- end -}}
+      {{- if $dashURL }}
+
+      📊 <a href="{{ $dashURL | html }}">Открыть дашборд</a>
+      {{- end -}}
+      {{- else -}}
+      {{- $dashURL := "" -}}
+      {{- range .Alerts.Resolved -}}
+      {{- if and (not $dashURL) .DashboardURL -}}{{- $dashURL = .DashboardURL -}}{{- end -}}
+      {{- end -}}
+      🟢 <b>Всё восстановилось</b>
+      {{- range .Alerts.Resolved }}
+
+      <b>{{ or .Annotations.summary .Labels.alertname "Уведомление" | html }}</b>{{- if .Labels.symbol }} ({{ .Labels.symbol | html }}{{- if .Labels.horizon }}, {{ .Labels.horizon | html }}{{ end }}){{- else if .Labels.horizon }} ({{ .Labels.horizon | html }}){{- end }} — снова в норме.
+      {{- end }}
+      Данные и сервисы работают штатно, делать ничего не нужно.
+      {{- if $dashURL }}
+
+      📊 <a href="{{ $dashURL | html }}">Открыть дашборд</a>
+      {{- end -}}
+      {{- end -}}
+      {{- end }}

@@ -1,0 +1,459 @@
+"""Validation and rendering tests for NeuCast human-friendly Grafana 13.3.2 Telegram alerts."""
+
+from __future__ import annotations
+
+import re
+from pathlib import Path
+
+import pytest
+
+from app.highfreq.stream.metrics import format_stream_metrics
+from app.highfreq.stream.risk_guard import PreTradeRiskGuard
+from app.highfreq.stream.store import load_state, open_db, record_decisions, record_quotes
+from tools.render_grafana_telegram_preview import (
+    DEFAULT_CONTACT_POINT_PATH,
+    DEFAULT_RULES_PATH,
+    DEFAULT_TEMPLATES_PATH,
+    TEMPLATE_CALL_RE,
+    TelegramHTMLValidationError,
+    TemplateSyntaxError,
+    build_alert_from_rule,
+    build_notification_payload,
+    get_primary_template_source,
+    get_rules_by_uid,
+    load_contact_point_file,
+    load_rules_file,
+    load_templates_file,
+    main,
+    render_go_template,
+    render_preview_for_rule,
+    validate_all_provisioning,
+    validate_go_template,
+    validate_telegram_html,
+)
+
+LEGACY_RULE_EXPECTATIONS: dict[str, dict[str, object]] = {
+    "ingest-dead-rule": {
+        "severity": "critical",
+        "for": "5m",
+        "expr": 'rate(neucast_hf_ws_frames_total{job="hf_ingest"}[2m])',
+        "eval_type": "lt",
+        "eval_params": [0.01],
+        "noDataState": "Alerting",
+        "execErrState": "Error",
+    },
+    "reconnect-storm-rule": {
+        "severity": "warning",
+        "for": "0m",
+        "expr": 'increase(neucast_hf_ws_reconnects_total{job="hf_ingest"}[1h])',
+        "eval_type": "gt",
+        "eval_params": [5],
+        "noDataState": "OK",
+        "execErrState": "OK",
+    },
+    "disk-full-rule": {
+        "severity": "critical",
+        "for": "10m",
+        "expr": '1 - (node_filesystem_avail_bytes{mountpoint="/"} / node_filesystem_size_bytes{mountpoint="/"})',
+        "eval_type": "gt",
+        "eval_params": [0.75],
+        "noDataState": "OK",
+        "execErrState": "OK",
+    },
+    "ofi-stalled-rule": {
+        "severity": "critical",
+        "for": "5m",
+        "expr": 'sum(rate(neucast_hf_ofi_rows_written_total{job="hf_ingest"}[5m]))',
+        "eval_type": "lt",
+        "eval_params": [0.5],
+        "noDataState": "OK",
+        "execErrState": "OK",
+    },
+    "tokyo-minute-coverage": {
+        "severity": "warning",
+        "for": "0m",
+        "expr": "neucast_quality_missing_complete_minutes",
+        "eval_type": "gt",
+        "eval_params": [0],
+        "noDataState": "Alerting",
+        "execErrState": "Error",
+    },
+    "tokyo-ofi-freshness": {
+        "severity": "critical",
+        "for": "1m",
+        "expr": "time() - neucast_quality_ofi_last_event_timestamp_seconds",
+        "eval_type": "gt",
+        "eval_params": [105],
+        "noDataState": "Alerting",
+        "execErrState": "Error",
+    },
+    "tokyo-raw-handoff": {
+        "severity": "warning",
+        "for": "0m",
+        "expr": "neucast_quality_raw_handoff_missing_update_ids",
+        "eval_type": "gt",
+        "eval_params": [0],
+        "noDataState": "Alerting",
+        "execErrState": "Error",
+    },
+    "tokyo-raw-session-integrity": {
+        "severity": "warning",
+        "for": "0m",
+        "expr": "neucast_quality_raw_issue_sessions",
+        "eval_type": "gt",
+        "eval_params": [0],
+        "noDataState": "Alerting",
+        "execErrState": "Error",
+    },
+    "tokyo-raw-stale": {
+        "severity": "critical",
+        "for": "2m",
+        "expr": "time() - neucast_quality_raw_last_complete_timestamp_seconds",
+        "eval_type": "gt",
+        "eval_params": [1500],
+        "noDataState": "Alerting",
+        "execErrState": "Error",
+    },
+    "tokyo-raw-budget": {
+        "severity": "critical",
+        "for": "5m",
+        "expr": "neucast_quality_raw_bytes",
+        "eval_type": "gt",
+        "eval_params": [2147483648],
+        "noDataState": "Alerting",
+        "execErrState": "Error",
+    },
+    "tokyo-backup-stale": {
+        "severity": "critical",
+        "for": "5m",
+        "expr": "time() - neucast_quality_backup_timestamp_seconds",
+        "eval_type": "gt",
+        "eval_params": [93600],
+        "noDataState": "Alerting",
+        "execErrState": "Error",
+    },
+    "tokyo-quality-exporter-stale": {
+        "severity": "critical",
+        "for": "2m",
+        "expr": "time() - neucast_quality_last_success_timestamp_seconds",
+        "eval_type": "gt",
+        "eval_params": [180],
+        "noDataState": "Alerting",
+        "execErrState": "Error",
+    },
+}
+
+V3_RULE_EXPECTATIONS: dict[str, dict[str, object]] = {
+    "v3-stream-stalled": {
+        "severity": "critical",
+        "for": "3m",
+        "expr": "time() - neucast_stream_updated_seconds",
+        "eval_type": "gt",
+        "eval_params": [180],
+        "noDataState": "Alerting",
+    },
+    "v3-stream-decision-lag-high": {
+        "severity": "warning",
+        "for": "5m",
+        "expr": 'neucast_stream_decision_lag_p95_seconds{horizon="1m"}',
+        "eval_type": "gt",
+        "eval_params": [2],
+        "noDataState": "OK",
+    },
+    "v3-risk-kill-switch": {
+        "severity": "critical",
+        "for": "1m",
+        "expr": "neucast_stream_risk_kill_switch_active",
+        "eval_type": "gt",
+        "eval_params": [0],
+        "noDataState": "OK",
+    },
+}
+
+FORBIDDEN_JARGON_PATTERNS = (
+    "rate(",
+    "increase(",
+    "sum(",
+    "time()",
+    "neucast_hf_",
+    "neucast_quality_",
+    "neucast_stream_",
+    "node_filesystem_",
+    "systemctl",
+    "journalctl",
+    "docker logs",
+    "df -h",
+    ".service",
+)
+CYRILLIC_RE = re.compile(r"[А-Яа-яЁё]")
+BOT_TOKEN_RE = re.compile(r"\b\d{8,12}:[A-Za-z0-9_-]{20,}\b")
+NUMERIC_CHAT_ID_RE = re.compile(r'"chatid"\s*:\s*"-?\d{5,}"')
+METRIC_NAME_RE = re.compile(r"\b(neucast_stream_[a-zA-Z0-9_]+)\b")
+
+
+def test_provisioning_files_parse_and_cross_validate() -> None:
+    templates_doc = load_templates_file(DEFAULT_TEMPLATES_PATH)
+    contact_point_doc = load_contact_point_file(DEFAULT_CONTACT_POINT_PATH)
+    rules_doc = load_rules_file(DEFAULT_RULES_PATH)
+
+    assert templates_doc["apiVersion"] == 1
+    assert contact_point_doc["apiVersion"] == 1
+    assert rules_doc["apiVersion"] == 1
+
+    template_source, cp_doc, rules_by_uid = validate_all_provisioning()
+    assert len(rules_by_uid) == 15
+    assert "neucast.telegram.message" in validate_go_template(template_source)
+
+    receiver = cp_doc["contactPoints"][0]["receivers"][0]
+    assert receiver["uid"] == "neucast-telegram-critical"
+    assert receiver["type"] == "telegram"
+    assert receiver["disableResolveMessage"] is False
+    settings = receiver["settings"]
+    assert settings["bottoken"] == "${TELEGRAM_BOT_TOKEN}"
+    assert settings["chatid"] == "${TELEGRAM_CHAT_ID}"
+    assert settings["parse_mode"] == "HTML"
+    assert settings["disable_web_page_preview"] is True
+    match = TEMPLATE_CALL_RE.fullmatch(settings["message"])
+    assert match is not None and match.group(1) == "neucast.telegram.message"
+
+
+def test_all_12_legacy_rules_and_3_v3_rules_preserve_queries_and_thresholds() -> None:
+    rules_doc = load_rules_file(DEFAULT_RULES_PATH)
+    groups = {g["name"]: g for g in rules_doc["groups"]}
+    assert set(groups) == {"neucast-hf-critical", "neucast-v3-stream"}
+
+    for group in groups.values():
+        assert group["orgId"] == 1
+        assert group["folder"] == "NeuCast"
+        assert group["interval"] == "1m"
+
+    legacy_rules = {r["uid"]: r for r in groups["neucast-hf-critical"]["rules"]}
+    v3_rules = {r["uid"]: r for r in groups["neucast-v3-stream"]["rules"]}
+    assert set(legacy_rules) == set(LEGACY_RULE_EXPECTATIONS)
+    assert set(v3_rules) == set(V3_RULE_EXPECTATIONS)
+
+    all_expected = {**LEGACY_RULE_EXPECTATIONS, **V3_RULE_EXPECTATIONS}
+    all_rules = {**legacy_rules, **v3_rules}
+
+    for uid, expected in all_expected.items():
+        rule = all_rules[uid]
+        assert rule["condition"] == "B"
+        assert rule["labels"]["severity"] == expected["severity"], uid
+        assert rule["for"] == expected["for"], uid
+        assert rule["noDataState"] == expected["noDataState"], uid
+        if "execErrState" in expected:
+            assert rule["execErrState"] == expected["execErrState"], uid
+
+        query_a, query_b = rule["data"]
+        assert query_a["refId"] == "A"
+        assert query_a["datasourceUid"] == "prom-tokyo", uid
+        assert query_a["model"]["expr"] == expected["expr"], uid
+        assert query_b["refId"] == "B"
+        assert query_b["datasourceUid"] == "__expr__", uid
+        evaluator = query_b["model"]["conditions"][0]["evaluator"]
+        assert evaluator["type"] == expected["eval_type"], uid
+        assert evaluator["params"] == expected["eval_params"], uid
+
+
+def test_v3_stream_rule_metrics_match_live_exporters(tmp_path: Path) -> None:
+    close_sec = 3600
+    db = open_db(tmp_path / "stream.sqlite3")
+    try:
+        state = load_state(db)
+        record_decisions(
+            db,
+            state,
+            [
+                {
+                    "symbol": "BTCUSDT",
+                    "horizon": "1m",
+                    "close_sec": close_sec,
+                    "weight": 0.1,
+                    "gated_weight": 0.1,
+                    "pred_bps": 10.0,
+                    "prob_up": 0.6,
+                    "atr_pct": 0.002,
+                    "tox": False,
+                }
+            ],
+            [{"symbol": "BTCUSDT", "ts_sec": close_sec - 5, "squeeze_status": "NORMAL"}],
+            decision_wall_ms=close_sec * 1000 + 80,
+            infer_ms=2.5,
+        )
+        record_quotes(
+            db,
+            state,
+            [
+                {
+                    "symbol": "BTCUSDT",
+                    "ts_sec": close_sec + 1,
+                    "microprice": 50000.0,
+                    "mark_price": 50000.0,
+                    "spread_bps": 0.2,
+                    "funding_rate": 0.0001,
+                    "next_funding_ms": (close_sec + 7200) * 1000,
+                }
+            ],
+            now_sec=close_sec + 1,
+        )
+        stream_text = format_stream_metrics(state)
+    finally:
+        db.close()
+
+    risk_text = PreTradeRiskGuard().format_risk_metrics()
+    exported_metrics = set(METRIC_NAME_RE.findall(stream_text + "\n" + risk_text))
+
+    rules_doc = load_rules_file(DEFAULT_RULES_PATH)
+    v3_group = next(g for g in rules_doc["groups"] if g["name"] == "neucast-v3-stream")
+    for rule in v3_group["rules"]:
+        expr = rule["data"][0]["model"]["expr"]
+        referenced = set(METRIC_NAME_RE.findall(expr))
+        assert referenced, f"Rule {rule['uid']} has no neucast_stream_* metric"
+        missing = referenced - exported_metrics
+        assert not missing, f"Rule {rule['uid']} references unexported metric(s): {missing}"
+
+
+def test_all_rules_have_human_russian_annotations_without_jargon_or_raw_angle_brackets() -> None:
+    rules_by_uid = get_rules_by_uid(DEFAULT_RULES_PATH)
+    assert len(rules_by_uid) == 15
+
+    for uid, rule in rules_by_uid.items():
+        annotations = rule["annotations"]
+        for field_name in ("summary", "impact", "action", "description"):
+            value = annotations.get(field_name, "")
+            assert isinstance(value, str) and value.strip(), f"{uid}: missing {field_name}"
+            assert CYRILLIC_RE.search(value), f"{uid}.{field_name} must be human Russian"
+            assert "<" not in value and ">" not in value, (
+                f"{uid}.{field_name} contains raw angle brackets: {value!r}"
+            )
+            lowered = value.lower()
+            for forbidden in FORBIDDEN_JARGON_PATTERNS:
+                assert forbidden not in lowered, (
+                    f"{uid}.{field_name} contains forbidden technical jargon {forbidden!r}: {value!r}"
+                )
+
+        title = rule["title"]
+        assert CYRILLIC_RE.search(title), f"{uid}.title must be human Russian"
+        assert "<" not in title and ">" not in title, f"{uid}.title contains raw angle brackets: {title!r}"
+        assert annotations["impact"] in annotations["description"], uid
+        assert annotations["action"] in annotations["description"], uid
+
+
+def test_no_secrets_or_live_telegram_ids_in_alerting_files() -> None:
+    alerting_files = sorted(DEFAULT_RULES_PATH.parent.glob("*"))
+    assert len(alerting_files) >= 4
+    for path in alerting_files:
+        text = path.read_text(encoding="utf-8")
+        assert not BOT_TOKEN_RE.search(text), f"Possible Telegram bot token found in {path}"
+        assert not NUMERIC_CHAT_ID_RE.search(text), f"Hardcoded numeric chatid found in {path}"
+
+
+def test_every_rule_renders_clean_telegram_html_for_firing_and_resolved() -> None:
+    template_source = get_primary_template_source(DEFAULT_TEMPLATES_PATH)
+    rules_by_uid = get_rules_by_uid(DEFAULT_RULES_PATH)
+
+    for uid, rule in rules_by_uid.items():
+        firing_msg = render_preview_for_rule(rule, template_source, state="firing")
+        expected_icon = "🔴" if rule["labels"]["severity"] == "critical" else "⚠️"
+        assert firing_msg.startswith(expected_icon), f"{uid}: {firing_msg!r}"
+        assert rule["annotations"]["summary"] in firing_msg
+        assert rule["annotations"]["impact"] in firing_msg
+        assert rule["annotations"]["action"] in firing_msg
+        for nerd_noise in ("[FIRING:", "var='A'", "Labels:", "Silence:", "Source:"):
+            assert nerd_noise not in firing_msg
+        assert "Открыть дашборд" in firing_msg
+
+        resolved_msg = render_preview_for_rule(rule, template_source, state="resolved")
+        assert resolved_msg.startswith("🟢 <b>Всё восстановилось</b>"), f"{uid}: {resolved_msg!r}"
+        assert rule["annotations"]["summary"] in resolved_msg
+        assert "снова в норме" in resolved_msg
+
+
+def test_template_handles_multi_alert_mixed_state_html_escaping_and_test_fallback() -> None:
+    template_source = get_primary_template_source(DEFAULT_TEMPLATES_PATH)
+    rules_by_uid = get_rules_by_uid(DEFAULT_RULES_PATH)
+
+    # 1. Multiple warning alerts with symbol labels.
+    payload_multi = build_notification_payload(
+        firing=[
+            build_alert_from_rule(
+                rules_by_uid["tokyo-minute-coverage"], extra_labels={"symbol": "BTCUSDT"}
+            ),
+            build_alert_from_rule(
+                rules_by_uid["tokyo-minute-coverage"], extra_labels={"symbol": "ETHUSDT"}
+            ),
+        ]
+    )
+    rendered_multi = render_go_template(template_source, payload_multi)
+    validate_telegram_html(rendered_multi)
+    assert "⚠️ <b>Внимание в NeuCast (2)</b>" in rendered_multi
+    assert "(BTCUSDT)" in rendered_multi and "(ETHUSDT)" in rendered_multi
+
+    # 2. Mixed firing + resolved group.
+    payload_mixed = build_notification_payload(
+        firing=[build_alert_from_rule(rules_by_uid["v3-risk-kill-switch"])],
+        resolved=[build_alert_from_rule(rules_by_uid["ingest-dead-rule"], status="resolved")],
+    )
+    rendered_mixed = render_go_template(template_source, payload_mixed)
+    validate_telegram_html(rendered_mixed)
+    assert rendered_mixed.startswith("🔴 <b>Проблема в NeuCast</b>")
+    assert "🟢 <b>Уже восстановилось:</b>" in rendered_mixed
+
+    # 3. Special HTML characters in dynamic annotations/labels are safely escaped.
+    payload_unsafe = build_notification_payload(
+        firing=[
+            {
+                "Status": "firing",
+                "Labels": {"severity": "critical", "alertname": "A & B <test>"},
+                "Annotations": {
+                    "summary": "Проверка <тега> & 'кавычек'",
+                    "impact": "Значение > 10 & < 20",
+                    "action": 'Открой "дашборд"',
+                },
+                "DashboardURL": "https://grafana.neucast.local/d/test?a=1&b=2",
+            }
+        ]
+    )
+    rendered_unsafe = render_go_template(template_source, payload_unsafe)
+    validate_telegram_html(rendered_unsafe)
+    assert "&lt;тега&gt;" in rendered_unsafe
+    assert "&amp;" in rendered_unsafe
+
+    # 4. Grafana UI "Test" notification fallback (only description, no impact/action).
+    payload_test = build_notification_payload(
+        firing=[
+            {
+                "Status": "firing",
+                "Labels": {"alertname": "TestAlert"},
+                "Annotations": {
+                    "summary": "Тестовое уведомление Grafana",
+                    "description": "Проверка доставки в Telegram.",
+                },
+                "DashboardURL": "",
+            }
+        ]
+    )
+    rendered_test = render_go_template(template_source, payload_test)
+    validate_telegram_html(rendered_test)
+    assert "<b>Подробности:</b> Проверка доставки в Telegram." in rendered_test
+    assert "Открыть дашборд" not in rendered_test
+
+
+def test_validators_reject_broken_go_templates_and_invalid_telegram_html() -> None:
+    with pytest.raises(TemplateSyntaxError):
+        validate_go_template('{{ define "neucast.telegram.message" }}{{ if .Alerts }}oops{{ end }}')
+    with pytest.raises(TemplateSyntaxError):
+        validate_go_template('{{ define "other.name" }}hi{{ end }}')
+    with pytest.raises(TelegramHTMLValidationError):
+        validate_telegram_html("<b>unclosed bold")
+    with pytest.raises(TelegramHTMLValidationError):
+        validate_telegram_html("<div>unsupported tag</div>")
+
+
+def test_preview_cli_exits_cleanly(capsys: pytest.CaptureFixture[str]) -> None:
+    rc = main([])
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "OK: Validated 15 rules" in out
+    assert "🔴 <b>Проблема в NeuCast</b>" in out
+    assert "🟢 <b>Всё восстановилось</b>" in out
