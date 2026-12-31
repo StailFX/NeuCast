@@ -380,12 +380,23 @@ def _eval_atom(token: str, dot: Any, root: Any, env: dict[str, Any]) -> Any:
     raise TemplateSyntaxError(f"Unsupported template token: {token!r}")
 
 
-_FUNCTIONS = frozenset({"eq", "ne", "gt", "lt", "ge", "le", "len", "and", "or", "not", "index", "html"})
+_FUNCTIONS = frozenset(
+    {"eq", "ne", "gt", "lt", "ge", "le", "len", "slice", "and", "or", "not", "index", "html"}
+)
 
 
 def _call_func(name: str, args: list[Any]) -> Any:
     if name == "len":
         return len(args[0]) if args and args[0] is not None else 0
+    if name == "slice":
+        seq = args[0]
+        if len(args) == 1:
+            return seq[:]
+        if len(args) == 2:
+            return seq[int(args[1]) :]
+        if len(args) == 3:
+            return seq[int(args[1]) : int(args[2])]
+        raise TemplateSyntaxError(f"slice expects 1..3 arguments, got {len(args)}")
     if name == "not":
         return not _is_truthy(args[0])
     if name == "eq":
@@ -671,6 +682,19 @@ def validate_all_provisioning(
     if receiver.get("settings", {}).get("parse_mode") != "HTML":
         raise ValueError("Contact point settings.parse_mode must be 'HTML'")
     rules_by_uid = get_rules_by_uid(rules_path)
+    for uid, rule in rules_by_uid.items():
+        ann = rule.get("annotations", {})
+        has_dash = "__dashboardUid__" in ann
+        has_panel = "__panelId__" in ann
+        if has_dash != has_panel:
+            raise ValueError(
+                f"Rule {uid!r} must pair __dashboardUid__ and __panelId__ (got dash={has_dash}, panel={has_panel})"
+            )
+        if has_dash:
+            if not isinstance(ann["__dashboardUid__"], str) or not ann["__dashboardUid__"].strip():
+                raise ValueError(f"Rule {uid!r} has empty __dashboardUid__")
+            if not isinstance(ann["__panelId__"], str) or not ann["__panelId__"].strip():
+                raise ValueError(f"Rule {uid!r} has empty __panelId__")
     return template_source, contact_point, rules_by_uid
 
 

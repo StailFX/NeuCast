@@ -69,12 +69,39 @@ python3 -m pytest -q tests/test_grafana_telegram_alerting.py tests/test_grafana_
 
 ## Rollback
 
-Restore the previous files, remove the new template file, and restart Grafana:
+Removing a provisioning file alone does **not** delete already-provisioned rules or templates from Grafana Unified Alerting. To roll back cleanly:
 
-```bash
-BACKUP_DIR=/var/backups/grafana-alerting-YYYY-MM-DD
-sudo cp -a "$BACKUP_DIR/neucast-telegram.json" /etc/grafana/provisioning/alerting/neucast-telegram.json
-sudo cp -a "$BACKUP_DIR/neucast-tokyo.json" /etc/grafana/provisioning/alerting/neucast-tokyo.json
-sudo rm -f /etc/grafana/provisioning/alerting/neucast-telegram-templates.yaml
-sudo systemctl restart grafana-server
-```
+1. Restore the previous files and remove the new template file:
+
+   ```bash
+   BACKUP_DIR=/var/backups/grafana-alerting-YYYY-MM-DD
+   sudo cp -a "$BACKUP_DIR/neucast-telegram.json" /etc/grafana/provisioning/alerting/neucast-telegram.json
+   sudo cp -a "$BACKUP_DIR/neucast-tokyo.json" /etc/grafana/provisioning/alerting/neucast-tokyo.json
+   sudo rm -f /etc/grafana/provisioning/alerting/neucast-telegram-templates.yaml
+   ```
+
+2. Drop a temporary `apiVersion: 1` deletion file (`/etc/grafana/provisioning/alerting/neucast-rollback-delete.yaml`) so Grafana removes the 3 new V3 rules and the `neucast-telegram` template:
+
+   ```yaml
+   apiVersion: 1
+
+   deleteRules:
+     - orgId: 1
+       uid: v3-stream-stalled
+     - orgId: 1
+       uid: v3-stream-decision-lag-high
+     - orgId: 1
+       uid: v3-risk-kill-switch
+
+   deleteTemplates:
+     - orgId: 1
+       name: neucast-telegram
+   ```
+
+3. Restart Grafana to apply the rollback, verify clean logs, and then remove the temporary deletion file:
+
+   ```bash
+   sudo systemctl restart grafana-server
+   sudo journalctl -u grafana-server -n 100 --no-pager | grep -iE 'alert|provision|error'
+   sudo rm -f /etc/grafana/provisioning/alerting/neucast-rollback-delete.yaml
+   ```

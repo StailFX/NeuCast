@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 from pathlib import Path
 
@@ -34,6 +35,7 @@ from tools.render_grafana_telegram_preview import (
 
 LEGACY_RULE_EXPECTATIONS: dict[str, dict[str, object]] = {
     "ingest-dead-rule": {
+        "title": "Ingest dead — no Binance frames for 5 min",
         "severity": "critical",
         "for": "5m",
         "expr": 'rate(neucast_hf_ws_frames_total{job="hf_ingest"}[2m])',
@@ -43,6 +45,7 @@ LEGACY_RULE_EXPECTATIONS: dict[str, dict[str, object]] = {
         "execErrState": "Error",
     },
     "reconnect-storm-rule": {
+        "title": "WS reconnect storm",
         "severity": "warning",
         "for": "0m",
         "expr": 'increase(neucast_hf_ws_reconnects_total{job="hf_ingest"}[1h])',
@@ -52,6 +55,7 @@ LEGACY_RULE_EXPECTATIONS: dict[str, dict[str, object]] = {
         "execErrState": "OK",
     },
     "disk-full-rule": {
+        "title": "Tokyo disk usage >75%",
         "severity": "critical",
         "for": "10m",
         "expr": '1 - (node_filesystem_avail_bytes{mountpoint="/"} / node_filesystem_size_bytes{mountpoint="/"})',
@@ -61,6 +65,7 @@ LEGACY_RULE_EXPECTATIONS: dict[str, dict[str, object]] = {
         "execErrState": "OK",
     },
     "ofi-stalled-rule": {
+        "title": "OFI rows stopped writing",
         "severity": "critical",
         "for": "5m",
         "expr": 'sum(rate(neucast_hf_ofi_rows_written_total{job="hf_ingest"}[5m]))',
@@ -70,6 +75,7 @@ LEGACY_RULE_EXPECTATIONS: dict[str, dict[str, object]] = {
         "execErrState": "OK",
     },
     "tokyo-minute-coverage": {
+        "title": "Неполные минуты за последние 15 минут",
         "severity": "warning",
         "for": "0m",
         "expr": "neucast_quality_missing_complete_minutes",
@@ -79,6 +85,7 @@ LEGACY_RULE_EXPECTATIONS: dict[str, dict[str, object]] = {
         "execErrState": "Error",
     },
     "tokyo-ofi-freshness": {
+        "title": "Секундные данные перестали обновляться",
         "severity": "critical",
         "for": "1m",
         "expr": "time() - neucast_quality_ofi_last_event_timestamp_seconds",
@@ -88,6 +95,7 @@ LEGACY_RULE_EXPECTATIONS: dict[str, dict[str, object]] = {
         "execErrState": "Error",
     },
     "tokyo-raw-handoff": {
+        "title": "Пропуск update ID между сегментами BTC",
         "severity": "warning",
         "for": "0m",
         "expr": "neucast_quality_raw_handoff_missing_update_ids",
@@ -97,6 +105,7 @@ LEGACY_RULE_EXPECTATIONS: dict[str, dict[str, object]] = {
         "execErrState": "Error",
     },
     "tokyo-raw-session-integrity": {
+        "title": "Проблема в сегменте сырого стакана BTC",
         "severity": "warning",
         "for": "0m",
         "expr": "neucast_quality_raw_issue_sessions",
@@ -106,6 +115,7 @@ LEGACY_RULE_EXPECTATIONS: dict[str, dict[str, object]] = {
         "execErrState": "Error",
     },
     "tokyo-raw-stale": {
+        "title": "Нет свежего завершённого сегмента BTC",
         "severity": "critical",
         "for": "2m",
         "expr": "time() - neucast_quality_raw_last_complete_timestamp_seconds",
@@ -115,6 +125,7 @@ LEGACY_RULE_EXPECTATIONS: dict[str, dict[str, object]] = {
         "execErrState": "Error",
     },
     "tokyo-raw-budget": {
+        "title": "Сырые данные BTC заняли > 2 ГиБ",
         "severity": "critical",
         "for": "5m",
         "expr": "neucast_quality_raw_bytes",
@@ -124,6 +135,7 @@ LEGACY_RULE_EXPECTATIONS: dict[str, dict[str, object]] = {
         "execErrState": "Error",
     },
     "tokyo-backup-stale": {
+        "title": "Ежедневный бэкап PostgreSQL просрочен",
         "severity": "critical",
         "for": "5m",
         "expr": "time() - neucast_quality_backup_timestamp_seconds",
@@ -133,6 +145,7 @@ LEGACY_RULE_EXPECTATIONS: dict[str, dict[str, object]] = {
         "execErrState": "Error",
     },
     "tokyo-quality-exporter-stale": {
+        "title": "Монитор качества данных устарел",
         "severity": "critical",
         "for": "2m",
         "expr": "time() - neucast_quality_last_success_timestamp_seconds",
@@ -238,6 +251,8 @@ def test_all_12_legacy_rules_and_3_v3_rules_preserve_queries_and_thresholds() ->
     for uid, expected in all_expected.items():
         rule = all_rules[uid]
         assert rule["condition"] == "B"
+        if "title" in expected:
+            assert rule["title"] == expected["title"], f"{uid}: legacy title must be preserved for alertname silences"
         assert rule["labels"]["severity"] == expected["severity"], uid
         assert rule["for"] == expected["for"], uid
         assert rule["noDataState"] == expected["noDataState"], uid
@@ -313,6 +328,33 @@ def test_v3_stream_rule_metrics_match_live_exporters(tmp_path: Path) -> None:
         assert not missing, f"Rule {rule['uid']} references unexported metric(s): {missing}"
 
 
+def test_dashboard_uid_and_panel_id_are_strictly_paired_and_valid() -> None:
+    rules_by_uid = get_rules_by_uid(DEFAULT_RULES_PATH)
+    repo_dashboards = {
+        "hf-overview": json.loads(Path("deploy/grafana/hf-overview.json").read_text(encoding="utf-8")),
+        "neucast-forward": json.loads(Path("deploy/grafana/neucast-forward.json").read_text(encoding="utf-8")),
+    }
+    valid_panels = {
+        uid: {str(p["id"]) for p in dash["panels"] if p.get("type") != "row"}
+        for uid, dash in repo_dashboards.items()
+    }
+
+    for uid, rule in rules_by_uid.items():
+        ann = rule["annotations"]
+        has_dash = "__dashboardUid__" in ann
+        has_panel = "__panelId__" in ann
+        assert has_dash == has_panel, f"{uid}: __dashboardUid__ and __panelId__ must be strictly paired"
+        if has_dash:
+            dash_uid = ann["__dashboardUid__"]
+            panel_id = ann["__panelId__"]
+            assert isinstance(dash_uid, str) and dash_uid.strip(), uid
+            assert isinstance(panel_id, str) and panel_id.strip(), uid
+            if dash_uid in valid_panels:
+                assert panel_id in valid_panels[dash_uid], (
+                    f"{uid}: panel {panel_id!r} not found in {dash_uid!r} ({sorted(valid_panels[dash_uid])})"
+                )
+
+
 def test_all_rules_have_human_russian_annotations_without_jargon_or_raw_angle_brackets() -> None:
     rules_by_uid = get_rules_by_uid(DEFAULT_RULES_PATH)
     assert len(rules_by_uid) == 15
@@ -332,9 +374,6 @@ def test_all_rules_have_human_russian_annotations_without_jargon_or_raw_angle_br
                     f"{uid}.{field_name} contains forbidden technical jargon {forbidden!r}: {value!r}"
                 )
 
-        title = rule["title"]
-        assert CYRILLIC_RE.search(title), f"{uid}.title must be human Russian"
-        assert "<" not in title and ">" not in title, f"{uid}.title contains raw angle brackets: {title!r}"
         assert annotations["impact"] in annotations["description"], uid
         assert annotations["action"] in annotations["description"], uid
 
@@ -361,7 +400,10 @@ def test_every_rule_renders_clean_telegram_html_for_firing_and_resolved() -> Non
         assert rule["annotations"]["action"] in firing_msg
         for nerd_noise in ("[FIRING:", "var='A'", "Labels:", "Silence:", "Source:"):
             assert nerd_noise not in firing_msg
-        assert "Открыть дашборд" in firing_msg
+        if "__dashboardUid__" in rule["annotations"]:
+            assert "Открыть дашборд" in firing_msg
+        else:
+            assert "Открыть дашборд" not in firing_msg
 
         resolved_msg = render_preview_for_rule(rule, template_source, state="resolved")
         assert resolved_msg.startswith("🟢 <b>Всё восстановилось</b>"), f"{uid}: {resolved_msg!r}"
@@ -397,7 +439,7 @@ def test_template_handles_multi_alert_mixed_state_html_escaping_and_test_fallbac
     rendered_mixed = render_go_template(template_source, payload_mixed)
     validate_telegram_html(rendered_mixed)
     assert rendered_mixed.startswith("🔴 <b>Проблема в NeuCast</b>")
-    assert "🟢 <b>Уже восстановилось:</b>" in rendered_mixed
+    assert "🟢 <b>Обновление по ранее сработавшим:</b>" in rendered_mixed
 
     # 3. Special HTML characters in dynamic annotations/labels are safely escaped.
     payload_unsafe = build_notification_payload(
@@ -437,6 +479,135 @@ def test_template_handles_multi_alert_mixed_state_html_escaping_and_test_fallbac
     validate_telegram_html(rendered_test)
     assert "<b>Подробности:</b> Проверка доставки в Telegram." in rendered_test
     assert "Открыть дашборд" not in rendered_test
+
+
+def test_grouped_20_alerts_respect_telegram_4096_char_cap_with_overflow() -> None:
+    template_source = get_primary_template_source(DEFAULT_TEMPLATES_PATH)
+    rules_by_uid = get_rules_by_uid(DEFAULT_RULES_PATH)
+    rule = rules_by_uid["tokyo-minute-coverage"]
+
+    firing_20 = [
+        build_alert_from_rule(rule, status="firing", extra_labels={"symbol": f"PAIR{i:02d}USDT"})
+        for i in range(1, 21)
+    ]
+    rendered_firing = render_go_template(template_source, build_notification_payload(firing=firing_20))
+    validate_telegram_html(rendered_firing)
+    assert len(rendered_firing) <= 3800
+    assert "⚠️ <b>Внимание в NeuCast (20)</b>" in rendered_firing
+    assert "… и ещё 15 событий — подробности на дашборде." in rendered_firing
+
+    resolved_20 = [
+        build_alert_from_rule(rule, status="resolved", extra_labels={"symbol": f"PAIR{i:02d}USDT"})
+        for i in range(1, 21)
+    ]
+    rendered_resolved = render_go_template(
+        template_source, build_notification_payload(resolved=resolved_20)
+    )
+    validate_telegram_html(rendered_resolved)
+    assert len(rendered_resolved) <= 3800
+    assert "🟢 <b>Всё восстановилось (20)</b>" in rendered_resolved
+    assert "… и ещё 15 событий — подробности на дашборде." in rendered_resolved
+
+    rendered_mixed_40 = render_go_template(
+        template_source, build_notification_payload(firing=firing_20, resolved=resolved_20)
+    )
+    validate_telegram_html(rendered_mixed_40)
+    assert len(rendered_mixed_40) <= 3800
+
+
+def test_nodata_datasource_error_and_missing_series_never_claim_false_recovery() -> None:
+    template_source = get_primary_template_source(DEFAULT_TEMPLATES_PATH)
+    rules_by_uid = get_rules_by_uid(DEFAULT_RULES_PATH)
+
+    # 1. Firing DatasourceNoData (even when legacy rulename contains '>').
+    nodata_firing = build_notification_payload(
+        firing=[
+            {
+                "Status": "firing",
+                "Labels": {
+                    "alertname": "DatasourceNoData",
+                    "rulename": "Tokyo disk usage >75%",
+                    "severity": "critical",
+                },
+                "Annotations": {},
+                "DashboardURL": "https://grafana.neucast.local/d/hf-overview",
+            }
+        ]
+    )
+    rendered_nd_firing = render_go_template(template_source, nodata_firing)
+    validate_telegram_html(rendered_nd_firing)
+    assert "<b>Нет данных от мониторинга</b>" in rendered_nd_firing
+    assert "Tokyo disk usage &gt;75%" in rendered_nd_firing
+
+    # 2. Firing DatasourceError.
+    dserror_firing = build_notification_payload(
+        firing=[
+            {
+                "Status": "firing",
+                "Labels": {
+                    "alertname": "DatasourceError",
+                    "rulename": "Ingest dead — no Binance frames for 5 min",
+                    "severity": "critical",
+                },
+                "Annotations": {},
+                "DashboardURL": "",
+            }
+        ]
+    )
+    rendered_err_firing = render_go_template(template_source, dserror_firing)
+    validate_telegram_html(rendered_err_firing)
+    assert "<b>Ошибка мониторинга</b>" in rendered_err_firing
+
+    # 3. Resolved due to MissingSeries (e.g., v3-risk-kill-switch telemetry dropped).
+    kill_switch_missing = build_alert_from_rule(rules_by_uid["v3-risk-kill-switch"], status="resolved")
+    kill_switch_missing["Annotations"]["grafana_state_reason"] = "MissingSeries"
+    rendered_missing = render_go_template(
+        template_source, build_notification_payload(resolved=[kill_switch_missing])
+    )
+    validate_telegram_html(rendered_missing)
+    assert "Всё восстановилось" not in rendered_missing
+    assert "снова в норме" not in rendered_missing
+    assert "делать ничего не нужно" not in rendered_missing
+    assert "Статус не подтверждён" in rendered_missing
+    assert "Нет данных от мониторинга — проверь дашборд, статус не подтверждён." in rendered_missing
+
+    # 4. Resolved DatasourceNoData must also never claim full recovery.
+    nodata_resolved = build_notification_payload(
+        resolved=[
+            {
+                "Status": "resolved",
+                "Labels": {
+                    "alertname": "DatasourceNoData",
+                    "rulename": "Ingest dead — no Binance frames for 5 min",
+                    "severity": "critical",
+                },
+                "Annotations": {},
+                "DashboardURL": "",
+            }
+        ]
+    )
+    rendered_nd_resolved = render_go_template(template_source, nodata_resolved)
+    validate_telegram_html(rendered_nd_resolved)
+    assert "Всё восстановилось" not in rendered_nd_resolved
+    assert "Статус не подтверждён" in rendered_nd_resolved
+
+    # 5. Mixed firing + MissingSeries resolved must not label missing series as recovered.
+    mixed_missing = build_notification_payload(
+        firing=[build_alert_from_rule(rules_by_uid["v3-stream-stalled"])],
+        resolved=[kill_switch_missing],
+    )
+    rendered_mixed_missing = render_go_template(template_source, mixed_missing)
+    validate_telegram_html(rendered_mixed_missing)
+    assert "нет данных от мониторинга, статус не подтверждён." in rendered_mixed_missing
+
+
+def test_readme_documents_grafana_delete_rules_and_delete_templates_rollback() -> None:
+    readme = (DEFAULT_RULES_PATH.parent / "README.md").read_text(encoding="utf-8")
+    assert "deleteRules:" in readme
+    assert "deleteTemplates:" in readme
+    assert "name: neucast-telegram" in readme
+    for v3_uid in V3_RULE_EXPECTATIONS:
+        assert f"uid: {v3_uid}" in readme
 
 
 def test_validators_reject_broken_go_templates_and_invalid_telegram_html() -> None:
