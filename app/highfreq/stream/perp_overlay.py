@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import logging
 import math
 import threading
@@ -10,18 +11,67 @@ import urllib.parse
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
-import pandas as pd
+import numpy as np
 
 from app.highfreq import multi_horizon_arena as arena
-from app.highfreq.high_leverage_futures import _compute_trailing_atr_pct
-from app.highfreq.portable_perp_bundle import attach_funding_and_spot_to_perp_bars, build_perp_intraday_features
+from app.highfreq.portable_perp_bundle import (
+    _PERP_FEATURE_INDEX,
+    PERP_INTRADAY_FEATURES,
+    PortablePerpMLBundle,
+    _build_perp_bar_arrays_from_rows,
+    _build_perp_intraday_features_latest_arrays,
+    _PerpBarArrays,
+)
 from app.highfreq.stream.bundle_cache import MAJORS, BundleCache
+
+try:
+    import urllib3
+except Exception:  # pragma: no cover
+    urllib3 = None  # type: ignore[assignment]
 
 LOG = logging.getLogger(__name__)
 _KLINE_COLS = ["open_sec", "open", "high", "low", "close", "vol", "qvol", "n_trades", "taker_buy"]
 _CFG: dict[str, tuple[int, int, int]] = {"15m": (900, 120, 16), "1h": (3600, 168, 24)}  # (bar_sec, full_k, full_f)
 _INC_K_LIM, _INC_F_LIM = 4, 4
 _FUNDING_STEP_MS = 28_800_000
+_ARENA_DEFAULT_HTTP_GET_JSON = arena._default_http_get_json
+_HTTP_POOL_LOCK = threading.Lock()
+_HTTP_POOL: Any = None
+_HTTP_HEADERS = {"User-Agent": "NeuCast-MultiHorizonArena/5.1"}
+
+
+def _get_http_pool() -> Any:
+    global _HTTP_POOL
+    if _HTTP_POOL is not None:
+        return _HTTP_POOL
+    if urllib3 is None:
+        return None
+    with _HTTP_POOL_LOCK:
+        if _HTTP_POOL is None:
+            _HTTP_POOL = urllib3.PoolManager(num_pools=4, maxsize=16, block=False)
+        return _HTTP_POOL
+
+
+def _pooled_http_get_json(url: str, timeout: float = 4.0) -> Any:
+    pool = _get_http_pool()
+    if pool is None:
+        return _ARENA_DEFAULT_HTTP_GET_JSON(url, timeout=timeout)
+    for attempt in range(2):
+        try:
+            resp = pool.request("GET", url, headers=_HTTP_HEADERS, timeout=timeout, retries=False)
+            break
+        except urllib3.exceptions.ProtocolError:
+            if attempt == 1:
+                raise
+    if resp.status >= 400:
+        raise RuntimeError(f"HTTP {resp.status} for {url}")
+    return json.loads(resp.data.decode("utf-8"))
+
+
+def _default_getter(url: str) -> Any:
+    if arena._default_http_get_json is not _ARENA_DEFAULT_HTTP_GET_JSON:
+        return arena._default_http_get_json(url, timeout=4.0)
+    return _pooled_http_get_json(url, timeout=4.0)
 
 
 def _complete_ws_funding(rows: list[tuple[int, float]], cutoff_ms: int, count: int) -> bool:
@@ -291,7 +341,7 @@ async def _fetch_all_with_retry(
     http_get_json: Callable[[str], Any] | None, retries: int, delay_sec: float, hc: PerpHistoryCache | None,
 ) -> dict[str, tuple[list[list[float]], list[tuple[int, float]]]]:
     _, full_k, full_f = _CFG[interval]
-    getter = http_get_json or (lambda url: arena._default_http_get_json(url, timeout=4.0))
+    getter = http_get_json or _default_getter
     sem, out, pending, total = asyncio.Semaphore(8), {}, list(symbols), max(0, int(retries)) + 1
     if hc is not None:
         still_pending: list[str] = []
@@ -345,15 +395,93 @@ async def fetch_15m_perp_overlay(
     return await asyncio.to_thread(_evaluate_15m, bundles, bars_15m, raw, last_open_sec)
 
 
+def _valid_forward_arrays(arr: _PerpBarArrays, seconds: int, last: int) -> bool:
+    osec = arr.open_sec
+    if osec.size < 25 or int(osec[-1]) != last:
+        return False
+    if osec.size > 1 and not bool(np.all(np.diff(osec) == seconds)):
+        return False
+    op, hi, lo, cl = arr.open, arr.high, arr.low, arr.close
+    return bool(
+        np.isfinite(op).all()
+        and np.isfinite(hi).all()
+        and np.isfinite(lo).all()
+        and np.isfinite(cl).all()
+        and (op > 0.0).all()
+        and (hi > 0.0).all()
+        and (lo > 0.0).all()
+        and (cl > 0.0).all()
+        and (hi >= np.maximum(op, cl)).all()
+        and (lo <= np.minimum(op, cl)).all()
+    )
+
+
+def _slice_tail_arrays(arr: _PerpBarArrays, n_tail: int) -> _PerpBarArrays:
+    if arr.open_sec.size == n_tail:
+        return arr
+    return _PerpBarArrays(
+        open_sec=arr.open_sec[-n_tail:],
+        open=arr.open[-n_tail:],
+        high=arr.high[-n_tail:],
+        low=arr.low[-n_tail:],
+        close=arr.close[-n_tail:],
+        vol=arr.vol[-n_tail:],
+        qvol=arr.qvol[-n_tail:],
+        n_trades=arr.n_trades[-n_tail:],
+        taker_buy=arr.taker_buy[-n_tail:],
+        funding_obs=arr.funding_obs[-n_tail:] if arr.funding_obs is not None else None,
+        spot_close=arr.spot_close[-n_tail:] if arr.spot_close is not None else None,
+        unique_sorted=arr.unique_sorted,
+    )
+
+
+def _trailing_atr_pct_last(arr: _PerpBarArrays) -> float:
+    cl = arr.close
+    n = cl.size
+    if n == 0:
+        return 0.006
+    start = max(0, n - 14)
+    h_w = arr.high[start:n]
+    l_w = arr.low[start:n]
+    c_w = cl[start:n]
+    prev_c = np.empty_like(c_w)
+    prev_c[0] = cl[start - 1] if start > 0 else c_w[0]
+    if c_w.size > 1:
+        prev_c[1:] = c_w[:-1]
+    tr = np.maximum(h_w - l_w, np.maximum(np.abs(h_w - prev_c), np.abs(l_w - prev_c)))
+    valid = np.isfinite(tr) & np.isfinite(c_w) & (c_w > 0.0)
+    val = 0.006 if int(np.sum(valid)) < 3 else float(np.mean(tr[valid] / np.maximum(c_w[valid], 1e-9)))
+    return float(min(0.08, max(0.0015, val)))
+
+
+def _align_bundle_features(bundle: PortablePerpMLBundle, mat: np.ndarray) -> np.ndarray:
+    cols = bundle.spec["feature_columns"]
+    if cols == PERP_INTRADAY_FEATURES:
+        return mat
+    idx = [_PERP_FEATURE_INDEX[c] for c in cols]
+    return np.ascontiguousarray(mat[:, idx], dtype=np.float64)
+
+
 def _evaluate_15m(bundles, bars_15m, raw, last_open_sec):
-    perp_frames = {sym: attach_funding_and_spot_to_perp_bars(pd.DataFrame(raw[sym][0], columns=_KLINE_COLS), bar_seconds=900, funding_rows=raw[sym][1], spot_rows=[[int(b["bucket_sec"]), float(b["microprice_close"])] for b in bars_15m[sym]]) for sym in MAJORS}
-    if any(not arena._valid_forward_frame(perp_frames[sym], 900, last_open_sec) for sym in MAJORS):
+    arrays_by_sym = {
+        sym: _build_perp_bar_arrays_from_rows(
+            raw[sym][0],
+            bar_seconds=900,
+            funding_rows=raw[sym][1],
+            spot_rows=[(int(b["bucket_sec"]), float(b["microprice_close"])) for b in bars_15m[sym]],
+        )
+        for sym in MAJORS
+    }
+    if any(not _valid_forward_arrays(arrays_by_sym[sym], 900, last_open_sec) for sym in MAJORS):
         return None
+    feat_map = _build_perp_intraday_features_latest_arrays(arrays_by_sym, MAJORS, bar_seconds=900)
     overlay, atr_pct = {}, {}
     for sym in MAJORS:
         assert (p_bundle := bundles[sym]) is not None
-        p_up, exp_pct = p_bundle.predict_proba_and_expected_pct(build_perp_intraday_features(perp_frames, sym, bar_seconds=900).iloc[[-1]])
-        overlay[sym], atr_pct[sym] = (float(p_up[-1]), float(exp_pct[-1] * 100.0)), float(_compute_trailing_atr_pct(perp_frames[sym][perp_frames[sym].open_sec <= last_open_sec])[-1])
+        x_row = _align_bundle_features(p_bundle, feat_map[sym].reshape(1, -1))
+        p_up, exp_pct = p_bundle.predict_proba_and_expected_pct(x_row)
+        overlay[sym] = (float(p_up[-1]), float(exp_pct[-1] * 100.0))
+        atr_pct[sym] = _trailing_atr_pct_last(arrays_by_sym[sym])
     return {"overlay": overlay, "atr_pct": atr_pct}
 
 
@@ -372,13 +500,31 @@ async def fetch_1h_perp_signals(
 def _evaluate_1h(bundle, symbols, raw, close_sec, last_open_sec):
     if any(len(raw[sym][0]) < 80 for sym in symbols):
         return []
-    perp_frames = {sym: attach_funding_and_spot_to_perp_bars(pd.DataFrame(raw[sym][0], columns=_KLINE_COLS), bar_seconds=3600, funding_rows=raw[sym][1]) for sym in symbols}
-    secs = sorted(set.intersection(*(set(d["open_sec"].astype("int64").tolist()) for d in perp_frames.values())))
-    if len(secs) < 80 or secs[-1] != last_open_sec or any(not arena._valid_forward_frame(d, 3600, last_open_sec) for d in perp_frames.values()):
+    arrays_by_sym = {
+        sym: _build_perp_bar_arrays_from_rows(raw[sym][0], bar_seconds=3600, funding_rows=raw[sym][1])
+        for sym in symbols
+    }
+    if any(not _valid_forward_arrays(arr, 3600, last_open_sec) for arr in arrays_by_sym.values()):
         return []
-    aligned = {s: perp_frames[s][perp_frames[s]["open_sec"].isin(secs)].reset_index(drop=True) for s in sorted(perp_frames)}
-    signals: list[dict[str, Any]] = []
-    for sym in (s for s in aligned if s in MAJORS):
-        p_arr, e_arr = bundle.predict_proba_and_expected_pct(build_perp_intraday_features(aligned, sym, bar_seconds=3600).iloc[[-1]])
-        signals.append(dict(horizon="1h", symbol=sym, close_sec=int(close_sec), prob_up=float(p_arr[-1]), pred_bps=float(e_arr[-1]) * 100.0, weight=0.0, atr_pct=float(_compute_trailing_atr_pct(aligned[sym])[-1])))
-    return signals
+    min_len = min(arr.open_sec.size for arr in arrays_by_sym.values())
+    if min_len < 80:
+        return []
+    aligned = {s: _slice_tail_arrays(arrays_by_sym[s], min_len) for s in sorted(arrays_by_sym)}
+    target_syms = [s for s in aligned if s in MAJORS]
+    if not target_syms:
+        return []
+    feat_map = _build_perp_intraday_features_latest_arrays(aligned, target_syms, bar_seconds=3600)
+    x_batch = np.ascontiguousarray(np.vstack([feat_map[s] for s in target_syms]), dtype=np.float64)
+    p_arr, e_arr = bundle.predict_proba_and_expected_pct(_align_bundle_features(bundle, x_batch))
+    return [
+        dict(
+            horizon="1h",
+            symbol=sym,
+            close_sec=int(close_sec),
+            prob_up=float(p_arr[i]),
+            pred_bps=float(e_arr[i]) * 100.0,
+            weight=0.0,
+            atr_pct=_trailing_atr_pct_last(aligned[sym]),
+        )
+        for i, sym in enumerate(target_syms)
+    ]
