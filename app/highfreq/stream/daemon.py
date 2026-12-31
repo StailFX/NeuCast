@@ -125,7 +125,8 @@ class StreamingDaemon:
         self.oi_refresh_sec, self.sim_variant = oi_refresh_sec, sim_variant
         self.dsn, self.root, self.prom_out, self.binary = dsn, Path(root), prom_out, binary
         self.native_ws, self.sim_execution, self.compact_bars = native_ws, sim_execution, compact_bars
-        self.rust_models, self.fast_feeds, self.fast_spot = rust_models, fast_feeds, fast_spot
+        self.rust_models = rust_models and hft_profile != "retail"
+        self.fast_feeds, self.fast_spot = fast_feeds, fast_spot
         self.book_ticker_standalone = book_ticker_standalone
         self.auto_watermark_ms, self.perp_ws_klines, self.risk_guard = auto_watermark_ms, perp_ws_klines, risk_guard
         self.bridge: StreamBridge | None = None
@@ -273,6 +274,12 @@ class StreamingDaemon:
                 LOG.warning("Risk guard rejected SIM target %s/%s: %s", sym, hz, decision.reason)
         return approved, approved_units
 
+    def _load_models_command(self) -> dict[str, Any]:
+        cmd: dict[str, Any] = {"op": "load_models", "root": str(self.cache.hft_weights_root)}
+        if self.hft_profile == "fund_mm":
+            cmd["require_gate_passed"] = True
+        return cmd
+
     async def _maybe_reload_rust_models(self) -> None:
         if not self.rust_models or self.bridge is None or self._models_reload_inflight or self.stop.is_set():
             return
@@ -285,7 +292,7 @@ class StreamingDaemon:
             staged = await asyncio.to_thread(self.cache.stage_hft_bundles)
             if not self.stop.is_set() and self.bridge is not None:
                 self._staged_hft_bundles = staged
-                await self.bridge.send({"op": "load_models", "root": str(self.cache.hft_weights_root)})
+                await self.bridge.send(self._load_models_command())
             else:
                 self._models_reload_inflight = False
                 self._staged_hft_bundles = None
@@ -372,7 +379,7 @@ class StreamingDaemon:
             assert self.bridge is not None
             await self.bridge.send(target)
 
-    async def _on_bar(self, event: dict[str, Any]) -> None:
+    async def _on_bar(self, event: dict[str, Any], *, reload_pending: bool = False) -> None:
         try:
             assert self.db is not None and self.state is not None
             started = time.perf_counter_ns()
@@ -395,6 +402,13 @@ class StreamingDaemon:
                     overlay = await fetch_15m_perp_overlay(self.cache, event.get("bars", {}), close)
             # Refresh can replace the radar while this bar waits for the state lock.
             oi_radar = list(self.oi_radar)
+            # The cache rechecks gated pointers on every bar. Do not mix its
+            # new bundle with scores from a previous or rejected registry.
+            if self.hft_profile == "fund_mm" and "predictions" in event and (
+                reload_pending or self._models_reload_inflight or not self._hft_sig
+                or self.cache.hft_active_signature() != self._hft_sig
+            ):
+                event = {k: v for k, v in event.items() if k not in ("predictions", "model_ns")}
             evaluate_start = time.perf_counter_ns()
             rows = self.cache.evaluate_hft_bar_close(event, self.state["hft"], oi_radar, perp_15m_data=overlay)
             elapsed = time.perf_counter_ns() - evaluate_start
@@ -495,7 +509,8 @@ class StreamingDaemon:
         task.add_done_callback(self._bar_tasks.discard)
 
     def _schedule_bar(self, event: dict[str, Any]) -> None:
-        self._track_bar(asyncio.create_task(self._on_bar(event)))
+        # A models_ready message can arrive before this task starts.
+        self._track_bar(asyncio.create_task(self._on_bar(event, reload_pending=self._models_reload_inflight)))
 
     async def _on_message(self, message: dict[str, Any]) -> None:
         mtype = message.get("type")
@@ -595,13 +610,13 @@ class StreamingDaemon:
             self.compact_bars = False
         if self.compact_bars:
             commands.append(({"op": "compact_bars"}, "compact_ready"))
-        if self.rust_models and not self.cache.supports_native_scoring():
-            LOG.info("Using Python scoring for gated or non-isotonic HFT bundles")
+        if self.rust_models and self.hft_profile == "legacy" and not self.cache.supports_native_scoring():
+            LOG.info("Skipping native HFT scoring for %s", self.hft_profile)
             self.rust_models = False
         if self.rust_models:
             await asyncio.to_thread(self.cache.ensure_trees_json)
             self._hft_sig = self.cache.hft_active_signature()
-            commands.append(({"op": "load_models", "root": str(self.cache.hft_weights_root)}, "models_ready"))
+            commands.append((self._load_models_command(), "models_ready"))
         if self.sim_execution:
             commands.append(({"op": "start_execution"}, "sim_ready"))
         if self.fast_feeds:

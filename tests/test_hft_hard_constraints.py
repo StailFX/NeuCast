@@ -138,11 +138,23 @@ def fund(monkeypatch):
     cache = BundleCache(hft_profile="fund_mm")
     def bundle(sym, bm, **kw):
         assert bm == 1
-        return SimpleNamespace(spec={}, feature_columns=_WIRE_COLUMNS[sym],
+        mode = {BTC: "platt", ETH: "temperature", BNB: "isotonic"}[sym]
+        return SimpleNamespace(spec={"calibration_type": mode}, feature_columns=_WIRE_COLUMNS[sym],
                                predict_proba_up_array=lambda values: [.7],
                                predict_expected_return_bps=lambda p: ([16.],))
     monkeypatch.setattr(cache, "get_hft_bundle", bundle)
     return cache
+
+
+def test_fund_native_calibration_bounds(fund):
+    event = _event()
+    event["predictions"][BTC]["prob_up"] = 1e-4
+    event["predictions"][ETH]["prob_up"] = 1 - 1e-4
+    assert [r["prob_up"] for r in fund.evaluate_hft_bar_close(event, {})] == [1e-4, 1 - 1e-4, .6]
+    for symbol, bad in [(BTC, 0.), (ETH, 1.), (BNB, .001)]:
+        event = _event()
+        event["predictions"][symbol]["prob_up"] = bad
+        assert fund.evaluate_hft_bar_close(event, {}) == []
 
 
 def test_fund_thresholds_oi_and_toxicity(fund):
@@ -329,12 +341,56 @@ def test_preload_only_enabled_layers(monkeypatch):
         assert [c.args for c in get.call_args_list] == [(s, bm) for s in MAJORS for bm in minutes]
 
 
-def test_strict_profiles_avoid_ungated_native_registry(tmp_path):
-    d = daemon.StreamingDaemon("unused", hft_profile="fund_mm", rust_models=True, hft_weights_root=tmp_path)
+@pytest.mark.parametrize("profile", ["legacy", "fund_mm", "retail"])
+def test_native_registry_gate_at_start_and_reload(tmp_path, profile):
+    d = daemon.StreamingDaemon("unused", hft_profile=profile, rust_models=True, hft_weights_root=tmp_path)
     bridge = AsyncMock()
-    bridge.recv.side_effect = [{"type": "ready"}]
+    bridge.recv.side_effect = [{"type": "ready"}, {"type": "models_ready", "loaded": 3}]
     asyncio.run(d._start_native(bridge))
-    bridge.send.assert_not_awaited()
+    d.bridge = bridge
+    d.cache.hft_active_signature = Mock(return_value=(("BTCUSDT_1m", 1, "v2"),))
+    if profile == "retail":
+        asyncio.run(d._maybe_reload_rust_models())
+        bridge.send.assert_not_awaited()
+        return
+    command = {"op": "load_models", "root": str(tmp_path)}
+    if profile == "fund_mm":
+        command["require_gate_passed"] = True
+    bridge.send.assert_awaited_once_with(command)
+    bridge.send.reset_mock()
+    asyncio.run(d._maybe_reload_rust_models())
+    bridge.send.assert_awaited_once_with(command)
+
+
+def test_fund_uses_python_until_new_registry_is_acknowledged(tmp_path):
+    d = daemon.StreamingDaemon("unused", hft_profile="fund_mm", rust_models=True, hft_weights_root=tmp_path)
+    d.db, d.state = Mock(), {"hft": {}}
+    d.cache.evaluate_hft_bar_close = Mock(return_value=[])
+    d._hft_sig = (("BTCUSDT_1m", 1, "v1"),)
+    current = (("BTCUSDT_1m", 2, "v2"),)
+    d.cache.hft_active_signature = Mock(return_value=current)
+
+    def received_native_scores():
+        asyncio.run(d._on_bar(_event()))
+        event = d.cache.evaluate_hft_bar_close.call_args.args[0]
+        assert ("predictions" in event) == ("model_ns" in event)
+        return "predictions" in event
+
+    assert not received_native_scores()
+    d._pending_hft_sig = current
+    d._models_reload_inflight = True
+    assert not received_native_scores()
+    asyncio.run(d._on_message({"type": "models_error", "error": "invalid bundle"}))
+    assert not received_native_scores()
+    async def acknowledge_after_bar():
+        d._models_reload_inflight = True
+        d._schedule_bar(_event())
+        await d._on_message({"type": "models_ready", "loaded": 3})
+        await asyncio.gather(*d._bar_tasks)
+
+    asyncio.run(acknowledge_after_bar())
+    assert "predictions" not in d.cache.evaluate_hft_bar_close.call_args.args[0]
+    assert received_native_scores()
 
 
 def test_explicit_legacy_and_default_match():

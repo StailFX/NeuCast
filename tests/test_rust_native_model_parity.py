@@ -54,6 +54,12 @@ def trained(tmp_path_factory):
             isotonic_y=[0.0, 1.0] if minutes == 5 else [0.0, 0.2, 0.25, 0.75, 1.0],
             mean_abs_move_bps=14.75, conformal_q05_bps=-8, conformal_q95_bps=8,
         )
+        if symbol != "BTCUSDT":
+            del spec["isotonic_x"], spec["isotonic_y"]
+            if symbol == "BNBUSDT":
+                spec.update(calibration_type="platt", platt_a=1.75, platt_b=-.37)
+            else:
+                spec.update(calibration_type="temperature", temp_T=.65)
         if minutes == 15:
             # An exact duplicate-knot hit must choose the rightmost match.
             spec.update(blend_w_cb=0.0, logreg_coef=[0.0] * 40, logreg_intercept=0.0,
@@ -66,7 +72,8 @@ def trained(tmp_path_factory):
                      bundle_json_sha256=_digest(directory / "bundle.json"), trees_json_sha256=sha)
         (directory / "manifest.json").write_text(json.dumps({"files": files}))
         (directory.parent / ".active.json").write_text(json.dumps(dict(
-            bundle_relpath=f"{slot}/v1", manifest_sha256=_digest(directory / "manifest.json"))))
+            bundle_relpath=f"{slot}/v1", manifest_sha256=_digest(directory / "manifest.json"),
+            gate_passed=minutes == 1)))
     return root, order
 
 
@@ -90,7 +97,12 @@ def test_native_probability_and_bps(trained):
     bps = bundle.predict_expected_return_bps(p)[0]
     cb = bundle.cb_model.predict_proba(np.where(np.isfinite(x), x, 0))[:, 1]
     assert np.all((0.01 < cb) & (cb < 0.99))
-    np.savetxt(root / "vectors.txt", np.column_stack((x[:, np.argsort(order)], p, bps, cb)))
+    expected = [p, bps, cb]
+    for symbol in ("BNBUSDT", "ETHUSDT"):
+        calibrated = PortableHFTBundle.load(root / f"{symbol}_1m/v1")
+        prob = calibrated.predict_proba_up_array(x)
+        expected.extend([prob, calibrated.predict_expected_return_bps(prob)[0]])
+    np.savetxt(root / "vectors.txt", np.column_stack([x[:, np.argsort(order)], *expected]))
     output = subprocess.check_output(
         ["cargo", "test", "--locked", "--release", "--test", "model", "--",
          "--ignored", "--exact", "python_vectors", "--nocapture"],
@@ -146,7 +158,8 @@ def test_load_reload_and_stream_predictions(trained, tmp_path):
         if sec == 65 * 60:
             lines.append(json.dumps(dict(load, root=str(partial))))
         if sec == 70 * 60:
-            lines.extend([json.dumps(load), json.dumps(dict(load, root=str(bad))), corrupt_load])
+            lines.extend([json.dumps(load), json.dumps(dict(load, require_gate_passed=True)),
+                          json.dumps(dict(load, root=str(bad))), corrupt_load])
         for sym in SYMBOLS:
             msg = {"s": sym, "bids": [[99, 1 + sec % 5]], "asks": [[101, 2]]}
             lines.append(json.dumps(dict(op="ws", venue="spot", recv_ms=sec * 1000, msg=msg)))
@@ -155,12 +168,12 @@ def test_load_reload_and_stream_predictions(trained, tmp_path):
                           capture_output=True, text=True, check=True)
     events = [json.loads(line) for line in proc.stdout.splitlines()]
     acks = [e for e in events if e["type"].startswith("models_")]
-    assert len(acks) == 5
-    for ack in (acks[0], acks[4]):
+    assert len(acks) == 6
+    for ack in (acks[0], acks[5]):
         assert ack["type"] == "models_error", ack
         assert "SHA-256" in ack["error"] and str(last / "model.cbm") in ack["error"]
-    assert acks[1:3] == [{"type": "models_ready", "loaded": n} for n in (1, 5)]
-    assert acks[3]["type"] == "models_error" and "duplicate column" in acks[3]["error"]
+    assert acks[1:4] == [{"type": "models_ready", "loaded": n} for n in (1, 5, 3)]
+    assert acks[4]["type"] == "models_error" and "duplicate column" in acks[4]["error"]
     early = [e for e in events[:events.index(acks[2])] if e["type"] == "bar_closed"]
     assert early and all("predictions" not in e and "model_ns" not in e for e in early)
     bars = [e for e in events[events.index(acks[2]):] if e["type"] == "bar_closed"]

@@ -58,7 +58,7 @@ def _valid_rust_predictions(event: dict[str, Any]) -> dict[str, tuple[float, flo
             type(prob) not in (int, float)
             or type(pred_bps) not in (int, float)
             or not (math.isfinite(prob) and math.isfinite(pred_bps))
-            or not (0.01 <= float(prob) <= 0.99)
+            or not (1e-4 <= float(prob) <= 1 - 1e-4)
         ):
             return None
         out[sym] = (float(prob), float(pred_bps))
@@ -193,8 +193,7 @@ class BundleCache:
         return {"hft": n_hft, "perp": n_perp}
 
     def supports_native_scoring(self) -> bool:
-        # The native registry loads every pointer without inspecting gate_passed
-        # and requires isotonic knots. Keep native features but score in Python.
+        # Preserve the legacy isotonic-only policy for ungated native loading.
         return not self.require_gate_passed and all(
             bundle.spec.get("calibration_type", "isotonic") == "isotonic"
             for _, _, bundle in self._hft_cache.values()
@@ -329,6 +328,9 @@ class BundleCache:
         bundles = {} if retail else {sym: self.get_hft_bundle(sym, bm, prefer_cached=(rust_preds is not None)) for sym in MAJORS}
         if any(bundle is None for bundle in bundles.values()):
             return []
+        if rust_preds is not None and any(not 0.01 <= rust_preds[sym][0] <= 0.99 for sym, bundle in bundles.items()
+                                          if not fund or bundle.spec.get("calibration_type", "isotonic") == "isotonic"):
+            return []
         oi_map = {str(r["symbol"]): r.get("squeeze_status") for r in (oi_radar or [])
                   if "symbol" in r and "ts_sec" in r and 0 <= close_sec - float(r["ts_sec"]) <= 1800}
         signals: list[dict[str, Any]] = []
@@ -351,7 +353,7 @@ class BundleCache:
                 enter, exit_thr = 0.58, 0.52
             else:
                 assert bundle is not None
-                if rust_preds is not None and bundle.spec.get("calibration_type", "isotonic") == "isotonic":
+                if rust_preds is not None and (fund or bundle.spec.get("calibration_type", "isotonic") == "isotonic"):
                     prob, exp_bps = rust_preds[sym]
                 else:
                     if live:

@@ -38,7 +38,16 @@ impl StreamEngine {
                 let Some(root) = obj.get("root").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
                     return vec![OutputEvent::ModelsError { error: "missing model root".into() }];
                 };
-                match ModelRegistry::load(root.as_ref()) {
+                let require_gate_passed = match obj.get("require_gate_passed") {
+                    None => false,
+                    Some(Value::Bool(value)) => *value,
+                    _ => {
+                        return vec![OutputEvent::ModelsError {
+                            error: "require_gate_passed must be boolean".into(),
+                        }]
+                    }
+                };
+                match ModelRegistry::load_with_options(root.as_ref(), require_gate_passed) {
                     Ok(models) => {
                         let loaded = models.count();
                         self.bars.models = models;

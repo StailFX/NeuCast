@@ -1,23 +1,61 @@
 //! SIM-only binary CatBoost + standardized logistic regression and calibration.
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::Result;
-use std::path::{Component, Path};
+use std::io::{ErrorKind, Result};
+use std::path::{Component, Path, PathBuf};
 
-use crate::types::{invalid_model, Bias, BundleSpec, CatBoost, Manifest, Pointer, Prediction, Symbol};
+use serde::Deserialize;
+use serde_json::Value;
+
+use crate::types::{decode_object, invalid_model, Bias, BundleSpec, CatBoost, Manifest, Pointer, Prediction, Symbol};
+
+#[derive(Debug)]
+enum Calibration {
+    Isotonic,
+    Platt { a: f64, b: f64 },
+    Temperature(f64),
+}
+
+impl Calibration {
+    fn new(s: &BundleSpec) -> Result<Self> {
+        let finite =
+            |value: Option<f64>, field| value.filter(|v| v.is_finite()).ok_or_else(|| invalid_model(field));
+        match s.calibration_type.as_deref().unwrap_or("isotonic") {
+            "isotonic" => {
+                let (x, y) = (&s.isotonic_x, &s.isotonic_y);
+                if x.len() < 2
+                    || x.len() != y.len()
+                    || !x.iter().chain(y).all(|v| v.is_finite())
+                    || x.windows(2).any(|pair| pair[0] > pair[1])
+                {
+                    return Err(invalid_model("invalid isotonic knots"));
+                }
+                Ok(Self::Isotonic)
+            }
+            "platt" => Ok(Self::Platt {
+                a: finite(s.platt_a, "invalid platt_a")?,
+                b: finite(s.platt_b, "invalid platt_b")?,
+            }),
+            "temperature" => Ok(Self::Temperature(finite(s.temp_t.filter(|&t| t > 0.0), "invalid temp_T")?)),
+            _ => Err(invalid_model("unknown calibration_type")),
+        }
+    }
+}
 
 #[derive(Debug)]
 struct Model {
     spec: BundleSpec,
     cb: CatBoost,
     order: [usize; 40],
+    calibration: Calibration,
 }
 
 impl Model {
     fn new(symbol: Symbol, minutes: i64, spec: BundleSpec, cb: CatBoost) -> Result<Self> {
         let order = spec.wire_order(symbol, minutes)?;
+        let calibration = Calibration::new(&spec)?;
         cb.validate()?;
-        Ok(Self { spec, cb, order })
+        Ok(Self { spec, cb, order, calibration })
     }
 
     fn score(&self, row: &[f64; 40]) -> Prediction {
@@ -42,7 +80,16 @@ impl Model {
         let sigmoid = |v: f64| 1.0 / (1.0 + (-v).exp());
         let lr = sigmoid((dot + s.logreg_intercept).clamp(-30.0, 30.0));
         let raw = s.blend_w_cb * sigmoid(scale * sum + bias) + (1.0 - s.blend_w_cb) * lr;
-        let prob_up = interp(raw, &s.isotonic_x, &s.isotonic_y).clamp(0.01, 0.99);
+        let logit = || {
+            let p = raw.clamp(1e-4, 1.0 - 1e-4);
+            (p / (1.0 - p)).ln()
+        };
+        let calibrated = |z: f64| sigmoid(z.clamp(-30.0, 30.0)).clamp(1e-4, 1.0 - 1e-4);
+        let prob_up = match self.calibration {
+            Calibration::Isotonic => interp(raw, &s.isotonic_x, &s.isotonic_y).clamp(0.01, 0.99),
+            Calibration::Platt { a, b } => calibrated(a * logit() + b),
+            Calibration::Temperature(t) => calibrated(logit() / t),
+        };
         Prediction { prob_up, pred_bps: (2.0 * prob_up - 1.0) * s.mean_abs_move_bps }
     }
 }
@@ -81,11 +128,80 @@ fn checked(path: &Path, digest: Option<&String>) -> Result<Vec<u8>> {
     Ok(data)
 }
 
+fn bundle_dir(root: &Path, slot: &str, raw: &str) -> Option<PathBuf> {
+    let rel = Path::new(raw);
+    if raw.trim().is_empty() || rel.components().any(|c| !matches!(c, Component::Normal(_))) {
+        return None;
+    }
+    Some(if rel.starts_with(slot) { root.join(rel) } else { root.join(slot).join(rel) })
+}
+
+#[derive(Default, Deserialize)]
+struct BundleIndex {
+    bundles: Vec<Value>,
+}
+
+impl BundleIndex {
+    fn read(root: &Path) -> Result<Self> {
+        let data = match fs::read(root.join("bundles_index.json")) {
+            Ok(data) => data,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) => return Err(e),
+        };
+        let index: Self = decode_object(&data)?;
+        if index.bundles.iter().any(|e| e["slot"].as_str().unwrap_or("").trim().is_empty()) {
+            return Err(invalid_model("invalid bundles_index.json slot"));
+        }
+        Ok(index)
+    }
+
+    fn approves(&self, root: &Path, slot: &str, ptr: &Pointer, dir: &Path) -> bool {
+        if ptr.slot.as_deref().is_some_and(|s| s != slot) || ptr.gate_passed == Some(false) {
+            return false;
+        }
+        let mut matches = self.bundles.iter().filter(|e| e["slot"] == slot);
+        let Some(entry) = matches.next() else {
+            return ptr.gate_passed == Some(true);
+        };
+        if matches.next().is_some() || entry["gate_passed"] != true {
+            return false;
+        }
+        // As in bundle_cache._index_passed, at least one shared identity must
+        // match, and no other shared field may contradict it.
+        let mut identified = false;
+        for (key, expected) in [
+            ("active_version", ptr.active_version.as_deref()),
+            ("manifest_sha256", ptr.manifest_sha256.as_deref()),
+        ] {
+            if let Some(value) = entry.get(key) {
+                let Some(actual) = value.as_str().filter(|s| !s.trim().is_empty()) else {
+                    return false;
+                };
+                if let Some(expected) = expected {
+                    if actual != expected {
+                        return false;
+                    }
+                    identified = true;
+                }
+            }
+        }
+        if let Some(rel) = entry.get("bundle_relpath") {
+            return rel.as_str().and_then(|s| bundle_dir(root, slot, s)).as_deref() == Some(dir);
+        }
+        identified
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct ModelRegistry(BTreeMap<(i64, usize), Model>);
 
 impl ModelRegistry {
     pub fn load(root: &Path) -> Result<Self> {
+        Self::load_with_options(root, false)
+    }
+
+    pub fn load_with_options(root: &Path, require_gate_passed: bool) -> Result<Self> {
+        let index = require_gate_passed.then(|| BundleIndex::read(root)).transpose()?;
         let mut models = Self::default();
         for minutes in [1, 5, 15] {
             for symbol in Symbol::ALL {
@@ -98,12 +214,22 @@ impl ModelRegistry {
                         continue;
                     }
                 }
-                let ptr: Pointer = serde_json::from_slice(&fs::read(path)?)?;
-                let rel = Path::new(&ptr.bundle_relpath);
-                if rel.components().any(|c| !matches!(c, Component::Normal(_))) {
+                let Some(ptr) = Pointer::parse(&fs::read(path)?, require_gate_passed)? else {
+                    continue;
+                };
+                let Some(dir) = bundle_dir(root, &slot, &ptr.bundle_relpath) else {
+                    if require_gate_passed {
+                        continue;
+                    }
                     return Err(invalid_model("invalid bundle_relpath"));
+                };
+                if let Some(index) = &index {
+                    if !index.approves(root, &slot, &ptr, &dir)
+                        || !dir.canonicalize()?.starts_with(root.canonicalize()?)
+                    {
+                        continue;
+                    }
                 }
-                let dir = if rel.starts_with(&slot) { root } else { &base }.join(rel);
                 let manifest: Manifest =
                     serde_json::from_slice(&checked(&dir.join("manifest.json"), ptr.manifest_sha256.as_ref())?)?;
                 let cbm_digest = manifest
@@ -118,7 +244,7 @@ impl ModelRegistry {
                 let spec = checked(&dir.join("bundle.json"), Some(digest))?;
                 let trees = checked(&dir.join("trees.json"), manifest.files.get("trees_json_sha256"))?;
                 let model =
-                    Model::new(symbol, minutes, serde_json::from_slice(&spec)?, serde_json::from_slice(&trees)?)?;
+                    Model::new(symbol, minutes, decode_object(&spec)?, serde_json::from_slice(&trees)?)?;
                 models.0.insert((minutes, symbol.index()), model);
             }
         }

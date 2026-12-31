@@ -136,10 +136,58 @@ pub struct SymbolToxicity {
     pub bnbusdt: bool,
 }
 
+// Derived struct deserializers also accept positional arrays. Bundle metadata
+// must use named fields, especially when an absent gate has fallback semantics.
+pub(crate) fn decode_object<'a, T: Deserialize<'a>>(data: &'a [u8]) -> std::io::Result<T> {
+    if data.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
+        return Err(invalid_model("expected JSON object"));
+    }
+    Ok(serde_json::from_slice(data)?)
+}
+
+// An omitted approval can be supplied by the index. Explicit null is invalid.
+fn present<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(deserializer).map(Some)
+}
+
 #[derive(Deserialize)]
 pub(crate) struct Pointer {
     pub bundle_relpath: String,
+    #[serde(default, deserialize_with = "present")]
     pub manifest_sha256: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    pub gate_passed: Option<bool>,
+    #[serde(default, deserialize_with = "present")]
+    pub slot: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    pub active_version: Option<String>,
+}
+
+impl Pointer {
+    pub fn parse(data: &[u8], strict: bool) -> std::io::Result<Option<Self>> {
+        if strict {
+            // Malformed approval metadata disqualifies this slot only.
+            return Ok(decode_object(data).ok());
+        }
+        // Legacy loading only interpreted these two fields.
+        #[derive(Deserialize)]
+        struct Legacy {
+            bundle_relpath: String,
+            manifest_sha256: Option<String>,
+        }
+        let legacy: Legacy = serde_json::from_slice(data)?;
+        Ok(Some(Self {
+            bundle_relpath: legacy.bundle_relpath,
+            manifest_sha256: legacy.manifest_sha256,
+            slot: None,
+            active_version: None,
+            gate_passed: None,
+        }))
+    }
 }
 
 #[derive(Deserialize)]
@@ -176,7 +224,15 @@ pub(crate) struct BundleSpec {
     pub logreg_coef: Vec<f64>,
     pub logreg_intercept: f64,
     pub blend_w_cb: f64,
+    #[serde(default, deserialize_with = "present")]
+    pub calibration_type: Option<String>,
+    pub platt_a: Option<f64>,
+    pub platt_b: Option<f64>,
+    #[serde(rename = "temp_T")]
+    pub temp_t: Option<f64>,
+    #[serde(default)]
     pub isotonic_x: Vec<f64>,
+    #[serde(default)]
     pub isotonic_y: Vec<f64>,
     pub mean_abs_move_bps: f64,
 }
@@ -191,9 +247,6 @@ impl BundleSpec {
             || self.scaler_std.len() != 40
             || self.logreg_coef.len() != 40
             || !(0.0..=1.0).contains(&self.blend_w_cb)
-            || self.isotonic_x.is_empty()
-            || self.isotonic_x.len() != self.isotonic_y.len()
-            || self.isotonic_x.windows(2).any(|p| p[0] > p[1])
         {
             return Err(invalid_model("invalid portable bundle"));
         }
