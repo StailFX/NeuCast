@@ -225,3 +225,92 @@ fn validate_lagging_diff_against_its_own_spread() {
     assert_eq!(snap.bids[0], (103., 5.));
     assert_eq!(snap.asks, [(105., 6.)]);
 }
+
+#[test]
+fn usdm_preseed_covers_throttle_plus_rest_but_remains_bounded() {
+    let mut book = LocalBook::default();
+    for id in 10..=249 {
+        assert_eq!(
+            book.apply_diff(Usdm, id, id, Some(id - 1), vec![(99., id as f64)], vec![]),
+            Unsynced
+        );
+    }
+    assert!(book.seed_snapshot(10, vec![(99., 1.)], vec![(101., 1.)]));
+    assert_eq!(book.top_snapshot(10, 1).unwrap().bids[0], (99., 249.));
+
+    let mut overflow = LocalBook::default();
+    for id in 10..=266 {
+        overflow.apply_diff(Usdm, id, id, Some(id - 1), vec![], vec![]);
+    }
+    assert!(!overflow.seed_snapshot(10, vec![(99., 1.)], vec![(101., 1.)]));
+    assert!(overflow.top_snapshot(10, 1).is_none());
+}
+
+#[test]
+fn usdm_snapshot_endpoint_proves_bridge_without_reapplying_stale_levels() {
+    for buffered in [true, false] {
+        let mut book = LocalBook::default();
+        let endpoint =
+            |book: &mut LocalBook| book.apply_diff(Usdm, 8, 10, Some(7), vec![(99., 7.)], vec![]);
+        if buffered {
+            assert_eq!(endpoint(&mut book), Unsynced);
+        }
+        assert!(book.seed_snapshot(10, vec![(99., 1.)], vec![(101., 1.)]));
+        if !buffered {
+            assert_eq!(endpoint(&mut book), Stale);
+        }
+        assert_eq!(
+            book.apply_diff(Usdm, 45, 50, Some(10), vec![], vec![]),
+            Applied
+        );
+        assert_eq!(book.top_snapshot(10, 1).unwrap().bids[0], (99., 1.));
+        assert_eq!(
+            book.apply_diff(Usdm, 51, 52, Some(49), vec![], vec![]),
+            GapReset
+        );
+    }
+}
+
+#[test]
+fn usdm_failed_seed_keeps_history_for_a_newer_snapshot() {
+    let mut book = LocalBook::default();
+    book.apply_diff(Usdm, 11, 14, Some(9), vec![(100., 2.)], vec![]);
+    book.apply_diff(Usdm, 20, 22, Some(14), vec![], vec![(101., 5.)]);
+    assert!(!book.seed_snapshot(10, vec![(99., 1.)], vec![(101., 1.)]));
+    assert!(book.top_snapshot(10, 1).is_none());
+    assert!(book.seed_snapshot(13, vec![(99., 1.)], vec![(101., 1.)]));
+    let snap = book.top_snapshot(10, 1).unwrap();
+    assert_eq!(snap.bids[0], (100., 2.));
+    assert_eq!(snap.asks[0], (101., 5.));
+}
+
+#[test]
+fn usdm_ahead_snapshot_still_requires_a_real_bridge() {
+    let mut book = LocalBook::default();
+    book.apply_diff(Usdm, 7, 9, Some(6), vec![], vec![]);
+    assert!(book.seed_snapshot(10, vec![(99., 1.)], vec![(101., 1.)]));
+    assert_eq!(
+        book.apply_diff(Usdm, 11, 15, Some(10), vec![], vec![]),
+        GapReset
+    );
+}
+
+#[test]
+fn usdm_live_gap_can_bridge_a_new_snapshot_without_duplicate_resets() {
+    let mut book = LocalBook::default();
+    let seed = |book: &mut LocalBook, id| book.seed_snapshot(id, vec![(99., 1.)], vec![(101., 1.)]);
+    assert!(seed(&mut book, 10));
+    assert_eq!(
+        book.apply_diff(Usdm, 20, 25, Some(18), vec![(100., 2.)], vec![]),
+        GapReset
+    );
+    assert!(!seed(&mut book, 19));
+    assert!(book.top_snapshot(10, 1).is_none());
+    assert_eq!(book.gap_resets, 1);
+    assert!(seed(&mut book, 21));
+    assert_eq!(book.top_snapshot(10, 1).unwrap().bids[0], (100., 2.));
+    assert_eq!(
+        book.apply_diff(Usdm, 26, 27, None, vec![], vec![]),
+        GapReset
+    );
+}

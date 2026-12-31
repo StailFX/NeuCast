@@ -8,8 +8,9 @@ import math
 import os
 import sqlite3
 import time
+import urllib.parse
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 from app.highfreq import forward_runner, multi_horizon_arena as arena
 from app.highfreq.futures_runner import fetch_rest_mark_prices
@@ -18,8 +19,13 @@ from app.highfreq.stream.bridge import StreamBridge
 from app.highfreq.stream.bundle_cache import MAJORS, BundleCache
 from app.highfreq.stream.execution import ExecutionJournal
 from app.highfreq.stream.metrics import format_stream_metrics, write_prom_atomic
-from app.highfreq.stream.perp_overlay import PerpHistoryCache, fetch_1h_perp_signals, fetch_15m_perp_overlay
-from app.highfreq.stream.perp_ws_klines import consume_usdm_kline_feed
+from app.highfreq.stream.perp_overlay import (
+    _FUNDING_STEP_MS,
+    PerpHistoryCache,
+    fetch_1h_perp_signals,
+    fetch_15m_perp_overlay,
+)
+from app.highfreq.stream.perp_ws_klines import consume_usdm_kline_feed, record_settled_funding
 from app.highfreq.stream.risk_guard import PreTradeRiskGuard, RiskLimits
 from app.highfreq.stream.seed import fetch_oi_radar, seed_bridge
 from app.highfreq.stream.store import (
@@ -33,6 +39,34 @@ from app.highfreq.stream.store import (
 from app.highfreq.stream.ws_feeds import run_feeds
 
 LOG = logging.getLogger(__name__)
+
+
+class _RiskQuote(NamedTuple):
+    microprice: float
+    spread_bps: float
+    ts_sec: int
+    recv_ms: int
+    funding_rate: float | None
+    next_funding_ms: int | None
+
+
+def _finite_number(value: Any) -> bool:
+    return type(value) in (float, int) and math.isfinite(value)
+
+
+def _raw_quote(message: dict[str, Any], recv_ms: int) -> _RiskQuote | None:
+    ts, mid, spread = message.get("ts_sec"), message.get("microprice"), message.get("spread_bps")
+    rate, due = message.get("funding_rate"), message.get("next_funding_ms")
+    if (
+        message.get("symbol") not in MAJORS
+        or type(ts) is not int or not 0 < ts <= recv_ms // 1000 + 5
+        or not _finite_number(mid) or mid <= 0
+        or not _finite_number(spread) or not 0 < spread < 10_000
+        or (rate is not None and not _finite_number(rate))
+        or (due is not None and (type(due) is not int or due < 0))
+    ):
+        return None
+    return _RiskQuote(mid, spread, ts, recv_ms, rate, due)
 
 
 def _parse_auto_watermark_ms(raw: str | None) -> int | None:
@@ -69,7 +103,7 @@ class StreamingDaemon:
         self.stop = asyncio.Event()
         self._state_lock = asyncio.Lock()
         self._bar_tasks: set[asyncio.Task[None]] = set()
-        self._quote_recv_ms: dict[str, int] = {}
+        self._risk_quotes: dict[str, _RiskQuote] = {}
         self._risk_now_ms = 0
         self._risk_pending_units: dict[tuple[str, str], float] = {}
         self._hft_sig: tuple[tuple[str, int, str], ...] = ()
@@ -110,30 +144,20 @@ class StreamingDaemon:
     def _quote_for_risk(self, sym: str, risk_now_ms: int) -> tuple[float, float, int] | None:
         if self.state is None:
             return None
+        live = self._risk_quotes.get(sym)
+        if live is not None:
+            ref_ms = min(live.recv_ms, (live.ts_sec + 1) * 1000)
+            return live.microprice, live.spread_bps, max(0, risk_now_ms - ref_ms)
+
+        # step_hft persists only mid and the second bucket, without a spread or receipt time.
         quotes = self.state.get("hft", {}).get("quotes", {})
         q = quotes.get(sym) if isinstance(quotes, dict) else None
-        if (
-            not isinstance(q, dict)
-            or type(q.get("microprice")) not in (int, float)
-            or not math.isfinite(q["microprice"])
-            or float(q["microprice"]) <= 0.0
-        ):
+        if not isinstance(q, dict):
             return None
-        mid_price = float(q["microprice"])
-        raw_spread = q.get("spread_bps", 0.0)
-        spread_bps = float(raw_spread) if type(raw_spread) in (int, float) and math.isfinite(raw_spread) and raw_spread >= 0.0 else 0.0
-        ts_sec = q.get("ts_sec")
-        bucket_end_ms = (int(ts_sec) + 1) * 1000 if type(ts_sec) is int and ts_sec >= 0 else None
-        recv_ms = self._quote_recv_ms.get(sym)
-        if recv_ms is not None and bucket_end_ms is not None:
-            ref_ms = min(recv_ms, bucket_end_ms)
-        elif recv_ms is not None:
-            ref_ms = recv_ms
-        elif bucket_end_ms is not None:
-            ref_ms = bucket_end_ms
-        else:
+        mid, ts = q.get("mid"), q.get("ts_sec")
+        if not _finite_number(mid) or mid <= 0 or type(ts) is not int or ts <= 0:
             return None
-        return mid_price, spread_bps, max(0, risk_now_ms - ref_ms)
+        return float(mid), 0.0, max(0, risk_now_ms - (ts + 1) * 1000)
 
     def _refresh_risk_marks(self, risk_now_ms: int) -> None:
         if self.risk is None:
@@ -285,8 +309,12 @@ class StreamingDaemon:
             overlay = None
             if event.get("horizon") == "15m":
                 if self.perp_history_cache is not None:
+                    close = int(event["close_sec"])
+                    # Both intervals close together on the hour. Share one wait budget.
+                    ws_deadline = time.monotonic() + 0.35
+                    await self.perp_history_cache.wait_for_ws_close("15m", MAJORS, close - 900, close * 1000)
                     overlay = await fetch_15m_perp_overlay(
-                        self.cache, event.get("bars", {}), int(event["close_sec"]),
+                        self.cache, event.get("bars", {}), close,
                         history_cache=self.perp_history_cache,
                     )
                 else:
@@ -298,8 +326,12 @@ class StreamingDaemon:
             timing_path = "rust_model" if "predictions" in event else ("rust" if "features" in event else "legacy")
             if event.get("horizon") == "15m" and int(event["close_sec"]) % 3600 == 0:
                 if self.perp_history_cache is not None:
+                    await self.perp_history_cache.wait_for_ws_close(
+                        "1h", arena.DEFAULT_UNIVERSE_15, close - 3600, close * 1000,
+                        timeout_sec=ws_deadline - time.monotonic(),
+                    )
                     rows.extend(await fetch_1h_perp_signals(
-                        self.cache, int(event["close_sec"]),
+                        self.cache, close,
                         history_cache=self.perp_history_cache,
                     ))
                 else:
@@ -430,9 +462,18 @@ class StreamingDaemon:
         async with self._state_lock:
             if self.stop.is_set():
                 return
-            if isinstance(sym := message.get("symbol"), str):
-                self._quote_recv_ms[sym] = recv_ms
-            record_quotes(self.db, self.state, [message], now_sec=int(message["ts_sec"]), flush_snapshot=True)
+            quote = _raw_quote(message, recv_ms)
+            if quote is None:
+                return
+            sym = message["symbol"]
+            previous = self._risk_quotes.get(sym)
+            if previous is not None and quote.ts_sec <= previous.ts_sec:
+                return
+            saved = self.state.get("hft", {}).get("quotes", {}).get(sym, {})
+            if quote.ts_sec < saved.get("ts_sec", 0):
+                return
+            record_quotes(self.db, self.state, [message], now_sec=quote.ts_sec, flush_snapshot=True)
+            self._risk_quotes[sym] = quote
             if self.risk is not None:
                 self._refresh_risk_marks(self._monotonic_risk_ms(recv_ms))
             self._metrics()
@@ -501,6 +542,7 @@ class StreamingDaemon:
             tasks.append(asyncio.create_task(run_feeds(bridge.send_raw_ws, self.stop)))
         if self.perp_ws_klines and self.perp_history_cache is not None:
             tasks.append(asyncio.create_task(consume_usdm_kline_feed(self.perp_history_cache, self.stop)))
+            tasks.append(asyncio.create_task(self._funding_refresh_loop()))
         if self.fast_feeds:
             self.book_seeder = BookReseedController(bridge.send, self.stop)
             self.book_seeder.request_all(MAJORS, venues=("spot", "usdm") if self.fast_spot else ("usdm",))
@@ -530,6 +572,40 @@ class StreamingDaemon:
         while not self.stop.is_set():
             await asyncio.sleep(0.25)
             await bridge.send({"op": "watermark", "now_ms": int(time.time() * 1000)})
+
+    async def _refresh_settled_funding(self, boundary_ms: int) -> None:
+        # markPrice and premiumIndex describe the next payment, never a settlement.
+        cache = self.perp_history_cache
+        if cache is None or boundary_ms % _FUNDING_STEP_MS or boundary_ms > int(time.time() * 1000):
+            return
+        sem = asyncio.Semaphore(4)
+
+        async def refresh(sym: str) -> None:
+            query = urllib.parse.urlencode({"symbol": sym, "limit": 1})
+            url = f"{arena.FAPI_BASE}/fapi/v1/fundingRate?{query}"
+            try:
+                async with sem:
+                    rows = await asyncio.to_thread(arena._default_http_get_json, url, timeout=4.0)
+                if not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], dict):
+                    return
+                row = rows[0]
+                if row.get("symbol") == sym and row.get("fundingTime") == boundary_ms:
+                    record_settled_funding(cache, sym, row["fundingTime"], row.get("fundingRate"))
+            except Exception as exc:
+                LOG.warning("Settled funding unavailable for %s: %s", sym, exc)
+
+        await asyncio.gather(*(refresh(sym) for sym in arena.DEFAULT_UNIVERSE_15))
+
+    async def _funding_refresh_loop(self) -> None:
+        # Seed on startup and refresh five seconds after each UTC 8h boundary.
+        # Missing or late settlements retain the existing per-symbol REST fallback.
+        while not self.stop.is_set():
+            now = int(time.time() * 1000)
+            boundary = now - now % _FUNDING_STEP_MS
+            if now < boundary + 5000:
+                await asyncio.sleep((boundary + 5000 - now) / 1000)
+            await self._refresh_settled_funding(boundary)
+            await asyncio.sleep(max(0.0, (boundary + _FUNDING_STEP_MS + 5000) / 1000 - time.time()))
 
     async def _mark_fallback(self, bridge: StreamBridge) -> None:
         symbols = ("BTCUSDT", "ETHUSDT", "BNBUSDT")

@@ -7,7 +7,9 @@ use std::collections::VecDeque;
 
 type Level = (f64, f64);
 const DEPTH: usize = 200;
-const BUFFER: usize = 64;
+const SPOT_BUFFER: usize = 64;
+// At 10ms per batch, cover the 2s reseed throttle and a 400ms REST round trip.
+const USDM_BUFFER: usize = 256;
 // Never truncate a delta: discarding even one deletion can invent liquidity.
 const MAX_CHANGES: usize = 4096;
 
@@ -109,6 +111,23 @@ fn update(side: &mut Vec<Level>, level: Level, ascending: bool) {
 }
 
 impl LocalBook {
+    // A USDM replay must start with a batch spanning the snapshot. If a
+    // wider retransmission arrives later, it must also cover every skipped
+    // endpoint. A snapshot ahead of the whole window waits for a live bridge.
+    fn replay_start(&self, id: i64) -> Option<usize> {
+        let mut through = id;
+        for (index, diff) in self.buffered.iter().enumerate() {
+            if diff.venue == Venue::Spot {
+                return Some(0);
+            }
+            through = through.max(diff.last);
+            if diff.first <= id && diff.last == through {
+                return Some(index);
+            }
+        }
+        (through == id).then_some(self.buffered.len())
+    }
+
     pub fn seed_snapshot(
         &mut self,
         last_update_id: i64,
@@ -125,13 +144,23 @@ impl LocalBook {
             }
             return false;
         }
+        let Some(start) = self.replay_start(last_update_id) else {
+            if !self.desynced() {
+                self.reset();
+            }
+            return false;
+        };
         self.depth.bids = bids[..bids.len().min(DEPTH)].to_vec();
         self.depth.asks = asks[..asks.len().min(DEPTH)].to_vec();
         self.synced_id = Some(last_update_id);
         self.bridged = false;
         self.ticker = None;
-        for diff in std::mem::take(&mut self.buffered) {
+        // A newer REST snapshot may bridge this same window. Never lose the
+        // failed replay or publish partially replayed levels.
+        let buffered = std::mem::take(&mut self.buffered);
+        for diff in buffered.iter().skip(start) {
             if self.apply(diff) == DiffOutcome::GapReset {
+                self.buffered = buffered;
                 return false;
             }
         }
@@ -151,6 +180,11 @@ impl LocalBook {
         DiffOutcome::GapReset
     }
 
+    fn stale(&self, venue: Venue, last: i64) -> bool {
+        self.synced_id
+            .is_some_and(|id| last < id || (last == id && (venue == Venue::Spot || self.bridged)))
+    }
+
     pub fn apply_diff(
         &mut self,
         venue: Venue,
@@ -160,7 +194,7 @@ impl LocalBook {
         bids: Vec<Level>,
         asks: Vec<Level>,
     ) -> DiffOutcome {
-        if self.synced_id.is_some_and(|id| last <= id) {
+        if self.stale(venue, last) {
             return DiffOutcome::Stale;
         }
         if first < 0
@@ -182,18 +216,32 @@ impl LocalBook {
             asks,
         };
         if self.synced_id.is_none() {
-            if self.buffered.len() == BUFFER {
+            let capacity = match venue {
+                Venue::Spot => SPOT_BUFFER,
+                Venue::Usdm => USDM_BUFFER,
+            };
+            if self.buffered.len() == capacity {
                 self.buffered.pop_front();
             }
             self.buffered.push_back(diff);
             return DiffOutcome::Unsynced;
         }
-        self.apply(diff)
+        let outcome = self.apply(&diff);
+        if venue == Venue::Usdm && outcome == DiffOutcome::GapReset {
+            // The first batch after a gap may span the replacement snapshot.
+            self.buffered.push_back(diff);
+        }
+        outcome
     }
 
-    fn apply(&mut self, diff: Diff) -> DiffOutcome {
+    fn apply(&mut self, diff: &Diff) -> DiffOutcome {
         let id = self.synced_id.expect("seeded before applying a diff");
         if diff.last <= id {
+            // U <= snapshot == u is a valid USDM bridge. Its levels are
+            // already in REST, but the next batch must link via pu == u.
+            if diff.venue == Venue::Usdm && diff.last == id {
+                self.bridged = true;
+            }
             return DiffOutcome::Stale;
         }
         // Spot requires consecutive update IDs (U <= id + 1). USDM's initial bridge
@@ -202,10 +250,7 @@ impl LocalBook {
         let gap = match diff.venue {
             Venue::Spot => diff.first > id + 1,
             Venue::Usdm if !self.bridged => diff.first > id,
-            Venue::Usdm => match diff.prev {
-                Some(pu) => pu != id,
-                None => diff.first > id + 1,
-            },
+            Venue::Usdm => diff.prev != Some(id),
         };
         if gap {
             return self.reset();
@@ -215,7 +260,7 @@ impl LocalBook {
                 self.depth = visible;
             }
         }
-        self.depth.apply(&diff);
+        self.depth.apply(diff);
         if !self.depth.valid_spread() {
             return self.reset();
         }
@@ -223,7 +268,7 @@ impl LocalBook {
             // A lagging batch can change deeper prices, but cannot undo the
             // latest best bid/ask or make an older quote executable again.
             let (bid, ask) = (visible.bids[0], visible.asks[0]);
-            visible.apply(&diff);
+            visible.apply(diff);
             visible.set_top(bid, ask);
         }
         self.synced_id = Some(diff.last);
@@ -302,7 +347,7 @@ impl LocalBook {
     }
 
     fn diff(&mut self, venue: Venue, data: &Value, id: i64) -> DiffOutcome {
-        if self.synced_id.is_some_and(|current| id <= current) {
+        if self.stale(venue, id) {
             return DiffOutcome::Stale;
         }
         let (Some(first), Some(bids), Some(asks)) =

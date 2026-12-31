@@ -60,6 +60,8 @@ class PerpHistoryCache:
         self._max_k = {"15m": int(max_klines_15m), "1h": int(max_klines_1h)}
         self._max_f, self._lock, self._entries = int(max_funding), threading.Lock(), {}
 
+        self._ws_waiters: dict[asyncio.Event, tuple[asyncio.AbstractEventLoop, str, int, int, set[str]]] = {}
+
     def clear(self) -> None:
         with self._lock:
             self._entries.clear()
@@ -154,6 +156,37 @@ class PerpHistoryCache:
                 entry.rest_max_f = max_f if entry.rest_max_f is None else max(entry.rest_max_f, max_f)
             return ([entry.klines[t] for t in expected_opens], f_out), True
 
+    async def wait_for_ws_close(
+        self, interval: str, symbols: tuple[str, ...], last_open_sec: int, cutoff_ms: int,
+        timeout_sec: float = 0.35,
+    ) -> None:
+        """Give late final frames a chance. The normal window check still gates all reads."""
+        if timeout_sec <= 0:
+            return
+        step, full_k, full_f = _CFG[interval]
+        loop, event = asyncio.get_running_loop(), asyncio.Event()
+        with self._lock:
+            pending = set()
+            for sym in symbols:
+                entry = self._entries.get((interval, sym))
+                # A final frame alone cannot warm a cold history.
+                if (entry is None or len(entry.klines) < full_k - 2 or len(entry.funding) < full_f
+                        or last_open_sec - step not in entry.klines):
+                    continue
+                if entry.ws_closed_opens.get(last_open_sec, cutoff_ms + 1) > cutoff_ms:
+                    pending.add(sym)
+            if not pending:
+                return
+            # Register atomically with the check so ingestion cannot race a lost wakeup.
+            self._ws_waiters[event] = (loop, interval, last_open_sec, cutoff_ms, pending)
+        try:
+            await asyncio.wait_for(event.wait(), timeout=timeout_sec)
+        except asyncio.TimeoutError:
+            pass
+        finally:
+            with self._lock:
+                del self._ws_waiters[event]
+
     def ingest_closed_kline(self, interval: str, sym: str, row: list[float], close_time_ms: int) -> None:
         if interval not in _CFG:
             raise ValueError(f"Unsupported interval: {interval!r}")
@@ -166,6 +199,12 @@ class PerpHistoryCache:
             entry.ws_closed_opens[open_sec] = int(close_time_ms)
             if _trim_oldest(entry.klines, self._max_k.get(interval, 512)):
                 entry.ws_closed_opens = {k: v for k, v in entry.ws_closed_opens.items() if k in entry.klines}
+
+            for event, (loop, iv, opened, cutoff, pending) in self._ws_waiters.items():
+                if iv == interval and opened == open_sec and close_time_ms <= cutoff and sym_u in pending:
+                    pending.remove(sym_u)
+                    if not pending:
+                        loop.call_soon_threadsafe(event.set)
 
     def ingest_funding(self, sym: str, funding_time_ms: int, funding_rate: float) -> None:
         if isinstance(funding_time_ms, bool) or isinstance(funding_rate, bool):

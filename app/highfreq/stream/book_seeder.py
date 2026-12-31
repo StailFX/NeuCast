@@ -93,7 +93,7 @@ class BookReseedController:
         *,
         min_interval_sec: float = 2.0,
         max_backoff_sec: float = 30.0,
-        limit: int = 1000,
+        limit: int | None = None,
         http_get_json: Callable[[str], Any] | None = None,
     ) -> None:
         self._send_cmd = send_cmd
@@ -134,7 +134,6 @@ class BookReseedController:
         backoff = initial_backoff
         try:
             while not self._stop.is_set():
-                self._pending_again.discard(key)
                 elapsed = time.monotonic() - self._last_attempt.get(key, -1e9)
                 wait_sec = self._min_interval_sec - elapsed
                 if wait_sec > 0.0:
@@ -145,13 +144,16 @@ class BookReseedController:
                         pass
                 if self._stop.is_set():
                     return
+                # Both book_seeded(false) and book_desync may arrive during
+                # the throttle. The upcoming request covers both notifications.
+                self._pending_again.discard(key)
                 self._last_attempt[key] = time.monotonic()
                 try:
                     cmd = await asyncio.to_thread(
                         fetch_depth_snapshot,
                         venue,
                         sym,
-                        limit=self._limit,
+                        limit=self._limit if self._limit is not None else (500 if venue == "usdm" else 1000),
                         http_get_json=self._http_get_json,
                     )
                     if not self._stop.is_set():

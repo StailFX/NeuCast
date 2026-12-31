@@ -163,3 +163,48 @@ def test_gap_blocks_partial_quote_ingestion_across_seconds_until_reseed():
     assert events[2] == dict(type="book_desync", venue="usdm", symbol="ETHUSDT")
     quotes = [(e["symbol"], e["ts_sec"]) for e in events if e["type"] == "usdm_quote"]
     assert sorted(quotes) == [("BTCUSDT", 2), ("BTCUSDT", 3), ("ETHUSDT", 4)]
+
+
+@pytest.mark.parametrize("seed_first", [False, True])
+def test_usdm_endpoint_bridge_links_next_batch_across_engine_id_jump(seed_first):
+    endpoint = diff(1000, 8, 10, 7)
+    handshake = [SEED, endpoint] if seed_first else [endpoint, SEED]
+    events = _run_ops([LIVE, *handshake, diff(1010, 40, 42, 10),
+                       dict(op="watermark", now_ms=3000)])
+    assert [e["type"] for e in events] == ["ready", "book_seeded", "usdm_quote"]
+    assert events[1]["synced"] is True
+
+
+def test_usdm_reseed_replays_buffer_after_slow_rest_and_older_snapshot():
+    frames = [diff(1000 + i * 10, 11 + i, 11 + i, 10 + i) for i in range(240)]
+    events = _run_ops([LIVE, *frames, SEED, dict(SEED, last_update_id=11),
+                       diff(3410, 300, 310, 250), dict(op="watermark", now_ms=5000)])
+    assert [e["synced"] for e in events if e["type"] == "book_seeded"] == [False, True]
+    assert events[-1]["type"] == "usdm_quote"
+
+
+def test_usdm_reseed_coalesces_desync_during_throttle_and_limits_snapshot():
+    from app.highfreq.stream.book_seeder import BookReseedController
+
+    async def replay():
+        calls = []
+        sent = []
+
+        def snapshot(url):
+            calls.append(url)
+            return dict(lastUpdateId=10, bids=SEED["bids"], asks=SEED["asks"])
+
+        async def send(cmd):
+            sent.append(cmd)
+
+        ctrl = BookReseedController(send, asyncio.Event(), min_interval_sec=0.03, http_get_json=snapshot)
+        key = ("usdm", "ETHUSDT")
+        ctrl._last_attempt[key] = time.monotonic()
+        ctrl.request_seed(*key)  # book_seeded synced=False
+        await asyncio.sleep(0)
+        ctrl.request_seed(*key)  # book_desync for the same failed seed
+        await asyncio.wait_for(ctrl._in_flight[key], timeout=1)
+        assert sent == [SEED]
+        assert len(calls) == 1 and "limit=500" in calls[0]
+
+    asyncio.run(replay())

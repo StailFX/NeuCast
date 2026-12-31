@@ -357,7 +357,7 @@ def test_auto_watermark_validation_and_env_parser() -> None:
         StreamingDaemon("postgresql://unused", auto_watermark_ms=2000)
 
 
-def test_risk_guard_concurrent_settlement_drift_free_and_held_mark_refresh(tmp_path: Path) -> None:
+def test_risk_guard_concurrent_settlement_drift_free_and_held_mark_refresh(tmp_path: Path, monkeypatch) -> None:
     daemon = StreamingDaemon(
         "postgresql://unused",
         root=tmp_path / "state",
@@ -374,12 +374,22 @@ def test_risk_guard_concurrent_settlement_drift_free_and_held_mark_refresh(tmp_p
     t1_sec = int(time.time()) - 5
     t1_ms = t1_sec * 1000 + 100
     daemon.risk.reconcile_positions({}, equity_usd=10_000.0, now_ms=t1_ms - 1000, accept_authoritative=True)
-    daemon.state["hft"]["quotes"] = {
-        "BTCUSDT": {"symbol": "BTCUSDT", "ts_sec": t1_sec, "microprice": 50_000.0, "spread_bps": 2.0},
-        "ETHUSDT": {"symbol": "ETHUSDT", "ts_sec": t1_sec, "microprice": 3_000.0, "spread_bps": 2.0},
-        "BNBUSDT": {"symbol": "BNBUSDT", "ts_sec": t1_sec, "microprice": 500.0, "spread_bps": 25.0},
+
+    def quote(sym, sec, mid, spread=2.0):
+        with monkeypatch.context() as clock:
+            clock.setattr(time, "time", lambda: sec + 0.05)
+            asyncio.run(daemon._on_message({
+                "type": "usdm_quote", "symbol": sym, "ts_sec": sec,
+                "microprice": mid, "spread_bps": spread, "mark_price": mid,
+                "funding_rate": 0.0001, "next_funding_ms": (sec + 3600) * 1000,
+            }))
+
+    quote("BTCUSDT", t1_sec, 50_000.0)
+    quote("ETHUSDT", t1_sec, 3_000.0)
+    quote("BNBUSDT", t1_sec, 500.0, 25.0)
+    assert daemon.state["hft"]["quotes"]["BTCUSDT"] == {
+        "ts_sec": t1_sec, "mid": 50_000.0, "due_ms": (t1_sec + 3600) * 1000, "rate": 0.0001,
     }
-    daemon._quote_recv_ms = {"BTCUSDT": t1_ms - 50, "ETHUSDT": t1_ms - 50, "BNBUSDT": t1_ms - 50}
 
     # Bar 1: BNB rejected by spread_circuit_breaker; BTC and ETH both approved & dispatched concurrently
     fresh1 = [
@@ -434,10 +444,8 @@ def test_risk_guard_concurrent_settlement_drift_free_and_held_mark_refresh(tmp_p
     # Fresh quotes for both symbols must refresh ETH's mark so BTC is NOT blocked by stale_quote!
     t2_sec = t1_sec + 60
     t2_ms = t2_sec * 1000 + 100
-    daemon.state["hft"]["quotes"]["BTCUSDT"]["ts_sec"] = t2_sec
-    daemon.state["hft"]["quotes"]["ETHUSDT"]["ts_sec"] = t2_sec
-    daemon._quote_recv_ms["BTCUSDT"] = t2_ms - 50
-    daemon._quote_recv_ms["ETHUSDT"] = t2_ms - 50
+    quote("BTCUSDT", t2_sec, 50_000.0)
+    quote("ETHUSDT", t2_sec, 3_000.0)
     approved2, _ = daemon._risk_filter_signals([
         {"symbol": "ETHUSDT", "horizon": "1m", "close_sec": t2_sec, "weight": 0.3, "gated_weight": 0.3},
         {"symbol": "BTCUSDT", "horizon": "1m", "close_sec": t2_sec, "weight": 0.3, "gated_weight": 0.3},
@@ -447,8 +455,7 @@ def test_risk_guard_concurrent_settlement_drift_free_and_held_mark_refresh(tmp_p
     # Bar 3: ETH flattens (weight=0.0) -> MUST be approved (not rejected as no_change!)
     t3_sec = t2_sec + 60
     t3_ms = t3_sec * 1000 + 100
-    daemon.state["hft"]["quotes"]["ETHUSDT"]["ts_sec"] = t3_sec
-    daemon._quote_recv_ms["ETHUSDT"] = t3_ms - 50
+    quote("ETHUSDT", t3_sec, 3_000.0)
     approved3, _ = daemon._risk_filter_signals([
         {"symbol": "ETHUSDT", "horizon": "1m", "close_sec": t3_sec, "weight": 0.0, "gated_weight": 0.0},
     ], t3_ms)
@@ -460,8 +467,7 @@ def test_risk_guard_concurrent_settlement_drift_free_and_held_mark_refresh(tmp_p
     daemon.risk.reconcile_positions({("ETHUSDT", "1m"): 1.0}, equity_usd=9_600.0, now_ms=t4_ms - 10, accept_authoritative=True)
     assert daemon.risk.kill_switch_active is True
     daemon.journal._positions[("ETHUSDT", "1m")] = (0.3, 1.0)
-    daemon.state["hft"]["quotes"]["ETHUSDT"]["ts_sec"] = t4_sec
-    daemon._quote_recv_ms["ETHUSDT"] = t4_ms - 20
+    quote("ETHUSDT", t4_sec, 3_000.0)
     clamped, _ = daemon._risk_filter_signals(
         [{"symbol": "ETHUSDT", "horizon": "1m", "close_sec": t4_sec, "weight": -0.3, "gated_weight": -0.3}],
         t4_ms,
@@ -679,3 +685,127 @@ def test_atomic_staged_hot_reload_locks_python_and_rust_versions(tmp_path: Path)
         assert daemon.cache.get_hft_bundle("BTCUSDT", 1, prefer_cached=True).spec["hysteresis_enter"] == 0.62  # type: ignore[union-attr]
 
     asyncio.run(_run())
+
+
+def test_risk_hydration_age_and_invalid_or_reordered_raw_quotes(tmp_path, monkeypatch):
+    from app.highfreq.stream.store import record_quotes
+
+    daemon = StreamingDaemon("unused", root=tmp_path, risk_guard=True)
+    daemon.db = open_db(tmp_path / "stream.sqlite3")
+    sec = 1_700_000_000
+    monkeypatch.setattr(time, "time", lambda: sec + 1.125)
+    tick = dict(type="usdm_quote", symbol="BTCUSDT", ts_sec=sec, microprice=50000.0,
+                mark_price=50001.0, spread_bps=1.5, funding_rate=None, next_funding_ms=None)
+    try:
+        record_quotes(daemon.db, load_state(daemon.db), [tick], now_sec=sec, flush_snapshot=True)
+        daemon.state = load_state(daemon.db)
+        assert daemon._quote_for_risk("BTCUSDT", sec * 1000 + 5000) == (50000.0, 0.0, 4000)
+        live = dict(tick, ts_sec=sec + 1, spread_bps=25.0)
+        asyncio.run(daemon._on_message(live))
+        for bad in (dict(tick, microprice=1.0), dict(live, ts_sec=sec + 2, spread_bps=float("nan")),
+                    dict(live, ts_sec=sec + 2, microprice=True), dict(live, ts_sec=sec + 2, next_funding_ms=True)):
+            asyncio.run(daemon._on_message(bad))
+        assert daemon._quote_for_risk("BTCUSDT", sec * 1000 + 5000) == (50000.0, 25.0, 3875)
+    finally:
+        daemon.db.close()
+
+
+@pytest.mark.parametrize("interval,deliver", [("15m", True), ("15m", False), ("1h", True), ("1h", False)])
+def test_daemon_waits_for_late_ws_close_then_matches_cold_rest(tmp_path, monkeypatch, interval, deliver):
+    from app.highfreq import multi_horizon_arena as arena
+    from app.highfreq.stream.perp_overlay import _fetch_all_with_retry
+    from tests.test_stream_perp_overlay import _build_full_series, _make_exchange_http
+    from tests.test_stream_perp_ws_klines import _kline_row_to_ws_msg
+
+    daemon = StreamingDaemon("unused", root=tmp_path, perp_ws_klines=True)
+    daemon.db = open_db(tmp_path / "stream.sqlite3")
+    daemon.state = load_state(daemon.db)
+    start = 1_700_006_400
+    symbols, step = (MAJORS, 900) if interval == "15m" else (arena.DEFAULT_UNIVERSE_15, 3600)
+    close = start + 169 * step
+    klines, funding = _build_full_series(symbols, start_open_sec=start, bar_seconds=step, n_bars=171)
+    http, calls, state = _make_exchange_http(klines, funding, bar_seconds=step)
+    state["now_close_sec"] = close
+    cold = asyncio.run(_fetch_all_with_retry(symbols, interval, close - step, close * 1000, http, 0, 0, None))
+    calls.clear()
+    hc = daemon.perp_history_cache
+    for sym in symbols:
+        for row in klines[sym][:168]:
+            assert ingest_ws_kline_message(hc, _kline_row_to_ws_msg(sym, interval, row))
+        for f in funding[sym]:
+            if f["fundingTime"] <= close * 1000:
+                assert record_settled_funding(hc, sym, f["fundingTime"], f["fundingRate"])
+    got = {}
+    monkeypatch.setattr("app.highfreq.multi_horizon_arena._default_http_get_json", lambda url, **kw: http(url))
+    monkeypatch.setattr(daemon.cache, "get_perp_bundle", lambda key: object())
+    monkeypatch.setattr(daemon.cache, "evaluate_hft_bar_close", lambda *a, **kw: [])
+
+    def capture(bundle, universe, raw, *times):
+        got.update(raw)
+        return []
+
+    monkeypatch.setattr(f"app.highfreq.stream.perp_overlay._evaluate_{interval}", capture)
+
+    async def replay():
+        started = time.monotonic()
+        bars = dict.fromkeys(MAJORS) if interval == "15m" else {}
+        task = asyncio.create_task(daemon._on_bar(dict(horizon="15m", close_sec=close, bars=bars)))
+        if deliver:
+            await asyncio.sleep(0.080)
+            for sym in symbols:
+                assert ingest_ws_kline_message(hc, _kline_row_to_ws_msg(sym, interval, klines[sym][168]))
+        await task
+        return time.monotonic() - started
+
+    try:
+        elapsed = asyncio.run(replay())
+        assert got == cold
+        assert not hc._ws_waiters
+        if deliver:
+            assert not calls
+            assert 0.075 <= elapsed < 0.25
+        else:
+            assert len(calls) == 2 * len(symbols)
+            assert 0.30 <= elapsed < 0.65
+    finally:
+        daemon.db.close()
+
+
+def test_funding_refresh_only_accepts_exact_rest_settlements(tmp_path, monkeypatch):
+    from app.highfreq import multi_horizon_arena as arena
+    from urllib.parse import parse_qs, urlsplit
+
+    daemon = StreamingDaemon("unused", root=tmp_path, perp_ws_klines=True)
+    hc = daemon.perp_history_cache
+    boundary = 60_000 * 28_800_000
+    monkeypatch.setattr(time, "time", lambda: boundary / 1000 + 5)
+    responses = {
+        "BTCUSDT": {"fundingTime": boundary, "fundingRate": "0.001"},
+        "ETHUSDT": {"fundingTime": boundary - 28_800_000, "fundingRate": "0.002"},
+        "BNBUSDT": {"fundingTime": boundary + 28_800_000, "fundingRate": "0.003"},
+        "SOLUSDT": {"fundingTime": boundary, "fundingRate": "nan"},
+        "XRPUSDT": {"fundingTime": boundary, "fundingRate": "0.004", "symbol": "BTCUSDT"},
+    }
+    calls = []
+
+    def rest(url, **kw):
+        parsed = urlsplit(url)
+        assert parsed.path.endswith("/fundingRate")
+        sym = parse_qs(parsed.query)["symbol"][0]
+        calls.append(sym)
+        if sym not in responses:
+            raise TimeoutError
+        return [{"symbol": sym, **responses[sym]}]
+
+    monkeypatch.setattr(arena, "_default_http_get_json", rest)
+    asyncio.run(daemon._refresh_settled_funding(boundary))
+    assert set(calls) == set(arena.DEFAULT_UNIVERSE_15)
+    for interval, seconds in (("15m", 900), ("1h", 3600)):
+        for sym in arena.DEFAULT_UNIVERSE_15:
+            opened = boundary // 1000 - seconds
+            hc.ingest_closed_kline(interval, sym, [opened] + [1.0] * 8, boundary - 1)
+            ready = hc.try_get_ready_window(interval, sym, opened, boundary, min_bars=1, target_closed=1, target_f=1)
+            if sym == "BTCUSDT":
+                assert ready[1] == [(boundary, 0.001)]
+            else:
+                assert ready is None
