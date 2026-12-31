@@ -57,6 +57,10 @@ class RollingVPIN:
     Otherwise target 15 seconds of flow, using only previous event seconds.
     """
 
+    _MIN_TARGET = 10_000.0
+    _MAX_TARGET = 5_000_000.0
+    _MAX_SECOND_VOLUME = _MAX_TARGET / 15
+
     def __init__(
         self, bucket_volume: float | None = None, window_buckets: int = 50,
         min_buckets: int = 5,
@@ -87,16 +91,30 @@ class RollingVPIN:
         self._completed.append(imbalance)
         self._total += imbalance
 
-    def _adapt(self, second_ms: int, volume: float) -> None:
-        # 15 * EMA(USD/s, alpha=1/60). Decay across empty seconds in one step.
+    def _adapt(self, second_ms: int, volume: float) -> bool:
+        """Accept only valid, non-regressing event seconds for adaptive flow."""
+        if isinstance(second_ms, bool) or not isinstance(second_ms, int):
+            return False
+        second_ms = (second_ms // 1000) * 1000
+        if self._second_ms is not None and second_ms < self._second_ms:
+            return False
         if self._second_ms is not None and second_ms > self._second_ms:
             elapsed = (second_ms - self._second_ms) // 1000
-            decay = 59 / 60
-            target = self._target * decay + self._second_volume / 4
-            self._target = max(10_000.0, min(5_000_000.0, target * decay ** (elapsed - 1)))
+            if elapsed > 1000:
+                # Even the ceiling decays below the floor after this gap.
+                self._target = self._MIN_TARGET
+            else:
+                # 15 * EMA(USD/s, alpha=1/60), followed by empty seconds.
+                decay = 59 / 60
+                target = self._target * decay + self._second_volume / 4
+                target = max(self._MIN_TARGET, min(self._MAX_TARGET, target))
+                self._target = max(self._MIN_TARGET, target * decay ** (elapsed - 1))
             self._second_volume = 0.0
         self._second_ms = second_ms
-        self._second_volume += volume
+        # Bound only the sizing signal. The imbalance uses the full trade.
+        cap = self._MAX_SECOND_VOLUME
+        self._second_volume = min(cap, self._second_volume + min(volume, cap))
+        return True
 
     def add_trade(
         self, qty: float, is_buy: bool, price: float = 1.0, *, second_ms: int = 0,
@@ -107,8 +125,8 @@ class RollingVPIN:
 
     def _add_volume(self, signed: float, second_ms: int) -> None:
         volume = abs(signed)
-        if self._adaptive:
-            self._adapt(second_ms, volume)
+        if self._adaptive and not self._adapt(second_ms, volume):
+            return
         # Finish the open bucket at its original size, even if the EMA moved.
         room = self._capacity - self._filled if self._filled else 0.0
         if volume < room:
@@ -161,6 +179,11 @@ class RollingVPIN:
         for signed in pending:
             self._add_volume(signed, second_ms)
         del pending[:]
+
+
+def vpin_for_symbol(states: dict[str, RollingVPIN], symbol: str) -> RollingVPIN:
+    # Avoid constructing a throwaway calculator on every registered trade.
+    return states.get(symbol) or states.setdefault(symbol, RollingVPIN())
 
 
 @dataclass
@@ -372,7 +395,7 @@ class Aggregator:
             bucket = _SecondBucket(symbol=t.symbol, second_ms=second_ms)
             self._buckets[key] = bucket
         bucket.add_trade(t)
-        self._vpin[t.symbol].record(
+        vpin_for_symbol(self._vpin, t.symbol).record(
             signed, second_ms, bucket.pending_volume, ready=bucket.n_updates > 0,
         )
 
@@ -401,7 +424,7 @@ class Aggregator:
         if prev_wm is None or bucket.second_ms > prev_wm:
             self._last_emitted_second_ms[bucket.symbol] = bucket.second_ms
 
-        vpin = self._vpin[bucket.symbol]
+        vpin = vpin_for_symbol(self._vpin, bucket.symbol)
         if bucket.pending_volume:
             vpin.drain(bucket.pending_volume, bucket.second_ms)
         if bucket.n_updates <= 0 or not bucket.microprice_values:
@@ -485,7 +508,7 @@ class Aggregator:
             depth_imb=_safe(depth_imb),
             spread_bps=_safe(spread_bps),
             trade_imb=_safe(bucket.trade_imb),
-            vpin=vpin,
+            vpin=min(1.0, max(0.0, _safe(vpin))),
             n_updates=bucket.n_updates,
             local_recv_ms_jitter=max(0, jitter[1] - jitter[0]),
         )

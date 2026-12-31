@@ -50,7 +50,7 @@ from typing import Iterable
 
 import asyncpg
 
-from app.highfreq.aggregator import RollingVPIN, signed_notional
+from app.highfreq.aggregator import RollingVPIN, signed_notional, vpin_for_symbol
 from app.highfreq.futures_l2_consumer import MarkPriceUpdate
 from app.highfreq.l2_consumer import L2Snapshot, Trade
 from app.highfreq.ofi_features import FrameFeatures, features_from_snapshot
@@ -303,7 +303,7 @@ class FuturesAggregator:
             bucket = _SecondBucket(symbol=t.symbol, second_ms=second_ms)
             self._buckets[key] = bucket
         bucket.add_trade(t)
-        self._vpin[t.symbol].record(
+        vpin_for_symbol(self._vpin, t.symbol).record(
             signed, second_ms, bucket.pending_volume, ready=bucket.n_updates > 0,
         )
 
@@ -349,7 +349,7 @@ class FuturesAggregator:
         if prev_wm is None or bucket.second_ms > prev_wm:
             self._last_emitted_second_ms[bucket.symbol] = bucket.second_ms
 
-        vpin = self._vpin[bucket.symbol]
+        vpin = vpin_for_symbol(self._vpin, bucket.symbol)
         if bucket.pending_volume:
             vpin.drain(bucket.pending_volume, bucket.second_ms)
         if bucket.n_updates <= 0 or not bucket.microprice_values:
@@ -466,7 +466,7 @@ class FuturesAggregator:
             depth_imb=_safe(depth_imb),
             spread_bps=_safe(spread_bps),
             trade_imb=_safe(bucket.trade_imb),
-            vpin=vpin,
+            vpin=min(1.0, max(0.0, _safe(vpin))),
             n_updates=bucket.n_updates,
             local_recv_ms_jitter=max(0, jitter[1] - jitter[0]),
             mark_price=_safe_or_none(mark_price),

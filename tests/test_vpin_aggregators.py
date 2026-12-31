@@ -5,7 +5,7 @@ import math
 
 import pytest
 
-from app.highfreq import aggregator
+from app.highfreq import aggregator, futures_aggregator
 from app.highfreq.futures_aggregator import FuturesAggregator
 from app.highfreq.futures_l2_consumer import MarkPriceUpdate
 from app.highfreq.l2_consumer import L2Snapshot, Trade
@@ -103,8 +103,105 @@ def test_adaptation_uses_only_prior_seconds_and_freezes_open_bucket():
     assert vpin.value() == pytest.approx(0.5)
 
 
+def test_adaptive_sweep_recovers_on_balanced_2000_usd_per_second():
+    vpin = aggregator.RollingVPIN()
+
+    def balanced(second):
+        vpin.add_trade(1000, True, second_ms=second * 1000)
+        vpin.add_trade(1000, False, second_ms=second * 1000)
+
+    for second in range(600):
+        balanced(second)
+    vpin.add_trade(1e18, True, second_ms=600_000)
+    assert vpin.value() == 1
+    scores = []
+    for second in range(601, 1501):
+        balanced(second)
+        scores.append(vpin.value())
+    # The spike must not stall bucket completion. A full 50 x 15s window
+    # takes longer to replace than the first few recovering buckets.
+    assert scores[299] < scores[179] < 0.95
+    assert scores[-1] < 0.05
+    assert all(0 <= score <= 1 for score in scores)
+
+
+@pytest.mark.parametrize("volume, count, gap_ms", [
+    (1e18, 1, 600_000),
+    (1e308, 2, 72_000_000),
+    (100, 1, 10**400),
+])
+def test_idle_gap_decays_to_floor_even_after_extreme_volume(volume, count, gap_ms):
+    vpin = aggregator.RollingVPIN()
+    for _ in range(count):
+        vpin.add_trade(volume, True, second_ms=1000)
+    assert math.isfinite(vpin._second_volume)
+    vpin.add_trade(100, False, second_ms=1000 + gap_ms)
+    assert vpin._target == 10_000
+    assert 0 <= vpin.value() <= 1
+
+
+def test_out_of_order_trade_cannot_rewind_or_repeat_ema_step():
+    vpin = aggregator.RollingVPIN()
+    vpin.add_trade(1000, True, second_ms=11_000)
+    vpin.add_trade(1000, True, second_ms=1000)
+    assert vpin._second_ms == 11_000
+    vpin.add_trade(1000, True, second_ms=11_000)
+    assert vpin._target == 250_000
+
+
+def test_subsecond_trades_step_ema_once_at_next_second_boundary():
+    vpin = aggregator.RollingVPIN()
+    for ms in range(1001, 1500):
+        vpin.add_trade(100, True, second_ms=ms)
+    assert vpin._target == 250_000
+    vpin.add_trade(100, False, second_ms=2000)
+    assert vpin._target == pytest.approx(250_000 * (59 / 60) + 49_900 / 4)
+
+
+@pytest.mark.parametrize("bad", [math.nan, math.inf, -math.inf, "2000", None, True, False, 2000.0])
+def test_invalid_timestamp_cannot_change_volume_or_clock(bad):
+    vpin = aggregator.RollingVPIN()
+    vpin.add_trade(100, True, second_ms=1000)
+    vpin.add_trade(1e18, True, second_ms=bad)
+    assert vpin._second_ms == 1000
+    assert vpin._second_volume == 100
+    assert vpin.value() == 0
+    vpin.add_trade(100, True, second_ms=10_000_000)
+    assert vpin._target == 10_000
+
+
 def _snap(symbol, ms):
     return L2Snapshot(ms, ms, symbol, bids=((99.5, 1.0),), asks=((100.5, 1.0),))
+
+
+@pytest.mark.parametrize("agg_cls", [aggregator.Aggregator, FuturesAggregator])
+@pytest.mark.parametrize("symbol", ["ETHUSDT", "btcusdt"])
+def test_dynamic_symbol_trade_and_snapshot_paths(agg_cls, symbol):
+    async def run():
+        agg = agg_cls("postgres://unused", ["BTCUSDT"])
+        await agg.on_trade(Trade(1000, 1000, symbol, 50_000, 25, False))
+        await agg.on_snapshot(_snap(symbol, 1001))
+        await agg.on_snapshot(_snap("BNBUSDT", 1001))  # No prior trade
+        await agg.on_snapshot(_snap("BTCUSDT", 1001))
+        await agg.flush(include_inflight=True)
+        assert {r.symbol: r.vpin for r in agg._pending_writes} == {
+            symbol: 1, "BNBUSDT": 0, "BTCUSDT": 0,
+        }
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("agg_cls, bucket_cls", [
+    (aggregator.Aggregator, aggregator._SecondBucket),
+    (FuturesAggregator, futures_aggregator._SecondBucket),
+])
+@pytest.mark.parametrize("value, expected", [
+    (math.nan, 0), (math.inf, 0), (-math.inf, 0), (-0.1, 0), (1.1, 1), (0.2, 0.2),
+])
+def test_finalize_sanitizes_vpin(agg_cls, bucket_cls, value, expected):
+    agg = agg_cls("postgres://unused", ["BTCUSDT"])
+    row = agg._finalize(bucket_cls("BTCUSDT", 1000), (0, 0), vpin=value)
+    assert row.vpin == expected
 
 
 @pytest.mark.parametrize("agg_cls", [aggregator.Aggregator, FuturesAggregator])
