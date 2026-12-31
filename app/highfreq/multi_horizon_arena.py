@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import html as html_lib
 import json
 import logging
 import math
@@ -1480,43 +1481,76 @@ def format_arena_prometheus_metrics(snapshot: dict[str, Any]) -> str:
 
 
 def format_arena_telegram_digest(snapshot: dict[str, Any]) -> str:
-    """Concise HTML summary of all 6 paper-trading horizons + 4h_35x Turbo + MM Rebate tiers."""
-    rows = ["<b>NeuCast Multi-Horizon Simulation Arena (SIM-ONLY, $10k/horizon)</b>"]
+    """Human-friendly Russian HTML digest of all simulation horizons + 4h Turbo."""
+    hz_labels = {
+        "1m": "1 мин",
+        "5m": "5 мин",
+        "15m": "15 мин",
+        "1h": "1 час",
+        "4h": "4 часа",
+        "1d": "1 день",
+    }
+    sig_labels = {
+        "LONG": "Покупка",
+        "SHORT": "Продажа",
+        "FLAT": "Вне рынка",
+        "HOLD": "Держать",
+    }
+    rows = [
+        "📊 <b>Сводка симуляции NeuCast по всем таймфреймам</b>",
+        "<i>Только симуляция · старт $10,000 на каждый таймфрейм</i>\n",
+    ]
     for h in snapshot.get("horizons_summary", []):
-        hz = h["horizon"]
-        eq_m = h["equity_maker_usd"]
-        ret_m = h["return_maker_pct"]
-        nb = h["n_bars_processed"]
-        np_act = h["n_active_positions"]
-        acc = f" | DA {h['live_dir_acc_pct']:.1f}%" if h.get("live_dir_acc_pct") is not None else ""
+        hz = str(h["horizon"])
+        label = hz_labels.get(hz, hz)
+        eq_m = float(h["equity_maker_usd"])
+        ret_m = float(h["return_maker_pct"])
+        diff_usd = eq_m - 10_000.0
+        nb = int(h["n_bars_processed"])
+        np_act = int(h["n_active_positions"])
+        dot = "🟢" if diff_usd > 0.5 else ("🔴" if diff_usd < -0.5 else "⚪️")
+        diff_str = f"+${diff_usd:,.2f}" if diff_usd > 0.005 else (f"−${abs(diff_usd):,.2f}" if diff_usd < -0.005 else "$0.00")
+        pct_str = f"+{ret_m:.2f}%" if ret_m > 0 else (f"−{abs(ret_m):.2f}%" if ret_m < 0 else "0.00%")
+        acc = f" · точность {h['live_dir_acc_pct']:.1f}%" if h.get("live_dir_acc_pct") is not None else ""
         mm_tag = ""
         if hz in ("1m", "5m") and "equity_mm_rebate_usd" in h:
-            mm_tag = f" | MM-0.5bp ${h['equity_mm_rebate_usd']:,.2f}"
+            mm_tag = f" · фонд/MM: ${float(h['equity_mm_rebate_usd']):,.2f}"
         rows.append(
-            f"• <b>{hz:3s}</b>: <code>${eq_m:,.2f}</code> ({ret_m:+.2f}%, {nb} bars, {np_act} pos{acc}{mm_tag})"
+            f"{dot} <b>{label}:</b> <b>${eq_m:,.2f}</b> ({diff_str} / {pct_str})\n"
+            f"   <i>свечей: {nb} · позиций: {np_act}{acc}{mm_tag}</i>"
         )
 
     turbo = snapshot.get("turbo_4h_35x")
     if isinstance(turbo, dict):
+        t_eq = float(turbo["equity_maker_usd"])
+        t_ret = float(turbo["return_maker_pct"])
+        t_pct = f"+{t_ret:.2f}%" if t_ret > 0 else (f"−{abs(t_ret):.2f}%" if t_ret < 0 else "0.00%")
+        t_dd = f"−{abs(float(turbo['max_dd_maker_pct'])):.2f}%" if float(turbo["max_dd_maker_pct"]) < 0 else "0.00%"
         rows.append(
-            f"• <b>4h Turbo ({turbo['effective_leverage']:.1f}x)</b>: "
-            f"<code>${turbo['equity_maker_usd']:,.2f}</code> ({turbo['return_maker_pct']:+.2f}%, "
-            f"Retail <code>${turbo['equity_retail_usd']:,.2f}</code>, DD {turbo['max_dd_maker_pct']:.2f}%)"
+            f"\n🚀 <b>Портфель 4ч Турбо ({float(turbo['effective_leverage']):.1f}×):</b> "
+            f"<b>${t_eq:,.2f}</b> ({t_pct})\n"
+            f"   <i>обычный тариф: ${float(turbo['equity_retail_usd']):,.2f} · макс. просадка {t_dd}</i>"
         )
 
     b15 = (snapshot.get("books") or {}).get("15m", {}).get("latest_forecasts", [])
     if b15:
-        fc15 = ", ".join(f"{r['symbol'][:-4]} {r['pred_ret_pct']*100:+.1f}bp (P={r['prob_up']:.2f})" for r in b15)
-        rows.append(f"\n<b>15m L2+OI:</b> <code>{fc15}</code>")
+        fc15 = ", ".join(
+            f"{html_lib.escape(str(r['symbol'])[:-4])} ({float(r['pred_ret_pct']):+.2f}%, рост {float(r['prob_up'])*100:.0f}%)"
+            for r in b15
+        )
+        rows.append(f"\n🔎 <b>Свежий взгляд на 15 мин:</b> {fc15}")
 
     b1d = (snapshot.get("books") or {}).get("1d", {}).get("latest_forecasts", [])
-    active_1d = sorted([r for r in b1d if abs(float(r.get("position_weight", 0.0))) > 0.01], key=lambda x: -abs(float(x["position_weight"])))[:5]
+    active_1d = sorted(
+        [r for r in b1d if abs(float(r.get("position_weight", 0.0))) > 0.01],
+        key=lambda x: -abs(float(x["position_weight"])),
+    )[:5]
     if active_1d:
         fc1d = ", ".join(
-            f"{r['symbol']} {r['meta_signal']} ({r['pred_30d_ret_pct']:+.1f}%/30d)"
+            f"{html_lib.escape(str(r['symbol']))} — {sig_labels.get(str(r.get('meta_signal', '')), str(r.get('meta_signal', '')))} ({float(r['pred_30d_ret_pct']):+.1f}% за 30 дн.)"
             for r in active_1d
         )
-        rows.append(f"<b>1d–30d Meta Picks:</b> <code>{fc1d}</code>")
+        rows.append(f"🌍 <b>Идеи на 30 дней:</b> {fc1d}")
     return "\n".join(rows)
 
 

@@ -23,6 +23,7 @@ Execution contract (runs every 4h shortly after UTC bar close, e.g. 00:02 UTC):
 from __future__ import annotations
 
 import argparse
+import html as html_lib
 import json
 import logging
 import math
@@ -31,7 +32,7 @@ import time
 import urllib.parse
 import urllib.request
 from dataclasses import asdict, dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable
 
@@ -599,10 +600,98 @@ def format_prometheus_metrics(state: PortfolioPaperState) -> str:
     return "\n".join(lines)
 
 
+_MSK_TZ = timezone(timedelta(hours=3))
+
+
+def _format_msk_ts(raw_ts: Any) -> str:
+    """Format an ISO UTC timestamp as readable Moscow time (e.g. '31.12 07:00 МСК')."""
+    text = str(raw_ts or "").strip()
+    if not text or text.lower() in ("initializing", "none", "null"):
+        return "инициализация"
+    try:
+        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        msk = dt.astimezone(_MSK_TZ)
+        return msk.strftime("%d.%m %H:%M МСК")
+    except Exception:
+        return html_lib.escape(text[:16])
+
+
+def _format_msk_4h_window(raw_ts: Any) -> str:
+    """Format a 4h bar open timestamp as readable Moscow interval ('31.12 07:00–11:00 МСК')."""
+    text = str(raw_ts or "").strip()
+    if not text or text.lower() in ("initializing", "none", "null"):
+        return "инициализация"
+    try:
+        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        start = dt.astimezone(_MSK_TZ)
+        end = start + timedelta(hours=4)
+        return f"{start.strftime('%d.%m %H:%M')}–{end.strftime('%H:%M')} МСК"
+    except Exception:
+        return html_lib.escape(text[:16])
+
+
+def _fmt_signed_usd(value: float) -> str:
+    if value > 0.005:
+        return f"+${value:,.2f}"
+    if value < -0.005:
+        return f"−${abs(value):,.2f}"
+    return "$0.00"
+
+
+def _fmt_signed_pct(value: float, digits: int = 2) -> str:
+    if value > 0:
+        return f"+{value:.{digits}f}%"
+    if value < 0:
+        return f"−{abs(value):.{digits}f}%"
+    return f"0.{'0' * digits}%"
+
+
+def _describe_market_beta(beta: float) -> str:
+    if abs(beta) <= 0.10:
+        return "нейтральный"
+    if beta > 0.25:
+        return "сильный в рост"
+    if beta > 0.10:
+        return "умеренный в рост"
+    if beta < -0.25:
+        return "сильный в падение"
+    return "умеренный в падение"
+
+
 def format_telegram_report(state: PortfolioPaperState, last_entry: dict[str, Any]) -> str:
-    """Build a concise HTML Telegram summary for a newly closed 4h bar."""
-    ret_pnl = ((state.equity_retail_usd / state.initial_capital_usd) - 1.0) * 100.0
-    mak_pnl = ((state.equity_maker_usd / state.initial_capital_usd) - 1.0) * 100.0
+    """Build a human-friendly Russian HTML Telegram summary for a closed 4h bar."""
+    init_cap = float(state.initial_capital_usd or 10_000.0)
+    eq_ret = float(state.equity_retail_usd)
+    eq_mak = float(state.equity_maker_usd)
+    ret_diff_usd = eq_ret - init_cap
+    mak_diff_usd = eq_mak - init_cap
+    ret_pnl_pct = (ret_diff_usd / init_cap) * 100.0
+    mak_pnl_pct = (mak_diff_usd / init_cap) * 100.0
+
+    bar_ret_bps = float(last_entry.get("net_retail_bps", 0.0) or 0.0)
+    bar_mak_bps = float(last_entry.get("net_maker_bps", 0.0) or 0.0)
+    bar_fund_bps = float(last_entry.get("funding_ret_bps", 0.0) or 0.0)
+
+    # Recover exact bar USD change from post-bar equity and bar return.
+    denom_ret = 1.0 + bar_ret_bps / 10_000.0
+    prev_ret_eq = eq_ret / denom_ret if denom_ret > 0 else eq_ret
+    bar_ret_usd = eq_ret - prev_ret_eq
+    denom_mak = 1.0 + bar_mak_bps / 10_000.0
+    prev_mak_eq = eq_mak / denom_mak if denom_mak > 0 else eq_mak
+    bar_mak_usd = eq_mak - prev_mak_eq
+    bar_fund_usd = prev_ret_eq * (bar_fund_bps / 10_000.0)
+
+    if bar_ret_usd > 0.05:
+        badge = "🟢"
+    elif bar_ret_usd < -0.05:
+        badge = "🔴"
+    else:
+        badge = "⚪️"
+
     top_longs = sorted(
         [(s, v) for s, v in state.w_perp.items() if v > 0.005],
         key=lambda kv: -kv[1],
@@ -611,22 +700,33 @@ def format_telegram_report(state: PortfolioPaperState, last_entry: dict[str, Any
         [(s, v) for s, v in state.w_perp.items() if v < -0.005],
         key=lambda kv: kv[1],
     )[:3]
-    carry_coins = last_entry.get("active_carry_coins", [])
-    long_str = ", ".join(f"{s[:-4]} +{v*100:.1f}%" for s, v in top_longs) or "flat"
-    short_str = ", ".join(f"{s[:-4]} {v*100:.1f}%" for s, v in top_shorts) or "flat"
-    carry_str = ", ".join(s[:-4] for s in carry_coins) or "cash"
+    carry_coins = list(last_entry.get("active_carry_coins") or [])
+    long_str = ", ".join(f"{s[:-4]} (+{v*100:.1f}%)" for s, v in top_longs) or "нет открытых"
+    short_str = ", ".join(f"{s[:-4]} (−{abs(v)*100:.1f}%)" for s, v in top_shorts) or "нет открытых"
+    carry_str = ", ".join(s[:-4] for s in carry_coins) or "в кэше"
+
+    bar_time = _format_msk_4h_window(last_entry.get("bar_ts"))
+    beta_desc = _describe_market_beta(float(state.net_market_beta))
+    beta_sign = f"+{state.net_market_beta:.2f}×" if state.net_market_beta > 0 else (
+        f"−{abs(state.net_market_beta):.2f}×" if state.net_market_beta < 0 else "0.00×"
+    )
+    dd_ret = f"−{abs(state.max_dd_retail_pct):.2f}%" if state.max_dd_retail_pct < 0 else "0.00%"
+    dd_mak = f"−{abs(state.max_dd_maker_pct):.2f}%" if state.max_dd_maker_pct < 0 else "0.00%"
 
     return (
-        f"<b>NeuCast Portfolio V4 ({len(state.symbols)}p Vol-Capped Beta-Neutral, SIM)</b>\n"
-        f"Bar: <code>{last_entry['bar_ts'][:16]}Z</code> (#{state.n_bars_processed})\n"
-        f"Bar PnL: <b>{last_entry['net_retail_bps']:+.2f} bps</b> retail "
-        f"(<code>{last_entry['net_maker_bps']:+.2f} bps</code> maker | fund <code>{last_entry['funding_ret_bps']:+.2f} bps</code>)\n"
-        f"Equity Retail (5bp): <b>${state.equity_retail_usd:,.2f}</b> ({ret_pnl:+.2f}%, DD {state.max_dd_retail_pct:.2f}%)\n"
-        f"Equity Maker (2bp): <b>${state.equity_maker_usd:,.2f}</b> ({mak_pnl:+.2f}%, DD {state.max_dd_maker_pct:.2f}%)\n"
-        f"Risk: Perp <code>{state.gross_perp_leverage:.2f}x</code> | Carry <code>{state.gross_spot_exposure:.2f}x</code> | Beta <code>{state.net_market_beta:+.2f}x</code>\n"
-        f"Top Long: <code>{long_str}</code>\n"
-        f"Top Short: <code>{short_str}</code>\n"
-        f"Carry ({len(carry_coins)}): <code>{carry_str}</code>"
+        f"{badge} <b>Портфель NeuCast (4ч · {len(state.symbols)} пар · симуляция)</b>\n"
+        f"📅 {bar_time} · свеча #{state.n_bars_processed}\n\n"
+        f"💰 <b>За последние 4 часа:</b> <b>{_fmt_signed_usd(bar_ret_usd)}</b> ({_fmt_signed_pct(bar_ret_bps / 100.0)})\n"
+        f"<i>С комиссией мейкера: {_fmt_signed_usd(bar_mak_usd)} · из них фандинг: {_fmt_signed_usd(bar_fund_usd)}</i>\n\n"
+        f"📊 <b>Баланс (старт ${init_cap:,.0f}):</b>\n"
+        f"• Обычный тариф (5 б.п.): <b>${eq_ret:,.2f}</b> ({_fmt_signed_usd(ret_diff_usd)} / {_fmt_signed_pct(ret_pnl_pct)}, просадка {dd_ret})\n"
+        f"• Тариф мейкера (2 б.п.): <b>${eq_mak:,.2f}</b> ({_fmt_signed_usd(mak_diff_usd)} / {_fmt_signed_pct(mak_pnl_pct)}, просадка {dd_mak})\n\n"
+        f"🛡 <b>Нагрузка и риск:</b>\n"
+        f"• Фьючерсы: <b>{state.gross_perp_leverage:.2f}×</b> · Арбитраж фандинга: <b>{state.gross_spot_exposure:.2f}×</b>\n"
+        f"• Перекос к рынку: <b>{beta_desc}</b> ({beta_sign})\n\n"
+        f"📈 <b>Ставки на рост:</b> {html_lib.escape(long_str)}\n"
+        f"📉 <b>Ставки на падение:</b> {html_lib.escape(short_str)}\n"
+        f"💵 <b>Фандинг-корзина ({len(carry_coins)}):</b> {html_lib.escape(carry_str)}"
     )
 
 

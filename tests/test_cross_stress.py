@@ -47,7 +47,7 @@ def test_recovery_after_wick_does_not_revive_stress_account(monkeypatch, tmp_pat
     assert result["stress_unknown_bars"] == 1
     assert result["n_trades_closed"] == 0
     assert 'neucast_hl_cross_stress_equity_usd 0.00' in format_high_leverage_prometheus_metrics([result])
-    assert "bars=2" in format_high_leverage_telegram_report([result])
+    assert "свечей: 2" in format_high_leverage_telegram_report([result])
 
 
 def test_net_carry_short_uses_high_and_spot_low(monkeypatch, tmp_path):

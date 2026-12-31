@@ -17,6 +17,7 @@ same candle, adverse Stop-Loss/Liquidation ALWAYS executes first.
 """
 from __future__ import annotations
 
+import html as html_lib
 import json
 import math
 from dataclasses import dataclass
@@ -1072,33 +1073,75 @@ def format_high_leverage_prometheus_metrics(league_summary: list[dict[str, Any]]
 
 
 def format_high_leverage_telegram_report(league_summary: list[dict[str, Any]]) -> str:
-    """Render HTML Telegram status for /futures (/leverage)."""
-    lines = ["<b>NeuCast High-Leverage Futures League (SIM-ONLY, $10k/bot)</b>"]
+    """Render human-friendly Russian HTML Telegram status for /futures (/leverage)."""
+    bot_names = {
+        "v5_cross_10x": "Портфель 4ч (10× кросс-маржа)",
+        "v52_perp_2x_retail": "Портфель 4ч V5.2 (2× защита)",
+        "v52_cross_3x_fund": "Портфель 4ч V5.2 (3× фонд)",
+        "sniper_20x": "Снайпер 20×",
+        "sniper_50x": "Снайпер 50×",
+    }
+    exit_names = {
+        "TAKE_PROFIT": "Тейк-профит",
+        "STOP_LOSS": "Стоп-лосс",
+        "TIME_EXIT": "Выход по времени",
+        "LIQUIDATED": "Ликвидация",
+        "DATA_GAP": "Разрыв данных",
+    }
+    side_names = {"LONG": "Лонг", "SHORT": "Шорт"}
+
+    lines = [
+        "⚡ <b>Фьючерсы с плечом NeuCast (симуляция)</b>",
+        "<i>Старт $10,000 на каждого бота · реальные ордера не отправляются</i>",
+    ]
     for b in league_summary:
-        wr = f" | WR {b['win_rate_pct']:.1f}%" if b.get("win_rate_pct") is not None else ""
-        activity = f"trades={b['n_trades_closed']}"
-        if b.get("bot_id") == "v5_cross_10x":
-            activity = f"close-only bars={b['n_bars_processed']}"
+        bid = str(b.get("bot_id", ""))
+        title = bot_names.get(bid, html_lib.escape(bid))
+        eq = float(b["equity_usd"])
+        ret_pct = float(b["return_pct"])
+        diff_usd = eq - INITIAL_HL_CAPITAL_USD
+        dot = "🟢" if diff_usd > 0.5 else ("🔴" if diff_usd < -0.5 else "⚪️")
+        diff_str = f"+${diff_usd:,.2f}" if diff_usd > 0.005 else (f"−${abs(diff_usd):,.2f}" if diff_usd < -0.005 else "$0.00")
+        pct_str = f"+{ret_pct:.2f}%" if ret_pct > 0 else (f"−{abs(ret_pct):.2f}%" if ret_pct < 0 else "0.00%")
+        dd_val = float(b["max_dd_pct"])
+        dd_str = f"−{abs(dd_val):.2f}%" if dd_val < 0 else "0.00%"
+        wr = f" · прибыльных {float(b['win_rate_pct']):.1f}%" if b.get("win_rate_pct") is not None else ""
+        if bid == "v5_cross_10x":
+            activity = f"свечей: {int(b['n_bars_processed'])}"
+        else:
+            activity = f"сделок: {int(b['n_trades_closed'])}"
         lines.append(
-            f"\n• <b>{b['bot_id']}</b> ({b['effective_leverage']:.1f}x): "
-            f"<code>${b['equity_usd']:,.2f}</code> (<b>{b['return_pct']:+.2f}%</b>, "
-            f"DD {b['max_dd_pct']:.2f}%, {activity}, "
-            f"open={b['n_active_positions']}, liq={b['n_liquidations']}{wr})"
+            f"\n{dot} <b>{title}</b> ({float(b['effective_leverage']):.1f}×)\n"
+            f"Баланс: <b>${eq:,.2f}</b> ({diff_str} / {pct_str})\n"
+            f"<i>Макс. просадка {dd_str} · {activity} · открыто: {int(b['n_active_positions'])} · ликвидаций: {int(b['n_liquidations'])}{wr}</i>"
         )
         if "stress_equity_usd" in b:
+            s_dd = float(b["stress_max_dd_pct"])
+            s_dd_str = f"−{abs(s_dd):.2f}%" if s_dd < 0 else "0.00%"
+            unk = int(b.get("stress_unknown_bars", 0))
+            unk_str = f" · свечей без теней: {unk}" if unk > 0 else ""
             lines.append(
-                f"  ↳ OHLC stress ${b['stress_equity_usd']:,.2f}, DD {b['stress_max_dd_pct']:.2f}%, "
-                f"unknown bars={b['stress_unknown_bars']}"
+                f"   ⚠️ Стресс по теням свечей: <b>${float(b['stress_equity_usd']):,.2f}</b> (просадка {s_dd_str}{unk_str})"
             )
         for p in b.get("open_positions") or []:
+            sym = html_lib.escape(str(p["symbol"]).replace("USDT", ""))
+            side = side_names.get(str(p.get("side_label", "")), str(p.get("side_label", "")))
+            upnl = float(p.get("unrealized_pnl_usd", 0.0))
+            upnl_str = f"+${upnl:.2f}" if upnl >= 0 else f"−${abs(upnl):.2f}"
             lines.append(
-                f"  ↳ <code>{p['symbol']} {p['horizon']} {p['side_label']} {p['leverage']:.0f}x "
-                f"in={p['entry_price']:.4g} SL={p['sl_price']:.4g} TP={p['tp_price']:.4g} "
-                f"Liq={p['liq_price']:.4g} (${p['margin_usd']:.0f} iso, uPnL={p.get('unrealized_pnl_usd',0):+.2f}$)</code>"
+                f"   • Открыта: <b>{sym}</b> {side} {float(p['leverage']):.0f}× ({html_lib.escape(str(p['horizon']))}) · "
+                f"вход {float(p['entry_price']):.4g}, стоп {float(p['sl_price']):.4g}, цель {float(p['tp_price']):.4g}, "
+                f"ликв. {float(p['liq_price']):.4g} · маржа ${float(p['margin_usd']):.0f} · сейчас <b>{upnl_str}</b>"
             )
         for cl in (b.get("recent_closed") or [])[-2:]:
+            sym = html_lib.escape(str(cl["symbol"]).replace("USDT", ""))
+            side = side_names.get(str(cl.get("side_label", "")), str(cl.get("side_label", "")))
+            reason = exit_names.get(str(cl.get("exit_reason", "")), html_lib.escape(str(cl.get("exit_reason", ""))))
+            pnl = float(cl["net_pnl_usd"])
+            pnl_str = f"+${pnl:.2f}" if pnl >= 0 else f"−${abs(pnl):.2f}"
+            mark = "✅" if pnl >= 0 else "❌"
             lines.append(
-                f"  ✓ <code>{cl['symbol']} {cl['side_label']} {cl['leverage']:.0f}x -> {cl['exit_reason']} "
-                f"{cl['net_pnl_usd']:+.2f}$ ({cl['roi_on_margin_pct']:+.1f}% iso)</code>"
+                f"   {mark} Закрыта: {sym} {side} {float(cl['leverage']):.0f}× → {reason}: "
+                f"<b>{pnl_str}</b> ({float(cl['roi_on_margin_pct']):+.1f}% к марже)"
             )
     return "\n".join(lines)

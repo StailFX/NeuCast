@@ -260,10 +260,10 @@ def test_arena_telegram_futures_command_and_web_integration(tmp_path: Path) -> N
 
     tg_fut = build_command_reply("/futures", state_dir=tmp_path)
     tg_lev = build_command_reply("/leverage", state_dir=tmp_path)
-    assert "High-Leverage Futures League" in tg_fut
-    assert "v5_cross_10x" in tg_fut
-    assert "sniper_20x" in tg_fut
-    assert "sniper_50x" in tg_lev
+    assert "Фьючерсы с плечом NeuCast" in tg_fut
+    assert "Портфель 4ч" in tg_fut
+    assert "Снайпер 20×" in tg_fut
+    assert "Снайпер 50×" in tg_lev
 
     (arena_dir / "arena_state.json").write_text(json.dumps(snap), encoding="utf-8")
     client = TestClient(create_portfolio_web_app(state_dir=tmp_path))

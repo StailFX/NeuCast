@@ -66,16 +66,16 @@ def test_acl_rejects_unauthorized_chat_and_accepts_owner(tmp_path: Path) -> None
     assert ok_good is True
     assert len(replies) == 1
     assert "$10,125.50" in replies[0][1]
-    assert "NeuCast Portfolio V4" in replies[0][1]
+    assert "Портфель NeuCast" in replies[0][1]
 
 
 def test_all_commands_render_cleanly(tmp_path: Path) -> None:
     _seed_state(tmp_path)
     pos = build_command_reply("/positions", state_dir=tmp_path)
-    assert "Top Longs" in pos and "BTC" in pos and "ETH" in pos and "Carry" in pos
+    assert "Ставки на рост" in pos and "BTC" in pos and "ETH" in pos and "Арбитраж фандинга" in pos
 
     led = build_command_reply("/ledger", state_dir=tmp_path)
-    assert "Last 6 Closed 4h Bars" in led and "+3.9bp" in led
+    assert "Последние 6 свечей портфеля" in led and "+0.04%" in led
 
     stat = build_command_reply(
         "/status",
@@ -83,7 +83,7 @@ def test_all_commands_render_cleanly(tmp_path: Path) -> None:
         service_probe=lambda units: {u: "active" for u in units},
         metrics_probe=lambda: {"neucast_hf_ws_frames_total": 123456.0, "neucast_hf_ws_reconnects_total": 0.0},
     )
-    assert "123,456" in stat and "neucast-highfreq.service" in stat
+    assert "123,456" in stat and "Приём стакана Binance" in stat
 
     hlp = build_command_reply("/help", state_dir=tmp_path)
     assert "/portfolio" in hlp and "/positions" in hlp and "/ml" in hlp
@@ -113,16 +113,16 @@ def test_all_commands_render_cleanly(tmp_path: Path) -> None:
     (tmp_path / "ml_live_state.json").write_text(json.dumps(ml_seed), encoding="utf-8")
 
     ml_rep = build_command_reply("/ml", state_dir=tmp_path)
-    assert "ETHUSDT_1m" in ml_rep and "58.2%" in ml_rep and "LONG" in ml_rep
+    assert "ETH (1м)" in ml_rep and "58.2%" in ml_rep and "Рост" in ml_rep
 
     dr_rep = build_command_reply("/drift", state_dir=tmp_path)
-    assert "ETHUSDT" in dr_rep and "med_ks=0.084" in dr_rep
+    assert "ETH" in dr_rep and "0.084" in dr_rep
 
     oi_rep = build_command_reply("/oi", state_dir=tmp_path)
-    assert "47 pairs" in oi_rep and "BTC" in oi_rep
+    assert "47 пар" in oi_rep and "BTC" in oi_rep
 
     sq_empty = build_command_reply("/squeezes", state_dir=tmp_path)
-    assert "Squeeze Radar" in sq_empty
+    assert "Радар сквизов" in sq_empty
 
     fc_rep = build_command_reply(
         "/forecast NVDA",
@@ -142,4 +142,4 @@ def test_all_commands_render_cleanly(tmp_path: Path) -> None:
             "oos_metrics": {"mape_pct": 2.31, "r2": 0.9429, "conformal_90_coverage_pct": 93.4},
         },
     )
-    assert "NVDA" in fc_rep and "$148.20" in fc_rep and "LONG" in fc_rep
+    assert "NVDA" in fc_rep and "$148.20" in fc_rep and "Покупка" in fc_rep

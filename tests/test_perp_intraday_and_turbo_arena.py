@@ -232,8 +232,8 @@ def test_mm_rebate_tier_backfill_and_4h_35x_turbo_causal_replay(tmp_path: Path) 
     assert 'neucast_arena_equity_usd{horizon="1m",tier="mm_rebate_05bp"}' in prom
     assert 'neucast_arena_equity_usd{horizon="4h_35x",tier="vip_maker"}' in prom
     tg = format_arena_telegram_digest(snap)
-    assert "4h Turbo" in tg
-    assert "MM-0.5bp" in tg
+    assert "Портфель 4ч Турбо" in tg
+    assert "фонд/MM" in tg
 
 
 @pytest.mark.parametrize("bar_seconds", [900, 3600])
