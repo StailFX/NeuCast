@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any, NamedTuple
 
 from app.highfreq import forward_runner, multi_horizon_arena as arena
+from app.highfreq.forward_hft import FEES, SLIP_BPS
 from app.highfreq.futures_runner import fetch_rest_mark_prices
 from app.highfreq.stream.book_seeder import BookReseedController
 from app.highfreq.stream.bridge import StreamBridge
@@ -84,11 +85,17 @@ class StreamingDaemon:
                  rust_models: bool = False, fast_feeds: bool = False, fast_spot: bool = False,
                  book_ticker_standalone: bool = False, auto_watermark_ms: int | None = None,
                  perp_ws_klines: bool = False, risk_guard: bool = False,
+                 oi_refresh_sec: float = 300.0, sim_variant: str = "books",
                  hft_weights_root: Path = arena.DEFAULT_HFT_WEIGHTS, perp_weights_root: Path = arena.DEFAULT_PERP_WEIGHTS) -> None:
         if auto_watermark_ms is not None and (
             isinstance(auto_watermark_ms, bool) or not isinstance(auto_watermark_ms, int) or not 10 <= auto_watermark_ms <= 1000
         ):
             raise ValueError(f"auto_watermark_ms must be an int in [10, 1000], got {auto_watermark_ms!r}")
+        if not _finite_number(oi_refresh_sec) or oi_refresh_sec <= 0:
+            raise ValueError("oi_refresh_sec must be positive and finite")
+        if sim_variant not in ("books", "gated"):
+            raise ValueError("sim_variant must be 'books' or 'gated'")
+        self.oi_refresh_sec, self.sim_variant = oi_refresh_sec, sim_variant
         self.dsn, self.root, self.prom_out, self.binary = dsn, Path(root), prom_out, binary
         self.native_ws, self.sim_execution, self.compact_bars = native_ws, sim_execution, compact_bars
         self.rust_models, self.fast_feeds, self.fast_spot = rust_models, fast_feeds, fast_spot
@@ -166,6 +173,21 @@ class StreamingDaemon:
             q = self._quote_for_risk(sym, risk_now_ms)
             if q is not None:
                 self.risk.update_mark(sym, mid_price=q[0], quote_age_ms=q[2], now_ms=risk_now_ms)
+
+    def _gated_signal(self, signal: dict[str, Any], decision_ms: int) -> dict[str, Any]:
+        """Mirror forward_hft._fill using this journal's actual SIM inventory."""
+        assert self.journal is not None
+        sym = signal["symbol"]
+        old = self.journal.position_weight(sym, signal["horizon"])
+        target = signal.get("gated_weight", signal["weight"])
+        if old * target < 0 or abs(target) > abs(old):
+            quote = self._quote_for_risk(sym, decision_ms)
+            # A snapshot mid has no spread. Only reduce exposure until a live quote arrives.
+            spread = quote[1] if quote and quote[1] > 0 else math.inf
+            cost = spread + 2 * (SLIP_BPS + FEES["maker"])
+            if signal["pred_bps"] * (1 if target > 0 else -1) <= cost:
+                target = 0.0 if old * target < 0 else old
+        return dict(signal, weight=target)
 
     def _risk_filter_signals(
         self, fresh: list[dict[str, Any]], decision_ms: int,
@@ -264,7 +286,7 @@ class StreamingDaemon:
             int(decision_wall_ms // 1000),
             max((int(r["close_sec"]) for r in rows), default=0),
         )
-        candidates = forward_runner.decisions(patched, [], decision_sec)
+        candidates = forward_runner.decisions(patched, list(self.oi_radar), decision_sec)
         for s in candidates:
             if s["horizon"] == "1h":
                 s["tox"] = bool(tox_cache.get(f"{s['symbol']}:{int(s['close_sec'])}", False))
@@ -307,9 +329,13 @@ class StreamingDaemon:
             assert self.db is not None and self.state is not None
             started = time.perf_counter_ns()
             overlay = None
+            ws_deadline = None
+            hourly_close = None
             if event.get("horizon") == "15m":
+                close = int(event["close_sec"])
+                if close % 3600 == 0:
+                    hourly_close = close
                 if self.perp_history_cache is not None:
-                    close = int(event["close_sec"])
                     # Both intervals close together on the hour. Share one wait budget.
                     ws_deadline = time.monotonic() + 0.35
                     await self.perp_history_cache.wait_for_ws_close("15m", MAJORS, close - 900, close * 1000)
@@ -318,27 +344,13 @@ class StreamingDaemon:
                         history_cache=self.perp_history_cache,
                     )
                 else:
-                    overlay = await fetch_15m_perp_overlay(self.cache, event.get("bars", {}), int(event["close_sec"]))
+                    overlay = await fetch_15m_perp_overlay(self.cache, event.get("bars", {}), close)
             evaluate_start = time.perf_counter_ns()
             rows = self.cache.evaluate_hft_bar_close(event, self.state["hft"], self.oi_radar, perp_15m_data=overlay)
             elapsed = time.perf_counter_ns() - evaluate_start
             timing_hz = rows[0]["horizon"] if rows else None
             timing_path = "rust_model" if "predictions" in event else ("rust" if "features" in event else "legacy")
-            if event.get("horizon") == "15m" and int(event["close_sec"]) % 3600 == 0:
-                if self.perp_history_cache is not None:
-                    await self.perp_history_cache.wait_for_ws_close(
-                        "1h", arena.DEFAULT_UNIVERSE_15, close - 3600, close * 1000,
-                        timeout_sec=ws_deadline - time.monotonic(),
-                    )
-                    rows.extend(await fetch_1h_perp_signals(
-                        self.cache, close,
-                        history_cache=self.perp_history_cache,
-                    ))
-                else:
-                    rows.extend(await fetch_1h_perp_signals(
-                        self.cache, int(event["close_sec"]),
-                    ))
-            if not rows:
+            if not rows and hourly_close is None:
                 return
             async with self._state_lock:
                 if self.stop.is_set():
@@ -352,8 +364,10 @@ class StreamingDaemon:
                 decision_ms = int(time.time() * 1000)
                 infer_ms = (time.perf_counter_ns() - started) / 1_000_000.0
                 dispatched_any = False
-                if self.journal is not None and self.bridge is not None:
+                if rows and self.journal is not None and self.bridge is not None:
                     fresh = self._prepare_fresh_signals(rows, decision_ms, infer_ms)
+                    if self.sim_variant == "gated":
+                        fresh = [self._gated_signal(signal, decision_ms) for signal in fresh]
                     target_signals, approved_units = self._risk_filter_signals(fresh, decision_ms)
                     targets = self.journal.targets(target_signals, decision_ms)
                     for target in targets:
@@ -378,23 +392,60 @@ class StreamingDaemon:
                             raise
                 if self.stop.is_set():
                     return
-                try:
-                    record_decisions(self.db, self.state, rows, [], decision_wall_ms=decision_ms, infer_ms=infer_ms)
-                except BaseException:
-                    if dispatched_any:
-                        self.stop.set()
-                    raise
-                self._metrics()
+                if rows:
+                    try:
+                        record_decisions(self.db, self.state, rows, list(self.oi_radar),
+                                         decision_wall_ms=decision_ms, infer_ms=infer_ms)
+                    except BaseException:
+                        if dispatched_any:
+                            self.stop.set()
+                        raise
+                # Publish tox_15m before scheduling the independent hourly decision.
+                if hourly_close is not None:
+                    self._track_bar(asyncio.create_task(self._on_1h_bar_close(hourly_close, ws_deadline)))
+                if rows:
+                    self._metrics()
             await self._maybe_reload_rust_models()
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001
             LOG.exception("stream bar handling failed: %s", exc)
 
-    def _schedule_bar(self, event: dict[str, Any]) -> None:
-        task = asyncio.create_task(self._on_bar(event))
+    async def _on_1h_bar_close(self, close_sec: int, ws_deadline: float | None) -> None:
+        try:
+            if self.stop.is_set():
+                return
+            started = time.perf_counter_ns()
+            if self.perp_history_cache is not None:
+                assert ws_deadline is not None
+                await self.perp_history_cache.wait_for_ws_close(
+                    "1h", arena.DEFAULT_UNIVERSE_15, close_sec - 3600, close_sec * 1000,
+                    timeout_sec=ws_deadline - time.monotonic(),
+                )
+                rows = await fetch_1h_perp_signals(self.cache, close_sec, history_cache=self.perp_history_cache)
+            else:
+                rows = await fetch_1h_perp_signals(self.cache, close_sec)
+            if not rows:
+                return
+            async with self._state_lock:
+                if self.stop.is_set():
+                    return
+                assert self.db is not None and self.state is not None
+                record_decisions(self.db, self.state, rows, list(self.oi_radar),
+                                 decision_wall_ms=int(time.time() * 1000),
+                                 infer_ms=(time.perf_counter_ns() - started) / 1_000_000.0)
+                self._metrics()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            LOG.exception("stream 1h bar handling failed: %s", exc)
+
+    def _track_bar(self, task: asyncio.Task[None]) -> None:
         self._bar_tasks.add(task)
         task.add_done_callback(self._bar_tasks.discard)
+
+    def _schedule_bar(self, event: dict[str, Any]) -> None:
+        self._track_bar(asyncio.create_task(self._on_bar(event)))
 
     async def _on_message(self, message: dict[str, Any]) -> None:
         mtype = message.get("type")
@@ -532,6 +583,8 @@ class StreamingDaemon:
 
     async def _serve(self, bridge: StreamBridge) -> None:
         tasks = [asyncio.create_task(self._reader(bridge)), asyncio.create_task(self._mark_fallback(bridge))]
+        if self.dsn:
+            tasks.append(asyncio.create_task(self._oi_refresh_loop()))
         auto_wm_task: asyncio.Task[None] | None = None
         if self.auto_watermark_ms is None:
             tasks.append(asyncio.create_task(self._watermarks(bridge)))
@@ -567,6 +620,30 @@ class StreamingDaemon:
             for task in tasks + list(self._bar_tasks):
                 task.cancel()
             await asyncio.gather(*tasks, *self._bar_tasks, return_exceptions=True)
+
+    async def _refresh_oi_radar(self) -> None:
+        try:
+            radar = await fetch_oi_radar(self.dsn)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            LOG.warning("OI radar refresh failed, retaining previous data: %s", exc)
+            return
+        # The seed helper also returns [] on query errors. Consumers enforce the TTL.
+        if not radar:
+            LOG.warning("OI radar refresh returned no rows, retaining previous data")
+            return
+        # Keep the native preview and the subsequent SQLite commit on the same radar.
+        async with self._state_lock:
+            self.oi_radar = radar
+
+    async def _oi_refresh_loop(self) -> None:
+        while not self.stop.is_set():
+            try:
+                await asyncio.wait_for(self.stop.wait(), timeout=self.oi_refresh_sec)
+            except asyncio.TimeoutError:
+                if not self.stop.is_set():
+                    await self._refresh_oi_radar()
 
     async def _watermarks(self, bridge: StreamBridge) -> None:
         while not self.stop.is_set():
@@ -634,7 +711,10 @@ class StreamingDaemon:
         try:
             self.state = load_state(self.db)
             if self.sim_execution:
-                self.journal = ExecutionJournal(self.root)
+                if self.sim_variant == "gated":
+                    self.journal = ExecutionJournal(self.root, filename="sim_execution_gated.jsonl")
+                else:
+                    self.journal = ExecutionJournal(self.root)
             if self.risk_guard:
                 if not self.sim_execution:
                     LOG.warning("NEUCAST_RISK_GUARD=1 enabled without NEUCAST_SIM_EXECUTION=1; risk guard will only export metrics")
@@ -648,7 +728,8 @@ class StreamingDaemon:
                 )
             async with StreamBridge(self.binary) as bridge:
                 self.bridge = bridge
-                self.oi_radar = await fetch_oi_radar(self.dsn)
+                if self.dsn:
+                    await self._refresh_oi_radar()
                 await seed_bridge(bridge, self.dsn)
                 await self._start_native(bridge)
                 await self._serve(bridge)
@@ -678,6 +759,7 @@ def main() -> None:
             dsn, root=args.root, prom_out=args.prom_out, binary=args.binary,
             native_ws=os.getenv("NEUCAST_NATIVE_WS") == "1",
             sim_execution=os.getenv("NEUCAST_SIM_EXECUTION") == "1",
+            sim_variant=os.getenv("NEUCAST_SIM_VARIANT", "books"),
             compact_bars=os.getenv("NEUCAST_COMPACT_BARS") == "1",
             rust_models=os.getenv("NEUCAST_RUST_MODELS") == "1",
             fast_feeds=os.getenv("NEUCAST_FAST_FEEDS") == "1",

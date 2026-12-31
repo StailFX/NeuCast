@@ -60,14 +60,14 @@ def _validate(row):
 class ExecutionJournal:
     """Only durably recorded outcomes advance positions. Never replay pending intents."""
 
-    def __init__(self, root: Path):
+    def __init__(self, root: Path, filename: str = "sim_execution.jsonl"):
         root.mkdir(parents=True, exist_ok=True)
         self._positions = {}
         self._seen = {}
         self._pending = {}
         self._counts = dict.fromkeys(_STATUSES, 0)
         self._lags = {}
-        self._file = (root / "sim_execution.jsonl").open("a+b")
+        self._file = (root / filename).open("a+b")
         try:
             fcntl.flock(self._file, fcntl.LOCK_EX | fcntl.LOCK_NB)
             self._file.seek(0)
@@ -92,6 +92,10 @@ class ExecutionJournal:
     def positions_units(self) -> dict[tuple[str, str], float]:
         """Return durable SIM positions as {(symbol, horizon): units}."""
         return {key: float(units) for key, (_, units) in self._positions.items() if units != 0.0}
+
+    def position_weight(self, symbol: str, horizon: str) -> float:
+        """Return the last durable weight, excluding pending targets."""
+        return self._positions.get((symbol, horizon), (0.0, 0.0))[0]
 
     def would_target(self, signal: dict, decision_ms: int) -> bool:
         """Return True if signal would produce a new sim_target without mutating pending state."""

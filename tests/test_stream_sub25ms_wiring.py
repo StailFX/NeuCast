@@ -496,8 +496,13 @@ def test_daemon_1h_perp_preserves_full_15_symbol_universe(tmp_path: Path, monkey
     monkeypatch.setattr("app.highfreq.stream.daemon.fetch_15m_perp_overlay", fake_15m)
     monkeypatch.setattr("app.highfreq.stream.daemon.fetch_1h_perp_signals", fake_1h)
     monkeypatch.setattr(daemon.cache, "evaluate_hft_bar_close", lambda *_a, **_kw: [])
+
+    async def replay():
+        await daemon._on_bar({"type": "bar_closed", "horizon": "15m", "close_sec": 3600, "bars": {}})
+        await asyncio.gather(*daemon._bar_tasks)
+
     try:
-        asyncio.run(daemon._on_bar({"type": "bar_closed", "horizon": "15m", "close_sec": 3600, "bars": {}}))
+        asyncio.run(replay())
         assert len(seen_kwargs) == 1
         assert "symbols" not in seen_kwargs[0]
         assert seen_kwargs[0]["history_cache"] is daemon.perp_history_cache
@@ -755,6 +760,7 @@ def test_daemon_waits_for_late_ws_close_then_matches_cold_rest(tmp_path, monkeyp
             for sym in symbols:
                 assert ingest_ws_kline_message(hc, _kline_row_to_ws_msg(sym, interval, klines[sym][168]))
         await task
+        await asyncio.gather(*daemon._bar_tasks)
         return time.monotonic() - started
 
     try:

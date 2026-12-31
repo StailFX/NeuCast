@@ -48,6 +48,21 @@ def _dist(samples: list[float], *, signed: bool = False) -> dict[str, Any]:
     return {"count": len(vals), "min": vals[0], "p50": q(0.50), "p95": q(0.95), "p99": q(0.99), "max": vals[-1], "mean": sum(vals) / len(vals)}
 
 
+def _funding_marks(db: sqlite3.Connection, start_sec: int, end_sec: int) -> list[dict]:
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='funding_marks'").fetchone():
+        return []  # Legacy V3 ledger, opened read-only.
+    marks = []
+    for symbol in SYMBOLS:
+        # Carry in the last announced rate and mark for positions held across the window start.
+        rows = db.execute(
+            "SELECT payload FROM funding_marks WHERE symbol=? AND ts_sec < ? AND ts_sec >= COALESCE("
+            "(SELECT MAX(ts_sec) FROM funding_marks WHERE symbol=? AND ts_sec < ?), ?)",
+            (symbol, end_sec, symbol, start_sec, start_sec),
+        )
+        marks.extend(json.loads(payload) for (payload,) in rows)
+    return marks
+
+
 def _read_inputs(sqlite_path: Path, sim_path: Path, *, start_sec: int, end_sec: int) -> tuple[list[dict], list[dict], list[dict], list[dict], list[dict]]:
     escaped = str(sqlite_path).replace("%", "%25").replace("?", "%3f").replace("#", "%23")
     with closing(sqlite3.connect(f"file:{escaped}?mode=ro", timeout=5.0, uri=True)) as db:
@@ -58,10 +73,11 @@ def _read_inputs(sqlite_path: Path, sim_path: Path, *, start_sec: int, end_sec: 
                 raise ValueError("Refusing incompatible forward stream v3 state")
             raw_signals = db.execute("SELECT symbol, hz, close_sec, payload FROM signals WHERE close_sec >= ? AND close_sec < ?", (start_sec, end_sec)).fetchall()
             raw_events = db.execute("SELECT payload FROM events ORDER BY id").fetchall()
+            quotes = _funding_marks(db, start_sec, end_sec)
         except sqlite3.DatabaseError as exc:
             raise ValueError("Incompatible forward stream v3 SQLite ledger") from exc
     signals = [dict(item, symbol=sym or item.get("symbol"), horizon=hz or item.get("horizon"), close_sec=csec) for sym, hz, col_close, payload in raw_signals if isinstance(item := json.loads(payload), dict) and _is_int(csec := col_close if _is_int(col_close) else item.get("close_sec")) and start_sec <= csec < end_sec]
-    events, quotes = [], []
+    events = []
     for (payload,) in raw_events:
         ev = json.loads(payload)
         if not isinstance(ev, dict):

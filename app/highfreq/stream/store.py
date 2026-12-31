@@ -13,10 +13,13 @@ from app.highfreq.sniper_v2 import step_sniper
 SCHEMA = "neucast.forward.stream.v3"
 DEFAULT_ROOT = Path("/var/lib/neucast-forward-stream")
 _QUOTE_KEYS = {"symbol", "ts_sec", "microprice", "spread_bps", "mark_price", "funding_rate", "next_funding_ms"}
+_MARK_INTERVAL_SEC = 300
 _DDL = (
     "CREATE TABLE IF NOT EXISTS snapshot (id INTEGER PRIMARY KEY, payload TEXT NOT NULL)",
     "CREATE TABLE IF NOT EXISTS signals (symbol TEXT, hz TEXT, close_sec INTEGER, payload TEXT NOT NULL, PRIMARY KEY(symbol,hz,close_sec))",
     "CREATE TABLE IF NOT EXISTS events (id INTEGER PRIMARY KEY, payload TEXT NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS funding_marks (symbol TEXT NOT NULL, ts_sec INTEGER NOT NULL, "
+    "payload TEXT NOT NULL, PRIMARY KEY(symbol, ts_sec))",
 )
 
 def _check(state: dict) -> None:
@@ -108,7 +111,23 @@ def record_quotes(db: sqlite3.Connection, state: dict, ticks: list[dict], *, now
     state["updated_sec"] = int(now_sec)
     if valid_ticks:
         state["cursor"] = valid_ticks[-1]["ts_sec"]
-    if events or flush_snapshot:
+    last_marks = state.get("last_funding_marks", {}).copy()
+    marks = []
+    for tick in valid_ticks:
+        sym, ts, due = tick["symbol"], tick["ts_sec"], tick["next_funding_ms"]
+        if sym in last_marks:
+            last_ts, last_due = last_marks[sym]
+            if ts < last_ts or (due == last_due and ts - last_ts < _MARK_INTERVAL_SEC):
+                continue
+        marks.append((sym, ts, forward_runner.encode({key: tick[key] for key in _QUOTE_KEYS})))
+        last_marks[sym] = [ts, due]
+    if events or flush_snapshot or marks:
+        # Publish the throttle cursor only after both SQLite writes commit.
+        snapshot = dict(state, last_funding_marks=last_marks) if marks else state
         with db:
-            _persist(db, state, events, observed_ms=observed_ms)
+            if marks:
+                db.executemany("INSERT OR REPLACE INTO funding_marks(symbol, ts_sec, payload) VALUES(?,?,?)", marks)
+            _persist(db, snapshot, events, observed_ms=observed_ms)
+        if marks:
+            state.update(snapshot)
     return events
