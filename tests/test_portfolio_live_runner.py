@@ -155,3 +155,47 @@ def test_telegram_notify_fires_only_on_new_bar_and_web_api_serves_state(tmp_path
     assert len(led) == 1
     html = client.get("/").text
     assert "NeuCast Commercial Portfolio V4" in html
+
+
+def test_telegram_report_includes_all_six_horizons_when_arena_exists(tmp_path: Path) -> None:
+    from app.highfreq.portfolio_live_runner import format_telegram_report, load_arena_horizons_summary
+
+    arena_dir = tmp_path / "arena"
+    arena_dir.mkdir(parents=True, exist_ok=True)
+    (arena_dir / "arena_state.json").write_text(
+        json.dumps({
+            "horizons_summary": [
+                {"horizon": "1m", "return_retail_pct": -14.27, "return_mm_rebate_pct": 3.16},
+                {"horizon": "5m", "return_retail_pct": -15.07, "return_mm_rebate_pct": 6.40},
+                {"horizon": "15m", "return_retail_pct": -4.97, "return_mm_rebate_pct": 1.58},
+                {"horizon": "1h", "return_retail_pct": 0.24, "return_maker_pct": 0.44},
+                {"horizon": "4h", "return_retail_pct": -0.07, "return_maker_pct": -0.004},
+                {"horizon": "1d", "return_retail_pct": -1.14, "return_maker_pct": -1.07},
+            ]
+        }),
+        encoding="utf-8",
+    )
+    state = load_paper_state(tmp_path / "missing.json", initial_capital_usd=10_000.0)
+    state.n_bars_processed = 35
+    state.equity_retail_usd = 9_992.66
+    state.equity_maker_usd = 9_999.63
+    entry = {
+        "bar_ts": "2026-12-31T04:00:00+00:00",
+        "net_retail_bps": 1.07,
+        "net_maker_bps": 1.14,
+        "funding_ret_bps": 0.80,
+        "active_carry_coins": ["BTCUSDT", "ETHUSDT"],
+    }
+    msg = format_telegram_report(state, entry, arena_horizons=load_arena_horizons_summary(tmp_path))
+    assert "Горизонт 4ч" in msg
+    assert "Срез по всем 6 горизонтам" in msg
+    for marker in ("<b>1м</b>", "<b>5м</b>", "<b>15м</b>", "<b>1ч</b>", "<b>4ч</b>", "<b>1д</b>"):
+        assert marker in msg
+    assert len(msg) < 4096
+
+    # Corrupt arena_state.json degrades safely to 4h-only report without raising
+    (arena_dir / "arena_state.json").write_text("{corrupt", encoding="utf-8")
+    assert load_arena_horizons_summary(tmp_path) == []
+    fallback = format_telegram_report(state, entry, arena_horizons=load_arena_horizons_summary(tmp_path))
+    assert "Горизонт 4ч" in fallback
+    assert "Срез по всем 6 горизонтам" not in fallback

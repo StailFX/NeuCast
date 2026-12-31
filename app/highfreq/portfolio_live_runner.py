@@ -662,8 +662,98 @@ def _describe_market_beta(beta: float) -> str:
     return "умеренный в падение"
 
 
-def format_telegram_report(state: PortfolioPaperState, last_entry: dict[str, Any]) -> str:
-    """Build a human-friendly Russian HTML Telegram summary for a closed 4h bar."""
+_HORIZON_META: dict[str, tuple[str, str, str, bool]] = {
+    "1m": ("1м", "скальпинг стакана · 3 пары", "только фонд", True),
+    "5m": ("5м", "интрадей стакана · 3 пары", "только фонд", True),
+    "15m": ("15м", "фьюч+стакан · 3 пары", "только фонд", True),
+    "1h": ("1ч", "свинг · 15 фьючерсов", "рабочий", False),
+    "4h": ("4ч", "главный портфель · 47 пар", "главный", False),
+    "1d": ("1д", "мультиактив · 27 активов", "тест", False),
+}
+_HORIZON_ORDER: tuple[str, ...] = ("1m", "5m", "15m", "1h", "4h", "1d")
+
+
+def _safe_finite_float(val: Any) -> float | None:
+    if isinstance(val, bool) or val is None:
+        return None
+    try:
+        num = float(val)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return num if math.isfinite(num) else None
+
+
+def load_arena_horizons_summary(state_dir: Path | None) -> list[dict[str, Any]]:
+    """Read latest multi-horizon summary rows from ``<state_dir>/arena/arena_state.json``."""
+    if state_dir is None:
+        return []
+    path = state_dir / "arena" / "arena_state.json"
+    if not path.exists():
+        return []
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError):
+        return []
+    if not isinstance(raw, dict):
+        return []
+    rows = raw.get("horizons_summary")
+    if not isinstance(rows, list):
+        return []
+    return [r for r in rows if isinstance(r, dict) and isinstance(r.get("horizon"), str)]
+
+
+def _format_all_horizons_block(
+    horizons: list[dict[str, Any]],
+    *,
+    live_4h_ret_pct: float | None = None,
+    live_4h_mak_pct: float | None = None,
+) -> str:
+    by_h: dict[str, dict[str, Any]] = {}
+    for row in horizons:
+        key = str(row.get("horizon", "")).strip().lower()
+        if key in _HORIZON_META and key not in by_h:
+            by_h[key] = row
+    if not by_h:
+        return ""
+
+    lines = ["⏱ <b>Срез по всем 6 горизонтам сейчас (старт $10,000):</b>"]
+    for key in _HORIZON_ORDER:
+        row = by_h.get(key)
+        if row is None:
+            continue
+        tf_ru, desc, tag, show_mm = _HORIZON_META[key]
+        if key == "4h" and live_4h_ret_pct is not None and live_4h_mak_pct is not None:
+            ret_pct = live_4h_ret_pct
+            alt_pct = live_4h_mak_pct
+            alt_label = "Мейкер"
+        else:
+            ret_pct = _safe_finite_float(row.get("return_retail_pct"))
+            alt_pct = _safe_finite_float(
+                row.get("return_mm_rebate_pct") if show_mm else row.get("return_maker_pct")
+            )
+            alt_label = "Фонд/ММ" if show_mm else "Мейкер"
+
+        ret_str = _fmt_signed_pct(ret_pct) if ret_pct is not None else "н/д"
+        alt_str = _fmt_signed_pct(alt_pct) if alt_pct is not None else "н/д"
+        lines.append(
+            f"• <b>{tf_ru}</b> ({desc}): "
+            f"Розница <b>{ret_str}</b> · {alt_label} <b>{alt_str}</b> <i>[{tag}]</i>"
+        )
+
+    lines.append(
+        "<i>Автоотчёт приходит каждые 4ч по закрытию свечи 4ч + срез всех горизонтов. "
+        "Детали: /arena · /futures</i>"
+    )
+    return "\n".join(lines)
+
+
+def format_telegram_report(
+    state: PortfolioPaperState,
+    last_entry: dict[str, Any],
+    *,
+    arena_horizons: list[dict[str, Any]] | None = None,
+) -> str:
+    """Build a human-friendly Russian HTML Telegram summary for a closed 4h bar + all horizons."""
     init_cap = float(state.initial_capital_usd or 10_000.0)
     eq_ret = float(state.equity_retail_usd)
     eq_mak = float(state.equity_maker_usd)
@@ -713,21 +803,29 @@ def format_telegram_report(state: PortfolioPaperState, last_entry: dict[str, Any
     dd_ret = f"−{abs(state.max_dd_retail_pct):.2f}%" if state.max_dd_retail_pct < 0 else "0.00%"
     dd_mak = f"−{abs(state.max_dd_maker_pct):.2f}%" if state.max_dd_maker_pct < 0 else "0.00%"
 
-    return (
-        f"{badge} <b>Портфель NeuCast (4ч · {len(state.symbols)} пар · симуляция)</b>\n"
-        f"📅 {bar_time} · свеча #{state.n_bars_processed}\n\n"
-        f"💰 <b>За последние 4 часа:</b> <b>{_fmt_signed_usd(bar_ret_usd)}</b> ({_fmt_signed_pct(bar_ret_bps / 100.0)})\n"
+    report = (
+        f"{badge} <b>Портфель NeuCast · Горизонт 4ч ({len(state.symbols)} пар · симуляция)</b>\n"
+        f"📅 Закрыта 4ч свеча #{state.n_bars_processed} · {bar_time}\n\n"
+        f"💰 <b>За последние 4 часа (горизонт 4ч):</b> <b>{_fmt_signed_usd(bar_ret_usd)}</b> ({_fmt_signed_pct(bar_ret_bps / 100.0)})\n"
         f"<i>С комиссией мейкера: {_fmt_signed_usd(bar_mak_usd)} · из них фандинг: {_fmt_signed_usd(bar_fund_usd)}</i>\n\n"
-        f"📊 <b>Баланс (старт ${init_cap:,.0f}):</b>\n"
+        f"📊 <b>Баланс 4ч портфеля (старт ${init_cap:,.0f}):</b>\n"
         f"• Обычный тариф (5 б.п.): <b>${eq_ret:,.2f}</b> ({_fmt_signed_usd(ret_diff_usd)} / {_fmt_signed_pct(ret_pnl_pct)}, просадка {dd_ret})\n"
         f"• Тариф мейкера (2 б.п.): <b>${eq_mak:,.2f}</b> ({_fmt_signed_usd(mak_diff_usd)} / {_fmt_signed_pct(mak_pnl_pct)}, просадка {dd_mak})\n\n"
-        f"🛡 <b>Нагрузка и риск:</b>\n"
+        f"🛡 <b>Нагрузка и риск (4ч портфель):</b>\n"
         f"• Фьючерсы: <b>{state.gross_perp_leverage:.2f}×</b> · Арбитраж фандинга: <b>{state.gross_spot_exposure:.2f}×</b>\n"
         f"• Перекос к рынку: <b>{beta_desc}</b> ({beta_sign})\n\n"
-        f"📈 <b>Ставки на рост:</b> {html_lib.escape(long_str)}\n"
-        f"📉 <b>Ставки на падение:</b> {html_lib.escape(short_str)}\n"
+        f"📈 <b>Ставки на рост (4ч):</b> {html_lib.escape(long_str)}\n"
+        f"📉 <b>Ставки на падение (4ч):</b> {html_lib.escape(short_str)}\n"
         f"💵 <b>Фандинг-корзина ({len(carry_coins)}):</b> {html_lib.escape(carry_str)}"
     )
+    horizons_block = _format_all_horizons_block(
+        arena_horizons or [],
+        live_4h_ret_pct=ret_pnl_pct,
+        live_4h_mak_pct=mak_pnl_pct,
+    )
+    if horizons_block:
+        report += "\n\n" + horizons_block
+    return report
 
 
 def send_telegram_notification(
@@ -801,7 +899,11 @@ def run_once(
         _atomic_write_text(state_path, json.dumps(state.to_dict(), indent=2, ensure_ascii=False) + "\n")
 
         if notify_telegram:
-            msg = format_telegram_report(state, new_entries[-1])
+            msg = format_telegram_report(
+                state,
+                new_entries[-1],
+                arena_horizons=load_arena_horizons_summary(state_dir),
+            )
             sender = telegram_sender or send_telegram_notification
             sender(msg)
 
@@ -871,7 +973,13 @@ def main() -> None:
                 lines = [ln for ln in ledger_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
                 if lines:
                     last_entry = json.loads(lines[-1])
-            ok = send_telegram_notification(format_telegram_report(state, last_entry))
+            ok = send_telegram_notification(
+                format_telegram_report(
+                    state,
+                    last_entry,
+                    arena_horizons=load_arena_horizons_summary(args.state_dir),
+                )
+            )
             logger.info("Sent manual Telegram status snapshot: ok=%s", ok)
 
 

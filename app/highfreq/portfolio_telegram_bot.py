@@ -38,6 +38,7 @@ from app.highfreq.portfolio_live_runner import (
     _format_msk_4h_window,
     _format_msk_ts,
     format_telegram_report,
+    load_arena_horizons_summary,
     load_paper_state,
 )
 
@@ -164,7 +165,11 @@ def build_command_reply(
             "active_carry_coins": sorted(s for s, v in state.w_carry.items() if v > 0.0),
         }
         return (
-            format_telegram_report(state, last_entry)
+            format_telegram_report(
+                state,
+                last_entry,
+                arena_horizons=load_arena_horizons_summary(state_dir),
+            )
             + f"\n\n📊 <a href=\"{html_lib.escape(DASHBOARD_URL)}\">Открыть веб-терминал</a>"
         )
 
