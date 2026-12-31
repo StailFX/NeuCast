@@ -1553,8 +1553,8 @@ async def _render_success_result(async_result, request, db, user, role):
             "error": result["error"], "ensemble": True,
         })
 
-    # Drop serialized DataFrame payload before downstream processing
-    result.pop("_df_json", None)
+    # Validate and drop serialized DataFrame payload before downstream processing
+    pd.read_json(io.StringIO(result.pop("_df_json")))
 
     # Reconstruct numpy arrays
     for key in ["y_act", "y_pred"]:
