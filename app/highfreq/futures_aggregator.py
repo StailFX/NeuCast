@@ -43,12 +43,14 @@ import asyncio
 import logging
 import math
 import statistics
+from array import array
 from collections import deque
 from dataclasses import dataclass, field
 from typing import Iterable
 
 import asyncpg
 
+from app.highfreq.aggregator import RollingVPIN, signed_notional
 from app.highfreq.futures_l2_consumer import MarkPriceUpdate
 from app.highfreq.l2_consumer import L2Snapshot, Trade
 from app.highfreq.ofi_features import FrameFeatures, features_from_snapshot
@@ -74,6 +76,7 @@ class _SecondBucket:
     spread_bps_values: list[float] = field(default_factory=list)
     trade_imb: float = 0.0
     n_updates: int = 0
+    pending_volume: array = field(default_factory=lambda: array("d"))
 
     def add_frame(self, feat: FrameFeatures) -> None:
         self.ofi_values.append(feat.ofi)
@@ -196,6 +199,7 @@ class FuturesAggregator:
             s: None for s in self.symbols
         }
         self._buckets: dict[tuple[str, int], _SecondBucket] = {}
+        self._vpin = {s: RollingVPIN() for s in self.symbols}
         self._jitter: dict[tuple[str, int], tuple[int, int]] = {}
         self._last_emitted_second_ms: dict[str, int] = {}
         # Latest mark-price snapshot per symbol — stateful (not bucketed),
@@ -288,12 +292,20 @@ class FuturesAggregator:
         if watermark is not None and second_ms <= watermark:
             self.late_events_dropped += 1
             return
+        if not isinstance(t.is_buyer_maker, bool):
+            return
+        signed = signed_notional(t.qty, t.price, not t.is_buyer_maker)
+        if not signed:
+            return
         key = (t.symbol, second_ms)
         bucket = self._buckets.get(key)
         if bucket is None:
             bucket = _SecondBucket(symbol=t.symbol, second_ms=second_ms)
             self._buckets[key] = bucket
         bucket.add_trade(t)
+        self._vpin[t.symbol].record(
+            signed, second_ms, bucket.pending_volume, ready=bucket.n_updates > 0,
+        )
 
     async def on_mark_price(self, mp: MarkPriceUpdate) -> None:
         """Update the latest-mark cache and freshness timestamp for ``mp.symbol``.
@@ -337,11 +349,14 @@ class FuturesAggregator:
         if prev_wm is None or bucket.second_ms > prev_wm:
             self._last_emitted_second_ms[bucket.symbol] = bucket.second_ms
 
+        vpin = self._vpin[bucket.symbol]
+        if bucket.pending_volume:
+            vpin.drain(bucket.pending_volume, bucket.second_ms)
         if bucket.n_updates <= 0 or not bucket.microprice_values:
             self.trade_only_buckets_dropped += 1
             return
 
-        row = self._finalize(bucket, jitter)
+        row = self._finalize(bucket, jitter, vpin=vpin.value())
         if not math.isfinite(row.microprice) or row.microprice <= 0.0:
             self.trade_only_buckets_dropped += 1
             return
@@ -397,6 +412,7 @@ class FuturesAggregator:
 
     def _finalize(
         self, bucket: _SecondBucket, jitter: tuple[int, int],
+        *, vpin: float = 0.0,
     ) -> AggregatedRow:
         """Same OFI/microprice math as spot, plus mark/funding stamping."""
         ofi = sum(bucket.ofi_values) if bucket.ofi_values else 0.0
@@ -412,9 +428,6 @@ class FuturesAggregator:
             statistics.fmean(bucket.spread_bps_values)
             if bucket.spread_bps_values else 0.0
         )
-        # VPIN deferred to Phase B (same as spot).
-        vpin = 0.0
-
         # Stamp the latest mark-price observation with explicit freshness TTL
         # and 8-hour funding settlement boundary guard. ``None`` → Postgres NULL.
         mp = self._latest_mark.get(bucket.symbol)
