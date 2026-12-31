@@ -6,9 +6,9 @@ Serves (strictly READ-ONLY / SIM-ONLY, <65 MB RAM, zero external CDN dependencie
                                     2) Orderbook ML, Live P(Y|X) Scoreboard & KS-Drift
                                     3) 47-Pair OI Z-Score & Squeeze Radar
                                     4) Daily Multi-Asset Forecast (27 Assets · 30d Conformal Fan SVG)
-                                    5) Multi-Horizon Arena (1m·5m·15m·1h·4h·1d + deprecated HL notice)
-  - ``GET /api/v52-status``     — Verified V5.2 OOS eligibility, live MultiHorizonRiskAllocator
-                                  risk ladder (L0-L3) for Retail 2x & Fund/VIP 3x, and active/disabled strategies.
+                                    5) Multi-Horizon Arena (1m·5m·15m·1h·4h·1d + V5.2 allocation scope notice)
+  - ``GET /api/v52-status``     — Verified V5.2 OOS eligibility, stateless MultiHorizonRiskAllocator
+                                  risk ladder (L0-L3) snapshot for Retail 2x & Fund/VIP 3x, and V5.2 policy catalog.
   - ``GET /api/state``          — Current paper-trading state JSON (SIM-ONLY).
   - ``GET /api/ledger``         — Recent 4h ledger history JSON (up to 1000 bars).
   - ``GET /api/ml``             — Live HFT ML signals, P(Y|X) scoreboard & OI squeeze radar.
@@ -50,6 +50,11 @@ DEFAULT_EXPERIMENTS_DIR = Path(
 V52_OOS_REPORT_FILENAME = "v52_guarded_oos_20261231.json"
 MSK_TZ = timezone(timedelta(hours=3))
 
+# Bounded real-number limits prevent float64 overflow in * 100 drawdown math or JSON encoding.
+_MAX_SAFE_MAGNITUDE = 1e15
+_MAX_VALID_EQUITY_USD = 1e15
+_MAX_VALID_MARGIN_RATIO = 1e6
+
 _ALLOCATOR_LEVEL_RU: dict[str, str] = {
     "L0": "Штатный режим",
     "L1": "Снижение плеча",
@@ -61,8 +66,8 @@ _SLEEVE_LABELS_RU: dict[str, str] = {
     "v52_4h": "4ч Портфель V5.2",
     "perp_1h": "1ч Фьючерсы",
     "hft_1m": "1м Стакан ML (Фонд)",
-    "hft_5m": "5м L2 HFT (откл.)",
-    "sniper": "Снайперы 20×/50× (откл.)",
+    "hft_5m": "5м L2 HFT (откл. в V5.2)",
+    "sniper": "Снайперы 20×/50× (откл. в V5.2)",
     "cash_reserve": "Резерв USDT",
 }
 
@@ -71,89 +76,132 @@ _STRATEGY_STATUS_CATALOG: tuple[dict[str, Any], ...] = (
         "key": "v52_4h",
         "name_ru": "4ч Портфель V5.2 (47 пар)",
         "status": "ACTIVE",
-        "status_ru": "Активна · подтверждена OOS",
+        "status_ru": "Активна в политике V5.2",
         "tier": "retail_and_fund",
         "reason_ru": (
-            "Основная проверенная стратегия: 3 года OOS +60.9% годовых (розница 2×) "
-            "и +95.0% (фонд 3×), 0 ликвидаций."
+            "Основной контур аллокации V5.2 (целевой вес 85% в рознице 2× и 70% в фонде 3×). "
+            "Фактические OOS-метрики и статус допуска берутся из текущего отчёта выше."
         ),
     },
     {
         "key": "hft_1m_platt",
         "name_ru": "1м Стакан ML Platt (Фонд / VIP)",
         "status": "ACTIVE",
-        "status_ru": "Активна · только Фонд / VIP (≤0 б.п.)",
+        "status_ru": "Активна в политике V5.2 · только Фонд / VIP",
         "tier": "fund_only",
         "reason_ru": (
             "Калиброванная микроструктурная модель с Platt-шкалированием и гейтом качества; "
-            "работает только при мейкер-тарифе, отключена в рознице."
+            "включена только в профиле Фонд / VIP (вес 15%, мейкер-тариф), в рознице 0%."
         ),
     },
     {
         "key": "v5_cross_10x",
         "name_ru": "v5_cross_10x (Кросс-маржа 10×)",
         "status": "DISABLED",
-        "status_ru": "Отключена · устарела",
+        "status_ru": "Отключена в V5.2 · устарела",
         "tier": "deprecated",
         "reason_ru": (
-            "Заменена защищённой линейкой V5.2 (2× розница / 3× фонд): плечо 10× "
-            "несёт неприемлемый риск синхронной просадки."
+            "Исключена из аллокации V5.2 (вес 0%) и заменена защищённой линейкой V5.2 "
+            "(2× розница / 3× фонд) из-за риска синхронной просадки при 10×."
         ),
     },
     {
         "key": "sniper_20x",
         "name_ru": "sniper_20x (Снайпер 20×)",
         "status": "DISABLED",
-        "status_ru": "Отключена · устарела",
+        "status_ru": "Отключена в V5.2 · устарела",
         "tier": "deprecated",
         "reason_ru": (
-            "Выведена из эксплуатации: комиссии и проскальзывание на 20× разрушают "
-            "матожидание на вневыборочной проверке (вес в аллокаторе 0%)."
+            "Исключена из аллокации V5.2 (вес 0%): комиссии и проскальзывание на плече 20× "
+            "делают стратегию непригодной для основного контура."
         ),
     },
     {
         "key": "sniper_50x",
         "name_ru": "sniper_50x (Ультра-снайпер 50×)",
         "status": "DISABLED",
-        "status_ru": "Отключена · устарела",
+        "status_ru": "Отключена в V5.2 · устарела",
         "tier": "deprecated",
         "reason_ru": (
-            "Жёстко отключена: при плече 50× микроструктурный шум и комиссия делают "
-            "риск ликвидации критическим (вес в аллокаторе 0%)."
+            "Исключена из аллокации V5.2 (вес 0%): при плече 50× микроструктурный шум "
+            "и издержки создают неприемлемый риск ликвидации."
         ),
     },
     {
         "key": "hft_5m_15m_l2",
         "name_ru": "5м / 15м чистый L2 HFT",
         "status": "DISABLED",
-        "status_ru": "Отключена · устарела",
+        "status_ru": "Отключена в V5.2 · устарела",
         "tier": "deprecated",
         "reason_ru": (
-            "Чистые сигналы стакана на 5м и 15м не окупают рыночные комиссии на OOS "
-            "(целевой вес в аллокаторе 0%)."
+            "Исключена из аллокации V5.2 (целевой вес 0%): чистые сигналы стакана на 5м и 15м "
+            "не окупают рыночные комиссии."
         ),
     },
 )
 
 
-def _safe_float(val: Any, default: float | None = None) -> float | None:
+def _strict_bool(val: Any) -> bool | None:
+    return val if isinstance(val, bool) else None
+
+
+def _sanitize_text(val: Any) -> str | None:
+    if not isinstance(val, str):
+        return None
+    try:
+        val.encode("utf-8", errors="strict")
+        return val
+    except UnicodeEncodeError:
+        return val.encode("utf-8", errors="replace").decode("utf-8")
+
+
+def _sanitize_json_value(val: Any) -> Any:
+    if val is None or isinstance(val, bool):
+        return val
+    if isinstance(val, int):
+        return val if abs(val) <= 10**18 else None
+    if isinstance(val, float):
+        return val if math.isfinite(val) else None
+    if isinstance(val, str):
+        return _sanitize_text(val)
+    if isinstance(val, list):
+        return [_sanitize_json_value(item) for item in val]
+    if isinstance(val, dict):
+        return {(_sanitize_text(str(k)) or ""): _sanitize_json_value(v) for k, v in val.items()}
+    return _sanitize_text(str(val))
+
+
+def _safe_float(
+    val: Any,
+    default: float | None = None,
+    *,
+    max_abs: float | None = _MAX_SAFE_MAGNITUDE,
+) -> float | None:
     if isinstance(val, bool) or val is None:
         return default
     try:
         num = float(val)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
-    return num if math.isfinite(num) else default
+    if not math.isfinite(num):
+        return default
+    if max_abs is not None and abs(num) > max_abs:
+        return default
+    return num
 
 
-def _safe_int(val: Any, default: int | None = None) -> int | None:
+def _safe_nonneg_int(val: Any) -> int | None:
     if isinstance(val, bool) or val is None:
-        return default
+        return None
+    if isinstance(val, int):
+        return val if 0 <= val <= 10**12 else None
     try:
         num = float(val)
-    except (TypeError, ValueError):
-        return default
-    return int(num) if math.isfinite(num) else default
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(num) or num < 0 or num > 1e12 or not num.is_integer():
+        return None
+    return int(num)
 
 
 def _safe_round(val: Any, digits: int = 2) -> float | None:
@@ -161,28 +209,40 @@ def _safe_round(val: Any, digits: int = 2) -> float | None:
     return round(num, digits) if num is not None else None
 
 
+def _combine_liquidations(*counts: int | None) -> int | None:
+    known = [c for c in counts if c is not None]
+    if any(c > 0 for c in known):
+        return max(known)
+    if known and len(known) == len(counts):
+        return 0
+    return None
+
+
 def _format_msk_ts(ts_iso: Any) -> str | None:
-    if not isinstance(ts_iso, str) or not ts_iso.strip():
+    clean = _sanitize_text(ts_iso)
+    if not clean or not clean.strip():
         return None
     try:
-        dt = datetime.fromisoformat(ts_iso.strip().replace("Z", "+00:00"))
+        dt = datetime.fromisoformat(clean.strip().replace("Z", "+00:00"))
         if dt.tzinfo is None:
             dt = dt.replace(tzinfo=timezone.utc)
         return dt.astimezone(MSK_TZ).strftime("%d.%m.%Y %H:%M МСК")
-    except ValueError:
+    except (ValueError, OverflowError, OSError):
         return None
 
 
 def _parse_utc_epoch_sec(ts_iso: Any) -> int:
     fallback = int(datetime.now(timezone.utc).timestamp())
-    if not isinstance(ts_iso, str) or not ts_iso.strip():
+    clean = _sanitize_text(ts_iso)
+    if not clean or not clean.strip():
         return max(fallback, 2 * 86400)
     try:
-        dt = datetime.fromisoformat(ts_iso.strip().replace("Z", "+00:00"))
+        dt = datetime.fromisoformat(clean.strip().replace("Z", "+00:00"))
         if dt.tzinfo is None:
             dt = dt.replace(tzinfo=timezone.utc)
-        return max(int(dt.timestamp()), 2 * 86400)
-    except ValueError:
+        ts = int(dt.timestamp())
+        return max(ts, 2 * 86400)
+    except (ValueError, OverflowError, OSError):
         return max(fallback, 2 * 86400)
 
 
@@ -207,17 +267,25 @@ def _default_paper_state(status: str = "initializing") -> dict[str, Any]:
     }
 
 
-def _read_state(state_dir: Path) -> dict[str, Any]:
+def _read_state_raw(state_dir: Path) -> tuple[str, dict[str, Any]]:
     fp = state_dir / "portfolio_paper_state.json"
     if not fp.exists():
-        return _default_paper_state("initializing")
+        return "initializing", _default_paper_state("initializing")
     try:
         raw = json.loads(fp.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError, UnicodeDecodeError):
-        return _default_paper_state("corrupt_fallback")
+        return "corrupt_fallback", _default_paper_state("corrupt_fallback")
     if not isinstance(raw, dict):
-        return _default_paper_state("corrupt_fallback")
-    return raw
+        return "corrupt_fallback", _default_paper_state("corrupt_fallback")
+    return "loaded", raw
+
+
+def _read_state(state_dir: Path) -> dict[str, Any]:
+    kind, raw = _read_state_raw(state_dir)
+    if kind != "loaded":
+        return raw
+    sanitized = _sanitize_json_value(raw)
+    return sanitized if isinstance(sanitized, dict) else _default_paper_state("corrupt_fallback")
 
 
 def _read_ledger(state_dir: Path, limit: int = 200) -> list[dict[str, Any]]:
@@ -234,7 +302,9 @@ def _read_ledger(state_dir: Path, limit: int = 200) -> list[dict[str, Any]]:
         try:
             item = json.loads(ln)
             if isinstance(item, dict):
-                rows.append(item)
+                clean = _sanitize_json_value(item)
+                if isinstance(clean, dict):
+                    rows.append(clean)
         except json.JSONDecodeError:
             continue
     return rows
@@ -258,7 +328,10 @@ def _read_ml_state(state_dir: Path) -> dict[str, Any]:
         raw = json.loads(fp.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError, UnicodeDecodeError):
         return default
-    return raw if isinstance(raw, dict) else default
+    if not isinstance(raw, dict):
+        return default
+    clean = _sanitize_json_value(raw)
+    return clean if isinstance(clean, dict) else default
 
 
 def _read_arena_state(state_dir: Path) -> dict[str, Any]:
@@ -270,7 +343,10 @@ def _read_arena_state(state_dir: Path) -> dict[str, Any]:
         raw = json.loads(fp.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError, UnicodeDecodeError):
         return default
-    return raw if isinstance(raw, dict) else default
+    if not isinstance(raw, dict):
+        return default
+    clean = _sanitize_json_value(raw)
+    return clean if isinstance(clean, dict) else default
 
 
 def _list_daily_tickers(daily_weights_dir: Path) -> list[dict[str, Any]]:
@@ -306,37 +382,63 @@ def _extract_account_summary(
     gate = gates.get(account_key) if isinstance(gates.get(account_key), dict) else {}
 
     reasons_raw = gate.get("reasons")
-    reasons = [str(r) for r in reasons_raw] if isinstance(reasons_raw, list) else []
+    reasons = [
+        cleaned
+        for r in (reasons_raw if isinstance(reasons_raw, list) else [])
+        if (cleaned := _sanitize_text(str(r))) is not None
+    ]
 
-    n_liq = _safe_int(gate.get("n_liquidations"))
-    if n_liq is None:
-        n_liq = _safe_int(acc_3y.get("n_liquidations"), 0)
+    section_eligible = _strict_bool(section.get("deployment_eligible"))
+    gate_eligible = _strict_bool(gate.get("deployment_eligible"))
+    # Strict fail-closed approval: requires explicit boolean True on BOTH section and account gate.
+    deployment_eligible = (section_eligible is True) and (gate_eligible is True)
+
+    if gate_eligible is None or section_eligible is None:
+        gate_status = "invalid_or_missing"
+    elif section_eligible != gate_eligible:
+        gate_status = "conflicting"
+    elif deployment_eligible:
+        gate_status = "eligible"
+    else:
+        gate_status = "rejected"
+
+    liq_3y = _safe_nonneg_int(acc_3y.get("n_liquidations"))
+    liq_bear = _safe_nonneg_int(acc_bear.get("n_liquidations"))
+    liq_gate = _safe_nonneg_int(gate.get("n_liquidations"))
+    liq_combined = _combine_liquidations(liq_3y, liq_bear, liq_gate)
+
+    bear_sharpe_raw = gate.get("bear_holdout_sharpe")
+    if _safe_float(bear_sharpe_raw) is None:
+        bear_sharpe_raw = acc_bear.get("sharpe")
+
+    sync_dd_raw = gate.get("sync_stress_dd")
+    if _safe_float(sync_dd_raw) is None:
+        sync_dd_raw = acc_3y.get("sync_stress_dd")
+
+    slip_cagr_raw = gate.get("plus_5bp_slip_cagr")
+    if _safe_float(slip_cagr_raw) is None:
+        slip_cagr_raw = acc_bear_slip.get("cagr_pct")
 
     return {
         "label_ru": label_ru,
-        "deployment_eligible": bool(gate.get("deployment_eligible", section.get("deployment_eligible", False))),
+        "deployment_eligible": deployment_eligible,
+        "gate_eligible": gate_eligible,
+        "section_eligible": section_eligible,
+        "gate_status": gate_status,
         "cagr_3y_pct": _safe_round(acc_3y.get("cagr_pct"), 2),
         "sharpe_3y": _safe_round(acc_3y.get("sharpe"), 2),
         "max_dd_3y_pct": _safe_round(acc_3y.get("max_dd_pct"), 2),
         "bear_holdout_cagr_pct": _safe_round(acc_bear.get("cagr_pct"), 2),
-        "bear_holdout_sharpe": _safe_round(
-            gate.get("bear_holdout_sharpe") if gate.get("bear_holdout_sharpe") is not None else acc_bear.get("sharpe"),
-            2,
-        ),
-        "sync_stress_dd_pct": _safe_round(
-            gate.get("sync_stress_dd") if gate.get("sync_stress_dd") is not None else acc_3y.get("sync_stress_dd"),
-            2,
-        ),
-        "plus_5bp_slip_cagr_pct": _safe_round(
-            gate.get("plus_5bp_slip_cagr")
-            if gate.get("plus_5bp_slip_cagr") is not None
-            else acc_bear_slip.get("cagr_pct"),
-            2,
-        ),
+        "bear_holdout_sharpe": _safe_round(bear_sharpe_raw, 2),
+        "sync_stress_dd_pct": _safe_round(sync_dd_raw, 2),
+        "plus_5bp_slip_cagr_pct": _safe_round(slip_cagr_raw, 2),
         "full_3y_plus_5bp_cagr_pct": _safe_round(acc_3y_slip.get("cagr_pct"), 2),
-        "n_liquidations": n_liq if n_liq is not None else 0,
-        "n_bars_3y": _safe_int(full_3y.get("n_bars")),
-        "n_bars_bear_12m": _safe_int(bear_12m.get("n_bars")),
+        "n_liquidations": liq_combined,
+        "n_liquidations_3y": liq_3y,
+        "n_liquidations_bear_12m": liq_bear,
+        "n_liquidations_gate": liq_gate,
+        "n_bars_3y": _safe_nonneg_int(full_3y.get("n_bars")),
+        "n_bars_bear_12m": _safe_nonneg_int(bear_12m.get("n_bars")),
         "reasons": reasons,
     }
 
@@ -345,6 +447,7 @@ def _read_v52_oos_report(experiments_dir: Path) -> dict[str, Any]:
     fp = experiments_dir / V52_OOS_REPORT_FILENAME
     empty: dict[str, Any] = {
         "report_available": False,
+        "all_deployment_eligible": False,
         "generated_at_utc": None,
         "generated_at_msk": None,
         "report_sha256": None,
@@ -361,11 +464,13 @@ def _read_v52_oos_report(experiments_dir: Path) -> dict[str, Any]:
         return {**empty, "error": "report_invalid"}
 
     oos = raw.get("v52_guarded_oos")
-    if not isinstance(oos, dict):
-        return {**empty, "error": "report_invalid"}
+    if not isinstance(oos, dict) or not oos:
+        return {**empty, "error": "report_incomplete"}
 
     retail_sec = oos.get("v52_perp_2x_retail") if isinstance(oos.get("v52_perp_2x_retail"), dict) else None
     fund_sec = oos.get("v52_cross_3x_fund") if isinstance(oos.get("v52_cross_3x_fund"), dict) else None
+    if retail_sec is None and fund_sec is None:
+        return {**empty, "error": "report_incomplete"}
 
     retail_summary = (
         _extract_account_summary(
@@ -380,6 +485,7 @@ def _read_v52_oos_report(experiments_dir: Path) -> dict[str, Any]:
 
     fund_summary: dict[str, Any] | None = None
     if fund_sec is not None:
+        fund_section_elig = _strict_bool(fund_sec.get("deployment_eligible"))
         fund_acc = _extract_account_summary(
             fund_sec,
             "fund",
@@ -392,31 +498,96 @@ def _read_v52_oos_report(experiments_dir: Path) -> dict[str, Any]:
             "maker_plus_5bp",
             "VIP Мейкер 3× Cross (2 б.п.)",
         )
+        # Aggregate Fund/VIP eligibility requires explicit True on section AND BOTH fund and maker gates.
+        fund_all_eligible = (
+            (fund_section_elig is True)
+            and (fund_acc["deployment_eligible"] is True)
+            and (maker_acc["deployment_eligible"] is True)
+        )
         fund_summary = {
             "label_ru": "Фонд / VIP 3× Cross + Carry",
-            "deployment_eligible": bool(fund_sec.get("deployment_eligible", False)),
+            "deployment_eligible": fund_all_eligible,
+            "section_eligible": fund_section_elig,
             "cagr_3y_pct": fund_acc["cagr_3y_pct"],
             "sharpe_3y": fund_acc["sharpe_3y"],
             "bear_holdout_sharpe": fund_acc["bear_holdout_sharpe"],
             "bear_holdout_cagr_pct": fund_acc["bear_holdout_cagr_pct"],
             "sync_stress_dd_pct": fund_acc["sync_stress_dd_pct"],
             "plus_5bp_slip_cagr_pct": fund_acc["plus_5bp_slip_cagr_pct"],
-            "n_liquidations": max(int(fund_acc["n_liquidations"]), int(maker_acc["n_liquidations"])),
+            "n_liquidations": _combine_liquidations(fund_acc["n_liquidations"], maker_acc["n_liquidations"]),
+            "n_liquidations_3y": _combine_liquidations(fund_acc["n_liquidations_3y"], maker_acc["n_liquidations_3y"]),
+            "n_liquidations_bear_12m": _combine_liquidations(
+                fund_acc["n_liquidations_bear_12m"], maker_acc["n_liquidations_bear_12m"]
+            ),
             "n_bars_3y": fund_acc["n_bars_3y"],
             "n_bars_bear_12m": fund_acc["n_bars_bear_12m"],
             "fund": fund_acc,
             "maker": maker_acc,
         }
 
-    gen_utc = raw.get("generated_at_utc") if isinstance(raw.get("generated_at_utc"), str) else None
-    sha256 = raw.get("report_sha256") if isinstance(raw.get("report_sha256"), str) else None
+    all_eligible = (
+        retail_summary is not None
+        and fund_summary is not None
+        and retail_summary["deployment_eligible"] is True
+        and fund_summary["deployment_eligible"] is True
+        and fund_summary["fund"]["deployment_eligible"] is True
+        and fund_summary["maker"]["deployment_eligible"] is True
+    )
+
+    gen_utc = _sanitize_text(raw.get("generated_at_utc"))
+    sha256 = _sanitize_text(raw.get("report_sha256"))
     return {
         "report_available": True,
+        "all_deployment_eligible": all_eligible,
         "generated_at_utc": gen_utc,
         "generated_at_msk": _format_msk_ts(gen_utc),
         "report_sha256": sha256,
         "v52_perp_2x_retail": retail_summary,
         "v52_cross_3x_fund": fund_summary,
+    }
+
+
+def _build_unavailable_allocator_profile(
+    profile: AllocatorProfile,
+    *,
+    profile_id: str,
+    label_ru: str,
+    status: str,
+    level_ru: str,
+    reason_ru: str,
+) -> dict[str, Any]:
+    weights_list = [
+        {
+            "key": sleeve,
+            "label_ru": _SLEEVE_LABELS_RU.get(sleeve, sleeve),
+            "target_weight_pct": round(weight * 100.0, 2),
+            "active_mult": None,
+            "halted": None,
+        }
+        for sleeve, weight in profile.weights.items()
+    ]
+    return {
+        "profile_id": profile_id,
+        "label_ru": label_ru,
+        "status": status,
+        "telemetry_valid": False,
+        "evaluation_mode": "stateless_drawdown_snapshot",
+        "evaluation_mode_ru": "Расчёт по снимку просадки (не сохранённая защёлка)",
+        "level": "UNAVAILABLE",
+        "level_ru": level_ru,
+        "reason_ru": reason_ru,
+        "equity_usd": None,
+        "peak_equity_usd": None,
+        "drawdown_pct": None,
+        "current_dd_pct": None,
+        "ladder_thresholds_pct": [float(x) for x in profile.ladder],
+        "base_leverage": float(profile.base_leverage),
+        "effective_leverage": None,
+        "perp_leverage_mult": None,
+        "carry_leverage_cap": None,
+        "kill_switch_active": None,
+        "halted_sleeves": [],
+        "weights": weights_list,
     }
 
 
@@ -431,8 +602,9 @@ def _evaluate_allocator_profile(
     futures_fee_bps: float,
     cross_margin_ratio: float = 0.0,
 ) -> dict[str, Any]:
-    safe_peak = max(peak_equity_usd, equity_usd, 1.0)
     safe_eq = max(0.0, equity_usd)
+    # Preserve valid positive sub-dollar peaks (do NOT clamp to 1.0).
+    safe_peak = max(peak_equity_usd, safe_eq)
     safe_cmr = max(0.0, cross_margin_ratio)
 
     allocator = MultiHorizonRiskAllocator(profile=profile, is_paper_only=True)
@@ -454,7 +626,13 @@ def _evaluate_allocator_profile(
         futures_fee_bps=futures_fee_bps,
     )
 
-    dd_pct = ((safe_peak - safe_eq) * 100.0 / safe_peak) if safe_peak > 0.0 else 0.0
+    # Compute bounded ratio before multiplying by 100 to avoid float64 overflow on extreme ranges.
+    if safe_peak > 0.0:
+        ratio = max(-1.0, min(0.0, (safe_eq / safe_peak) - 1.0))
+        dd_pct = -ratio * 100.0
+    else:
+        dd_pct = 100.0
+
     weights_list = [
         {
             "key": sleeve,
@@ -468,10 +646,15 @@ def _evaluate_allocator_profile(
     return {
         "profile_id": profile_id,
         "label_ru": label_ru,
+        "status": "live",
+        "telemetry_valid": True,
+        "evaluation_mode": "stateless_drawdown_snapshot",
+        "evaluation_mode_ru": "Расчёт по снимку просадки (не сохранённая защёлка)",
         "level": directive.level,
         "level_ru": _ALLOCATOR_LEVEL_RU.get(directive.level, directive.level),
-        "equity_usd": round(safe_eq, 2),
-        "peak_equity_usd": round(safe_peak, 2),
+        "reason_ru": None,
+        "equity_usd": round(safe_eq, 4) if safe_eq < 10.0 else round(safe_eq, 2),
+        "peak_equity_usd": round(safe_peak, 4) if safe_peak < 10.0 else round(safe_peak, 2),
         "drawdown_pct": round(dd_pct, 2),
         "current_dd_pct": round(-dd_pct, 2) if dd_pct > 0.0 else 0.0,
         "ladder_thresholds_pct": [float(x) for x in profile.ladder],
@@ -485,66 +668,148 @@ def _evaluate_allocator_profile(
     }
 
 
+def _evaluate_account_from_state(
+    profile: AllocatorProfile,
+    *,
+    profile_id: str,
+    label_ru: str,
+    state_kind: str,
+    state: dict[str, Any],
+    equity_key: str,
+    peak_key: str,
+    utc_ts_sec: int,
+    futures_fee_bps: float,
+) -> dict[str, Any]:
+    if state_kind == "initializing":
+        return _build_unavailable_allocator_profile(
+            profile,
+            profile_id=profile_id,
+            label_ru=label_ru,
+            status="initializing",
+            level_ru="Ожидание данных",
+            reason_ru="Файл состояния ещё не создан (ожидание первой 4ч свечи).",
+        )
+    if state_kind == "corrupt_fallback":
+        return _build_unavailable_allocator_profile(
+            profile,
+            profile_id=profile_id,
+            label_ru=label_ru,
+            status="degraded",
+            level_ru="Нет валидных данных баланса",
+            reason_ru="Файл portfolio_paper_state.json повреждён или имеет неверный формат.",
+        )
+
+    eq_val = _safe_float(state.get(equity_key), max_abs=_MAX_VALID_EQUITY_USD)
+    if eq_val is None:
+        return _build_unavailable_allocator_profile(
+            profile,
+            profile_id=profile_id,
+            label_ru=label_ru,
+            status="degraded",
+            level_ru="Нет валидных данных баланса",
+            reason_ru=f"Поле {equity_key} отсутствует или содержит некорректное число.",
+        )
+
+    init_cap_raw = state.get("initial_capital_usd")
+    init_cap = _safe_float(init_cap_raw, max_abs=_MAX_VALID_EQUITY_USD)
+    if init_cap is not None and init_cap <= 0.0:
+        init_cap = None
+
+    peak_present = peak_key in state and state.get(peak_key) is not None
+    peak_val: float | None = None
+    if peak_present:
+        peak_parsed = _safe_float(state.get(peak_key), max_abs=_MAX_VALID_EQUITY_USD)
+        if peak_parsed is None or peak_parsed < 0.0:
+            return _build_unavailable_allocator_profile(
+                profile,
+                profile_id=profile_id,
+                label_ru=label_ru,
+                status="degraded",
+                level_ru="Нет валидных данных баланса",
+                reason_ru=f"Поле {peak_key} содержит некорректное или переполненное значение.",
+            )
+        if peak_parsed > 0.0:
+            peak_val = peak_parsed
+
+    if peak_val is None:
+        if init_cap is not None:
+            peak_val = max(eq_val, init_cap)
+        elif eq_val > 0.0:
+            peak_val = eq_val
+        else:
+            return _build_unavailable_allocator_profile(
+                profile,
+                profile_id=profile_id,
+                label_ru=label_ru,
+                status="degraded",
+                level_ru="Нет валидных данных баланса",
+                reason_ru=f"Невозможно вычислить просадку: нет положительного пика ({peak_key} / initial_capital_usd).",
+            )
+
+    cmr_present = "cross_margin_ratio" in state and state.get("cross_margin_ratio") is not None
+    cmr_val = 0.0
+    if cmr_present:
+        cmr_parsed = _safe_float(state.get("cross_margin_ratio"), max_abs=_MAX_VALID_MARGIN_RATIO)
+        if cmr_parsed is None or cmr_parsed < 0.0:
+            return _build_unavailable_allocator_profile(
+                profile,
+                profile_id=profile_id,
+                label_ru=label_ru,
+                status="degraded",
+                level_ru="Нет валидных данных баланса",
+                reason_ru="Поле cross_margin_ratio содержит некорректное значение.",
+            )
+        cmr_val = cmr_parsed
+
+    return _evaluate_allocator_profile(
+        profile,
+        profile_id=profile_id,
+        label_ru=label_ru,
+        equity_usd=eq_val,
+        peak_equity_usd=peak_val,
+        utc_ts_sec=utc_ts_sec,
+        futures_fee_bps=futures_fee_bps,
+        cross_margin_ratio=cmr_val,
+    )
+
+
 def _build_v52_status(state_dir: Path, experiments_dir: Path) -> dict[str, Any]:
-    state = _read_state(state_dir)
+    state_kind, raw_state = _read_state_raw(state_dir)
     now_utc = datetime.now(timezone.utc).isoformat()
-    init_cap = _safe_float(state.get("initial_capital_usd"), 10_000.0)
-    if init_cap is None or init_cap <= 0.0:
-        init_cap = 10_000.0
 
-    eq_retail = _safe_float(state.get("equity_retail_usd"), init_cap)
-    if eq_retail is None:
-        eq_retail = init_cap
-    peak_retail_raw = _safe_float(state.get("peak_retail_usd"))
-    peak_retail = (
-        max(eq_retail, peak_retail_raw)
-        if (peak_retail_raw is not None and peak_retail_raw > 0.0)
-        else max(eq_retail, init_cap)
-    )
+    last_bar_ts = _sanitize_text(raw_state.get("last_bar_ts")) if state_kind == "loaded" else None
+    last_updated = _sanitize_text(raw_state.get("last_updated_utc")) if state_kind == "loaded" else None
+    ts_sec = _parse_utc_epoch_sec(last_bar_ts or last_updated)
 
-    eq_maker = _safe_float(state.get("equity_maker_usd"), init_cap)
-    if eq_maker is None:
-        eq_maker = init_cap
-    peak_maker_raw = _safe_float(state.get("peak_maker_usd"))
-    peak_maker = (
-        max(eq_maker, peak_maker_raw)
-        if (peak_maker_raw is not None and peak_maker_raw > 0.0)
-        else max(eq_maker, init_cap)
-    )
-
-    cmr = _safe_float(state.get("cross_margin_ratio"), 0.0)
-    if cmr is None or cmr < 0.0:
-        cmr = 0.0
-
-    last_bar_ts = state.get("last_bar_ts") if isinstance(state.get("last_bar_ts"), str) else None
-    ts_sec = _parse_utc_epoch_sec(last_bar_ts or state.get("last_updated_utc"))
-
-    raw_status = state.get("status")
-    if raw_status in ("initializing", "corrupt_fallback"):
-        state_status = str(raw_status)
-    else:
-        state_status = "live"
-
-    retail_eval = _evaluate_allocator_profile(
+    retail_eval = _evaluate_account_from_state(
         RETAIL_ALLOCATOR_PROFILE,
         profile_id="retail_2x_pure_perp",
         label_ru="Розница (2× PurePerp)",
-        equity_usd=eq_retail,
-        peak_equity_usd=peak_retail,
+        state_kind=state_kind,
+        state=raw_state,
+        equity_key="equity_retail_usd",
+        peak_key="peak_retail_usd",
         utc_ts_sec=ts_sec,
         futures_fee_bps=5.0,
-        cross_margin_ratio=cmr,
     )
-    fund_eval = _evaluate_allocator_profile(
+    fund_eval = _evaluate_account_from_state(
         FUND_VIP_ALLOCATOR_PROFILE,
         profile_id="fund_vip_3x_cross",
         label_ru="Фонд / VIP (3× Cross + Carry)",
-        equity_usd=eq_maker,
-        peak_equity_usd=peak_maker,
+        state_kind=state_kind,
+        state=raw_state,
+        equity_key="equity_maker_usd",
+        peak_key="peak_maker_usd",
         utc_ts_sec=ts_sec,
         futures_fee_bps=2.0,
-        cross_margin_ratio=cmr,
     )
+
+    if state_kind in ("initializing", "corrupt_fallback"):
+        state_status = state_kind
+    elif retail_eval["status"] == "live" and fund_eval["status"] == "live":
+        state_status = "live"
+    else:
+        state_status = "degraded"
 
     return {
         "sim_only": True,
@@ -603,7 +868,7 @@ _DASHBOARD_HTML = """<!doctype html>
   th { color:var(--muted); font-weight:600; font-size:12px; text-transform:uppercase; }
   .num { text-align:right; font-variant-numeric:tabular-nums; }
   .two { display:grid; grid-template-columns:1.2fr 1fr; gap:16px; }
-  .alloc-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(300px,1fr)); gap:14px; margin-bottom:16px; }
+  .alloc-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(300px,1fr)); gap:14px; margin-bottom:10px; }
   .alloc-card { background:var(--card-inset); border:1px solid var(--border); border-radius:10px; padding:14px; }
   .alloc-head { display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:10px; flex-wrap:wrap; }
   .alloc-title { font-size:14px; font-weight:700; color:var(--text); }
@@ -698,14 +963,14 @@ _DASHBOARD_HTML = """<!doctype html>
     <div class="panel">
       <h2>High-Leverage Perpetual Futures League (SIM-ONLY)</h2>
       <div class="v52-banner">
-        <strong>Важно (архивная витрина):</strong> боты с высоким плечом
+        <strong>Политика V5.2 (отдельная архивная симуляция):</strong> боты с высоким плечом
         <strong>v5_cross_10x</strong>, <strong>sniper_20x</strong> и <strong>sniper_50x</strong>
-        <strong>отключены / устарели</strong> в боевом контуре V5.2 (целевой вес в мета-аллокаторе 0%).
-        Для симуляции и оценки доходности используйте проверенную линейку <strong>V5.2 (2× Розница / 3× Фонд)</strong> на вкладке 1.
+        <strong>отключены / устарели</strong> в основном контуре V5.2 (целевой вес в мета-аллокаторе 0%).
+        Арена продолжает показывать их независимые бумажные счета для сравнения; для оценки V5.2 используйте вкладку 1.
       </div>
       <div class="sub" style="margin-bottom:12px;">Независимые виртуальные счета по $10,000 с изолированным ограничением убытков. Реальные ордера отключены.</div>
       <table>
-        <thead><tr><th>Бот</th><th>Статус и стратегия</th><th class="num">Капитал</th><th class="num">Доходность</th><th class="num">Макс. просадка</th><th class="num">Сделки</th><th class="num">Открыто</th><th class="num">Ликвидации</th></tr></thead>
+        <thead><tr><th>Бот</th><th>Статус в V5.2 и стратегия</th><th class="num">Капитал</th><th class="num">Доходность</th><th class="num">Макс. просадка</th><th class="num">Сделки</th><th class="num">Открыто</th><th class="num">Ликвидации</th></tr></thead>
         <tbody id="arena_hl_body"></tbody>
       </table>
     </div>
@@ -715,14 +980,17 @@ _DASHBOARD_HTML = """<!doctype html>
     <div class="panel" id="v52_panel">
       <div class="panel-head">
         <h2>V5.2 Риск-контроль и Доходность (OOS)</h2>
-        <span class="pill pill-ok" id="v52_elig_pill">Проверка OOS...</span>
+        <span class="pill pill-muted" id="v52_elig_pill">Проверка OOS...</span>
       </div>
       <div class="sub" id="v52_meta" style="margin-bottom:14px;">Загрузка статуса V5.2 и лестницы рисков L0–L3...</div>
 
-      <div class="label" style="margin-bottom:8px;">Статус защиты и лестница рисков (L0–L3)</div>
+      <div class="label" style="margin-bottom:8px;">Статус защиты и лестница рисков (L0–L3 · расчёт по снимку просадки)</div>
       <div class="alloc-grid" id="v52_allocator_grid">
         <div class="alloc-card"><div class="sub">Загрузка профиля Розница (2× PurePerp)...</div></div>
         <div class="alloc-card"><div class="sub">Загрузка профиля Фонд / VIP (3× Cross)...</div></div>
+      </div>
+      <div class="sub" style="margin-bottom:14px;">
+        Примечание: лестница L0–L3 вычисляется по текущему снимку просадки paper-счёта (stateless) и не отражает сохранённую защёлку ручного сброса.
       </div>
 
       <div class="label" style="margin-bottom:8px;">Подтверждённая доходность OOS (3 года и 12м медвежий holdout)</div>
@@ -730,9 +998,9 @@ _DASHBOARD_HTML = """<!doctype html>
         <div class="oos-card"><div class="sub">Загрузка верифицированного OOS-отчёта V5.2...</div></div>
       </div>
 
-      <div class="label" style="margin-bottom:8px;">Статус стратегий и отключённые боты</div>
+      <div class="label" style="margin-bottom:8px;">Политика стратегий V5.2 и отключённые боты</div>
       <div class="strat-grid" id="v52_strategy_grid">
-        <div class="strat-item"><div class="sub">Загрузка реестра стратегий...</div></div>
+        <div class="strat-item"><div class="sub">Загрузка политики стратегий...</div></div>
       </div>
     </div>
 
@@ -839,23 +1107,28 @@ _DASHBOARD_HTML = """<!doctype html>
     </div>
   </div>
 
-  <footer>
-    Верифицированный OOS V5.2 (SIM-ONLY, 47 пар, 3 года / 12м медвежий holdout): Розница 2× (5 б.п.) +60.9% CAGR, Sharpe 2.12, Sync Stress DD −13.3%, 0 ликвидаций · Фонд 3× Cross +95.0% CAGR, Sharpe 2.21, Sync Stress DD −17.3%, 0 ликвидаций. Реальные биржевые ордера отключены.
+  <footer id="v52_footer">
+    NeuCast V5.2 Guarded (SIM-ONLY, только чтение). Актуальные OOS-метрики загружаются из /api/v52-status. Реальные биржевые ордера отключены.
   </footer>
 </div>
 <script>
 const BASE = window.location.pathname.endsWith('/') ? window.location.pathname : window.location.pathname + '/';
 let dailyInitialized = false;
+let lastV52OkAt = null;
 
 function fmtUsd(x){ return '$' + Number(x || 0).toLocaleString('en-US', {minimumFractionDigits:2, maximumFractionDigits:2}); }
 function fmtPct(x, digits = 2){
-  if (x === null || x === undefined || Number.isNaN(Number(x))) return '—';
+  if (x === null || x === undefined || Number.isNaN(Number(x))) return 'н/д';
   const n = Number(x);
   return (n >= 0 ? '+' : '') + n.toFixed(digits) + '%';
 }
 function fmtNum(x, digits = 2){
-  if (x === null || x === undefined || Number.isNaN(Number(x))) return '—';
+  if (x === null || x === undefined || Number.isNaN(Number(x))) return 'н/д';
   return Number(x).toFixed(digits);
+}
+function fmtLiq(x){
+  if (x === null || x === undefined || Number.isNaN(Number(x))) return 'н/д';
+  return String(Number(x));
 }
 function escHtml(v){
   return String(v == null ? '' : v)
@@ -903,7 +1176,10 @@ function showTab(id, btn){
   if (id === 'daily' && !dailyInitialized) { initDailyTab(); }
 }
 
-function levelPillClass(level){
+function levelPillClass(level, status){
+  if (status && status !== 'live') {
+    return status === 'initializing' ? 'pill pill-muted' : 'pill pill-danger';
+  }
   if (level === 'L0') return 'pill pill-ok';
   if (level === 'L1' || level === 'L2') return 'pill pill-warn';
   if (level === 'L3_KILL') return 'pill pill-danger';
@@ -918,21 +1194,37 @@ function buildAllocatorCard(alloc){
   }
   const head = mkEl('div', 'alloc-head');
   head.appendChild(mkEl('div', 'alloc-title', alloc.label_ru || alloc.profile_id || 'Профиль'));
-  head.appendChild(mkEl('span', levelPillClass(alloc.level), `${alloc.level || 'L0'} · ${alloc.level_ru || ''}`));
+  const badgeText = alloc.status === 'live'
+    ? `${alloc.level || '—'} · ${alloc.level_ru || ''}`
+    : `${alloc.status === 'initializing' ? 'ОЖИДАНИЕ' : 'НЕТ ДАННЫХ'} · ${alloc.level_ru || 'Нет валидных данных баланса'}`;
+  head.appendChild(mkEl('span', levelPillClass(alloc.level, alloc.status), badgeText));
   card.appendChild(head);
+
+  if (alloc.status !== 'live') {
+    card.appendChild(mkEl(
+      'div',
+      'sub ' + (alloc.status === 'initializing' ? '' : 'neg'),
+      alloc.reason_ru || 'Нет валидных данных баланса для расчёта лестницы рисков.'
+    ));
+  }
 
   const metrics = mkEl('div', 'alloc-metrics');
   const thresholds = Array.isArray(alloc.ladder_thresholds_pct) ? alloc.ladder_thresholds_pct.join('% / ') + '%' : '—';
-  const ddText = `${fmtPct(alloc.current_dd_pct, 2)} (пороги ${thresholds})`;
-  const levText = `${fmtNum(alloc.effective_leverage, 2)}× (множ. ${fmtNum(alloc.perp_leverage_mult, 2)}×)`;
-  const carryText = Number(alloc.carry_leverage_cap || 0) > 0 ? `до ${fmtNum(alloc.carry_leverage_cap, 2)}×` : 'выкл. (0×)';
-  const ksText = alloc.kill_switch_active ? 'АКТИВЕН (торги остановлены)' : 'Выключен';
+  const isLive = alloc.status === 'live';
+  const ddText = isLive ? `${fmtPct(alloc.current_dd_pct, 2)} (пороги ${thresholds})` : `н/д (пороги ${thresholds})`;
+  const levText = isLive ? `${fmtNum(alloc.effective_leverage, 2)}× (множ. ${fmtNum(alloc.perp_leverage_mult, 2)}×)` : 'н/д';
+  const carryText = !isLive
+    ? 'н/д'
+    : (Number(alloc.carry_leverage_cap || 0) > 0 ? `до ${fmtNum(alloc.carry_leverage_cap, 2)}×` : 'выкл. (0×)');
+  const ksText = !isLive
+    ? 'н/д (нет валидных данных)'
+    : (alloc.kill_switch_active ? 'Достигнут L3 (снимок)' : 'Не достигнут (снимок)');
 
   const items = [
-    ['Текущая просадка', ddText, Number(alloc.drawdown_pct || 0) >= 8 ? 'amb' : 'pos'],
+    ['Текущая просадка (снимок)', ddText, !isLive ? 'amb' : (Number(alloc.drawdown_pct || 0) >= 8 ? 'amb' : 'pos')],
     ['Эффективное плечо', levText, ''],
     ['Лимит спот-кэрри', carryText, ''],
-    ['Аварийный стоп (Kill-Switch)', ksText, alloc.kill_switch_active ? 'neg' : 'pos'],
+    ['Порог L3 (снимок)', ksText, !isLive ? 'amb' : (alloc.kill_switch_active ? 'neg' : 'pos')],
   ];
   items.forEach(([k, v, cls]) => {
     const box = mkEl('div');
@@ -945,8 +1237,10 @@ function buildAllocatorCard(alloc){
   const chips = mkEl('div', 'chips');
   (alloc.weights || []).forEach(w => {
     const wPct = Number(w.target_weight_pct || 0);
-    const chipCls = w.halted && wPct > 0 ? 'chip halted' : (wPct > 0 ? 'chip active' : 'chip');
-    const suffix = w.halted && wPct > 0 ? ' · СТОП' : '';
+    const chipCls = isLive && w.halted === true && wPct > 0
+      ? 'chip halted'
+      : (isLive && wPct > 0 ? 'chip active' : 'chip');
+    const suffix = isLive && w.halted === true && wPct > 0 ? ' · СТОП' : '';
     chips.appendChild(mkEl('span', chipCls, `${w.label_ru || w.key}: ${wPct.toFixed(0)}%${suffix}`));
   });
   card.appendChild(chips);
@@ -969,6 +1263,7 @@ function renderV52Status(v52){
   const allocGrid = document.getElementById('v52_allocator_grid');
   const oosGrid = document.getElementById('v52_oos_grid');
   const stratGrid = document.getElementById('v52_strategy_grid');
+  const footerEl = document.getElementById('v52_footer');
 
   const oos = (v52 && v52.oos_verified) || {};
   const alloc = (v52 && v52.allocator) || {};
@@ -976,11 +1271,20 @@ function renderV52Status(v52){
 
   const retailOos = oos.v52_perp_2x_retail;
   const fundOos = oos.v52_cross_3x_fund;
-  const allEligible = Boolean(oos.report_available && retailOos && retailOos.deployment_eligible && fundOos && fundOos.deployment_eligible);
+  const allEligible = (
+    oos.report_available === true &&
+    oos.all_deployment_eligible === true &&
+    Boolean(retailOos && retailOos.deployment_eligible === true) &&
+    Boolean(fundOos && fundOos.deployment_eligible === true) &&
+    Boolean(fundOos && fundOos.fund && fundOos.fund.deployment_eligible === true) &&
+    Boolean(fundOos && fundOos.maker && fundOos.maker.deployment_eligible === true)
+  );
 
-  if (oos.report_available) {
-    eligPill.className = allEligible ? 'pill pill-ok' : 'pill pill-warn';
-    eligPill.textContent = allEligible ? 'OOS Подтверждён · Допуск SIM-ONLY' : 'OOS Проверка · Есть ограничения';
+  if (oos.report_available === true) {
+    eligPill.className = allEligible ? 'pill pill-ok' : 'pill pill-danger';
+    eligPill.textContent = allEligible
+      ? 'OOS Подтверждён · Допуск SIM-ONLY'
+      : 'OOS Ограничен · Нет полного допуска';
   } else {
     eligPill.className = 'pill pill-muted';
     eligPill.textContent = 'Отчёт OOS недоступен';
@@ -989,9 +1293,13 @@ function renderV52Status(v52){
   const shaShort = oos.report_sha256 ? String(oos.report_sha256).slice(0, 12) : '—';
   const barTime = v52 && v52.last_bar_ts_utc ? fmtUtcAndMsk(v52.last_bar_ts_utc) : 'ожидание первой свечи';
   const repTime = oos.generated_at_utc ? fmtUtcAndMsk(oos.generated_at_utc) : 'нет отчёта';
-  const stateLabel = v52 && v52.state_status === 'corrupt_fallback'
-    ? 'резервный режим (ошибка файла состояния)'
-    : (v52 && v52.state_status === 'initializing' ? 'инициализация' : 'активен');
+  const stateMap = {
+    live: 'живые данные',
+    initializing: 'инициализация',
+    degraded: 'деградация данных баланса',
+    corrupt_fallback: 'резервный режим (ошибка файла состояния)',
+  };
+  const stateLabel = stateMap[v52 && v52.state_status] || 'неизвестно';
   metaEl.textContent = `Последняя 4ч свеча: ${barTime} · Отчёт OOS: ${repTime} · SHA-256: ${shaShort} · Состояние: ${stateLabel}`;
 
   allocGrid.replaceChildren(
@@ -1000,47 +1308,53 @@ function renderV52Status(v52){
   );
 
   const oosCards = [];
-  if (oos.report_available && retailOos) {
+  if (oos.report_available === true && retailOos) {
+    const rElig = retailOos.deployment_eligible === true ? 'Допуск: да' : 'Допуск: НЕТ';
+    const rCls = retailOos.deployment_eligible === true ? 'pos' : 'neg';
     oosCards.push(buildOosCard(
       'Розница 2× (5 б.п. · 3 года OOS)',
       `${fmtPct(retailOos.cagr_3y_pct, 1)} CAGR`,
-      'pos',
+      rCls,
       [
-        `Sharpe 3г: ${fmtNum(retailOos.sharpe_3y, 2)} · Ликвидации: ${retailOos.n_liquidations}`,
-        `Макс. просадка: ${fmtPct(retailOos.max_dd_3y_pct, 1)} · Свечей: ${retailOos.n_bars_3y || '—'}`,
+        `Sharpe 3г: ${fmtNum(retailOos.sharpe_3y, 2)} · Ликвидации (3г): ${fmtLiq(retailOos.n_liquidations_3y)}`,
+        `Макс. просадка: ${fmtPct(retailOos.max_dd_3y_pct, 1)} · ${rElig}`,
       ]
     ));
     oosCards.push(buildOosCard(
       'Розница 2× (12м медвежий + стресс)',
       `Bear Sharpe ${fmtNum(retailOos.bear_holdout_sharpe, 2)}`,
-      'pos',
+      rCls,
       [
-        `Sync Stress DD: ${fmtPct(retailOos.sync_stress_dd_pct, 1)} · 0 ликвидаций`,
+        `Sync Stress DD: ${fmtPct(retailOos.sync_stress_dd_pct, 1)} · Ликвидации (12м): ${fmtLiq(retailOos.n_liquidations_bear_12m)}`,
         `+5 б.п. проск.: ${fmtPct(retailOos.plus_5bp_slip_cagr_pct, 1)} CAGR`,
       ]
     ));
   }
-  if (oos.report_available && fundOos && fundOos.fund) {
+  if (oos.report_available === true && fundOos && fundOos.fund) {
     const f = fundOos.fund;
+    const fElig = f.deployment_eligible === true ? 'Допуск: да' : 'Допуск: НЕТ';
+    const fCls = f.deployment_eligible === true ? 'pos' : 'neg';
     oosCards.push(buildOosCard(
       'Фонд 3× Cross (3 года OOS)',
       `${fmtPct(f.cagr_3y_pct, 1)} CAGR`,
-      'pos',
+      fCls,
       [
         `Bear Sharpe: ${fmtNum(f.bear_holdout_sharpe, 2)} · Sync DD: ${fmtPct(f.sync_stress_dd_pct, 1)}`,
-        `+5 б.п. проск.: ${fmtPct(f.plus_5bp_slip_cagr_pct, 1)} · Ликвидации: ${f.n_liquidations}`,
+        `Ликвидации (3г/12м): ${fmtLiq(f.n_liquidations_3y)}/${fmtLiq(f.n_liquidations_bear_12m)} · ${fElig}`,
       ]
     ));
   }
-  if (oos.report_available && fundOos && fundOos.maker) {
+  if (oos.report_available === true && fundOos && fundOos.maker) {
     const m = fundOos.maker;
+    const mElig = m.deployment_eligible === true ? 'Допуск: да' : 'Допуск: НЕТ';
+    const mCls = m.deployment_eligible === true ? 'pos' : 'neg';
     oosCards.push(buildOosCard(
       'VIP Мейкер 3× Cross (2 б.п.)',
       `${fmtPct(m.cagr_3y_pct, 1)} CAGR`,
-      'pos',
+      mCls,
       [
         `Bear Sharpe: ${fmtNum(m.bear_holdout_sharpe, 2)} · Sync DD: ${fmtPct(m.sync_stress_dd_pct, 1)}`,
-        `+5 б.п. проск.: ${fmtPct(m.plus_5bp_slip_cagr_pct, 1)} · Ликвидации: ${m.n_liquidations}`,
+        `Ликвидации (3г/12м): ${fmtLiq(m.n_liquidations_3y)}/${fmtLiq(m.n_liquidations_bear_12m)} · ${mElig}`,
       ]
     ));
   }
@@ -1049,7 +1363,7 @@ function renderV52Status(v52){
       'Верифицированный отчёт OOS',
       'Не найден',
       'amb',
-      ['Файл docs/diploma/experiments/v52_guarded_oos_20261231.json отсутствует или повреждён.']
+      ['Файл docs/diploma/experiments/v52_guarded_oos_20261231.json отсутствует, неполон или повреждён.']
     ));
   }
   oosGrid.replaceChildren(...oosCards);
@@ -1065,6 +1379,74 @@ function renderV52Status(v52){
     return box;
   });
   stratGrid.replaceChildren(...stratNodes);
+
+  if (footerEl) {
+    if (oos.report_available === true && retailOos && fundOos && fundOos.fund) {
+      footerEl.textContent =
+        `Отчёт OOS V5.2 (SIM-ONLY, SHA ${shaShort}): ` +
+        `Розница 2× ${fmtPct(retailOos.cagr_3y_pct, 1)} CAGR, Sharpe ${fmtNum(retailOos.sharpe_3y, 2)}, ` +
+        `Sync DD ${fmtPct(retailOos.sync_stress_dd_pct, 1)}, ликвидации ${fmtLiq(retailOos.n_liquidations)} · ` +
+        `Фонд 3× ${fmtPct(fundOos.fund.cagr_3y_pct, 1)} CAGR, Sync DD ${fmtPct(fundOos.fund.sync_stress_dd_pct, 1)}, ` +
+        `ликвидации ${fmtLiq(fundOos.n_liquidations)}. Реальные биржевые ордера отключены.`;
+    } else {
+      footerEl.textContent =
+        'NeuCast V5.2 Guarded (SIM-ONLY, только чтение). Актуальный отчёт OOS недоступен. Реальные биржевые ордера отключены.';
+    }
+  }
+}
+
+function renderV52Error(err){
+  const metaEl = document.getElementById('v52_meta');
+  const eligPill = document.getElementById('v52_elig_pill');
+  const allocGrid = document.getElementById('v52_allocator_grid');
+  const oosGrid = document.getElementById('v52_oos_grid');
+  const stratGrid = document.getElementById('v52_strategy_grid');
+  const msg = err && err.message ? err.message : String(err || 'ошибка сети');
+
+  if (lastV52OkAt) {
+    eligPill.className = 'pill pill-warn';
+    eligPill.textContent = 'Данные V5.2 устарели (ошибка обновления)';
+    metaEl.textContent = `Внимание: ошибка обновления /api/v52-status (${msg}). Показаны устаревшие данные от ${fmtUtcAndMsk(lastV52OkAt)}.`;
+    return;
+  }
+
+  eligPill.className = 'pill pill-danger';
+  eligPill.textContent = 'Статус V5.2 недоступен';
+  metaEl.textContent = `Ошибка загрузки /api/v52-status: ${msg}. Остальные вкладки терминала работают независимо.`;
+
+  const errAlloc = mkEl('div', 'alloc-card');
+  errAlloc.appendChild(mkEl('div', 'alloc-title', 'Лестница рисков V5.2 временно недоступна'));
+  errAlloc.appendChild(mkEl('div', 'sub neg', `Не удалось получить /api/v52-status (${msg}).`));
+  allocGrid.replaceChildren(errAlloc);
+
+  oosGrid.replaceChildren(
+    buildOosCard('Статус OOS V5.2', 'Недоступно', 'neg', [`Ошибка запроса /api/v52-status: ${msg}`])
+  );
+
+  const errStrat = mkEl('div', 'strat-item');
+  errStrat.appendChild(mkEl('div', 'sub', 'Реестр стратегий V5.2 временно недоступен.'));
+  stratGrid.replaceChildren(errStrat);
+}
+
+async function refreshV52Status(){
+  try {
+    const res = await fetch(BASE + 'api/v52-status');
+    if (!res.ok) {
+      throw new Error(`HTTP ${res.status}`);
+    }
+    const ctype = (res.headers.get('content-type') || '').toLowerCase();
+    if (!ctype.includes('application/json')) {
+      throw new Error(`ожидался JSON, получено ${ctype || 'unknown'}`);
+    }
+    const v52 = await res.json();
+    if (!v52 || typeof v52 !== 'object' || Array.isArray(v52)) {
+      throw new Error('некорректный JSON-объект');
+    }
+    lastV52OkAt = new Date().toISOString();
+    renderV52Status(v52);
+  } catch (e) {
+    renderV52Error(e);
+  }
 }
 
 function drawChart(rows, initCap) {
@@ -1168,23 +1550,21 @@ async function loadDailyForecast() {
   }
 }
 
-async function refresh() {
-  try {
-    const [sRes, lRes, mRes, aRes, v52Res] = await Promise.all([
-      fetch(BASE + 'api/state'),
-      fetch(BASE + 'api/ledger?limit=120'),
-      fetch(BASE + 'api/ml'),
-      fetch(BASE + 'api/arena'),
-      fetch(BASE + 'api/v52-status')
-    ]);
-    const st = await sRes.json();
-    const led = await lRes.json();
-    const ml = await mRes.json();
-    const ar = await aRes.json();
-    const v52 = await v52Res.json();
-    const cap = st.initial_capital_usd || 10000;
+async function fetchJsonStrict(url) {
+  const res = await fetch(url);
+  if (!res.ok) throw new Error(`${url}: HTTP ${res.status}`);
+  return await res.json();
+}
 
-    renderV52Status(v52);
+async function refreshLegacyPanels() {
+  try {
+    const [st, led, ml, ar] = await Promise.all([
+      fetchJsonStrict(BASE + 'api/state'),
+      fetchJsonStrict(BASE + 'api/ledger?limit=120'),
+      fetchJsonStrict(BASE + 'api/ml'),
+      fetchJsonStrict(BASE + 'api/arena')
+    ]);
+    const cap = st.initial_capital_usd || 10000;
 
     document.getElementById('arena_sub').textContent =
       `Обновлено: ${fmtUtcAndMsk(ar.updated_at_utc)} · Независимые виртуальные портфели по $10,000 на 6 таймфреймах`;
@@ -1231,7 +1611,7 @@ async function refresh() {
     document.getElementById('arena_hl_body').innerHTML = hlRows.map(b => {
       const rCls = Number(b.return_pct || 0) >= 0 ? 'pos' : 'neg';
       const depTag = deprecatedBots.has(b.bot_id)
-        ? ' <span class="pill pill-danger">ОТКЛЮЧЁН</span>'
+        ? ' <span class="pill pill-danger">ВНЕ V5.2 (0%)</span>'
         : '';
       return `<tr><td><b>${escHtml(b.bot_id)}</b>${depTag}</td><td>${escHtml(b.label || '')}</td>` +
              `<td class="num">${escHtml(fmtUsd(b.equity_usd))}</td>` +
@@ -1343,6 +1723,10 @@ async function refresh() {
   } catch (e) {
     document.getElementById('subtitle').textContent = 'Ошибка загрузки живого состояния: ' + e;
   }
+}
+
+async function refresh() {
+  await Promise.all([refreshV52Status(), refreshLegacyPanels()]);
 }
 refresh();
 setInterval(refresh, 30000);
