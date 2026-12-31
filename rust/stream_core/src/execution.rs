@@ -25,6 +25,7 @@ struct Target {
     decision: i64,
     weight: f64,
     old_units: f64,
+    approved_units: Option<f64>,
     result: Value,
 }
 
@@ -58,6 +59,7 @@ impl Target {
                 decision,
                 weight,
                 old_units,
+                approved_units: None,
                 result,
             },
         ))
@@ -77,8 +79,10 @@ impl Target {
         self.result["recv_ms"] = json!(recv_ms);
         self.result["event_ms"] = json!(book.event_time_ms);
         self.result["update_id"] = json!(depth.id);
-        let mid = book.bids[0].0 * 0.5 + book.asks[0].0 * 0.5;
-        let units = self.weight * 10_000.0 / mid;
+        let units = self.approved_units.unwrap_or_else(|| {
+            let mid = book.bids[0].0 * 0.5 + book.asks[0].0 * 0.5;
+            self.weight * 10_000.0 / mid
+        });
         let delta = units - self.old_units;
         if delta == 0.0 {
             return self.finish("noop");
@@ -181,11 +185,45 @@ fn partial_book(msg: &Value) -> Option<BookSnapshot> {
 }
 
 impl Execution {
+    /// Non-mutating envelope validation for dry-run `sim_target` commands.
+    pub fn validate_target(intent: &Value) -> bool {
+        Target::parse(intent).is_some()
+    }
+
     pub fn submit(&mut self, intent: &Value, now_ms: i64) -> Vec<Value> {
+        self.submit_inner(intent, None, now_ms)
+    }
+
+    /// Submit a risk-gated target that must sweep to the exact `approved_units`
+    /// rather than recomputing quantity from the next depth midpoint.
+    pub fn submit_with_approved_units(
+        &mut self,
+        intent: &Value,
+        approved_units: f64,
+        now_ms: i64,
+    ) -> Vec<Value> {
+        if !approved_units.is_finite() {
+            return self.expire(now_ms);
+        }
+        self.submit_inner(intent, Some(approved_units), now_ms)
+    }
+
+    fn submit_inner(
+        &mut self,
+        intent: &Value,
+        approved_units: Option<f64>,
+        now_ms: i64,
+    ) -> Vec<Value> {
         let mut out = self.expire(now_ms);
-        let Some((symbol, hz, close, target)) = Target::parse(intent) else {
+        let Some((symbol, hz, close, mut target)) = Target::parse(intent) else {
             return out;
         };
+        if let Some(units) = approved_units {
+            if !((units == 0.0 && target.weight == 0.0) || units * target.weight > 0.0) {
+                return out;
+            }
+            target.approved_units = Some(units);
+        }
         let lane = &mut self.lanes[symbol.index()][hz];
         if lane.close.is_some_and(|last| last >= close) {
             return out;

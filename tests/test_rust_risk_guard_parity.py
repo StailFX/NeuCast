@@ -1,14 +1,14 @@
-"""Differential parity, fuzzing, daemon wiring, and latency tests for Rust PreTradeRiskGuard."""
+"""Differential parity, boundary sweeps, fuzzing, daemon wiring, and latency tests for Rust PreTradeRiskGuard."""
 from __future__ import annotations
 
 import asyncio
 import json
-import math
 import random
 import subprocess
 import time
 from pathlib import Path
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -103,22 +103,13 @@ def _assert_decision_parity(py_guard: PreTradeRiskGuard, py_dec: Any, rust_ev: d
 
 
 def _assert_metrics_parity(py_guard: PreTradeRiskGuard, rust_client: _RustRiskClient, label: str = "") -> None:
-    py_lines = py_guard.format_risk_metrics().splitlines()
+    py_text = py_guard.format_risk_metrics()
     rust_ev = rust_client.rpc({"op": "risk_metrics"})
     assert rust_ev["type"] == "risk_metrics"
-    rust_lines = rust_ev["prometheus"].splitlines()
-    assert len(rust_lines) == len(py_lines), f"{label}: metric line count mismatch"
-    for idx, (pl, rl) in enumerate(zip(py_lines, rust_lines)):
-        if pl.startswith("neucast_stream_risk_gross_notional_usd "):
-            p_val = float(pl.split()[1])
-            r_val = float(rl.split()[1])
-            assert math.isfinite(p_val) and math.isfinite(r_val)
-            assert p_val == pytest.approx(r_val, rel=1e-12, abs=1e-12), f"{label}: gross mismatch {pl} vs {rl}"
-        else:
-            assert rl == pl, f"{label}: line {idx} mismatch:\n  py:   {pl}\n  rust: {rl}"
+    assert rust_ev["prometheus"] == py_text, f"{label}: exact Prometheus mismatch\npy:\n{py_text}\nrust:\n{rust_ev['prometheus']}"
 
 
-def test_boundary_cases_and_exact_priority_order_parity() -> None:
+def test_boundary_cases_whitespace_large_ids_and_priority_order_parity() -> None:
     limits = RiskLimits(
         max_symbol_notional_usd=3_500.0,
         max_total_symbol_notional_usd=6_000.0,
@@ -132,7 +123,6 @@ def test_boundary_cases_and_exact_priority_order_parity() -> None:
     )
     py = PreTradeRiskGuard(limits, is_dry_run_only=True)
     with _RustRiskClient() as rust:
-        # Reject live routing & bad limits before valid start
         assert rust.start_guard(limits, is_dry_run_only=False)["type"] == "risk_guard_error"
         assert rust.rpc({"op": "start_risk_guard", "limits": {"max_orders_per_10s": 0}})["type"] == "risk_guard_error"
         assert rust.start_guard(limits)["type"] == "risk_guard_ready"
@@ -157,6 +147,7 @@ def test_boundary_cases_and_exact_priority_order_parity() -> None:
         step("bad_spread_neg", spread_bps=-0.5)
         step("bad_age_neg", quote_age_ms=-1)
         step("bad_clock_neg", now_ms=-1)
+        step("bad_close_1e40", close_sec=10**40)
 
         # Valid initial order, duplicate, no_change, symbol cap, spread breaker
         step("open_btc", close_sec=CLOSE_BASE, target_units=3.5)
@@ -168,28 +159,23 @@ def test_boundary_cases_and_exact_priority_order_parity() -> None:
         step("open_eth", symbol="ETHUSDT", close_sec=CLOSE_BASE, target_units=3.0)
         step("gross_cap_bnb", symbol="BNBUSDT", close_sec=CLOSE_BASE, target_units=1.5)
         step("open_bnb", symbol="BNBUSDT", close_sec=CLOSE_BASE, target_units=1.0)
-        # 4 approvals in 10s -> 5th hits rate_limit
         step("rate_limit_10s", close_sec=CLOSE_BASE + 1, target_units=2.0, now_ms=NOW_BASE + 500)
-        # Advance 10s -> turnover cap (already used 3500 + 2500 + 3000 + 1000 = 10000; +2500 > 12000)
-        assert rust.rpc({"op": "risk_update_mark", "symbol": "BTCUSDT", "mid_price": 1000.0, "quote_age_ms": 0, "now_ms": NOW_BASE + 10_000})["updated"] is True
-        assert py.update_mark("BTCUSDT", mid_price=1000.0, quote_age_ms=0, now_ms=NOW_BASE + 10_000) is True
-        assert rust.rpc({"op": "risk_update_mark", "symbol": "ETHUSDT", "mid_price": 1000.0, "quote_age_ms": 0, "now_ms": NOW_BASE + 10_000})["updated"] is True
-        assert py.update_mark("ETHUSDT", mid_price=1000.0, quote_age_ms=0, now_ms=NOW_BASE + 10_000) is True
-        assert rust.rpc({"op": "risk_update_mark", "symbol": "BNBUSDT", "mid_price": 1000.0, "quote_age_ms": 0, "now_ms": NOW_BASE + 10_000})["updated"] is True
-        assert py.update_mark("BNBUSDT", mid_price=1000.0, quote_age_ms=0, now_ms=NOW_BASE + 10_000) is True
+        step("oversized_quote_age_1e40", close_sec=CLOSE_BASE + 1, target_units=2.0, now_ms=NOW_BASE + 500, quote_age_ms=10**40)
+
+        for s in SYMBOLS:
+            assert rust.rpc({"op": "risk_update_mark", "symbol": s, "mid_price": 1000.0, "quote_age_ms": 0, "now_ms": NOW_BASE + 10_000})["updated"] is True
+            assert py.update_mark(s, mid_price=1000.0, quote_age_ms=0, now_ms=NOW_BASE + 10_000) is True
         step("turnover_cap", close_sec=CLOSE_BASE + 1, target_units=-1.0, now_ms=NOW_BASE + 10_000)
 
-        # Drawdown triggers kill_switch, precedes daily_turnover_cap, and clamps flip to flatten!
         step("kill_switch_before_turnover", close_sec=CLOSE_BASE + 1, target_units=3.6, now_ms=NOW_BASE + 10_001, equity_usd=9_600.0)
         step("clamp_flip", close_sec=CLOSE_BASE + 2, target_units=-1.0, now_ms=NOW_BASE + 10_002, equity_usd=9_600.0)
-
-        # Across UTC midnight while latched: remains latched, turnover resets
         step("midnight_still_latched", close_sec=CLOSE_BASE + 3, target_units=1.0, now_ms=MIDNIGHT, equity_usd=9_500.0)
 
-        # Reset kill switch (blank rejected, valid accepted)
-        assert rust.rpc({"op": "risk_reset_kill_switch", "operator_reason": "  "})["type"] == "risk_guard_error"
-        with pytest.raises(ValueError):
-            py.reset_kill_switch("  ")
+        # Finding 5: Python whitespace parity including U+001C..U+001F
+        for blank in ("  ", "\t\n", "\x1c", "\x1d", "\x1e", "\x1f"):
+            assert rust.rpc({"op": "risk_reset_kill_switch", "operator_reason": blank})["type"] == "risk_guard_error"
+            with pytest.raises(ValueError):
+                py.reset_kill_switch(blank)
         py.reset_kill_switch("ops verified")
         res = rust.rpc({"op": "risk_reset_kill_switch", "operator_reason": "ops verified"})
         assert res == {"type": "risk_kill_switch_reset", "kill_switch_active": False}
@@ -215,6 +201,88 @@ def test_boundary_cases_and_exact_priority_order_parity() -> None:
 
         _assert_metrics_parity(py, rust, "boundary_final")
 
+    # Finding 7: standalone u128 IDs (2**63 and 10**21) match Python 100%
+    py_big = PreTradeRiskGuard()
+    with _RustRiskClient() as rust_big:
+        assert rust_big.start_guard(RiskLimits())["type"] == "risk_guard_ready"
+        for idx, (c, a, u) in enumerate([
+            (2**63, 0, 1.0),
+            (10**21, 0, 2.0),
+            (10**21 + 1, 2**63, 1.0),
+            (10**40, 0, 1.0),
+        ]):
+            args = dict(
+                symbol="BTCUSDT", horizon="1m", close_sec=c, target_units=u,
+                mid_price=1000.0, quote_age_ms=0, spread_bps=1.0,
+                now_ms=NOW_BASE + idx, equity_usd=10_000.0, attempt=a,
+            )
+            py_dec = py_big.evaluate(**args)
+            rust_ev = rust_big.rpc({"op": "risk_evaluate", **args})
+            _assert_decision_parity(py_big, py_dec, rust_ev, f"big_id_{idx}")
+        _assert_metrics_parity(py_big, rust_big, "big_ids_metrics")
+
+
+def test_finding2_4000_boundary_cap_sweep_zero_discrepancies() -> None:
+    """Reproduce RT1's exact 4,000-pair boundary cap sweep (incl. 30000.05 & 18007.58) with 0/4000 mismatches."""
+    grids = [90_000, 30_000, 1_000, 18_000]
+    prices = [base + i / 100.0 for base in grids for i in range(1_000)]
+    assert len(prices) == 4_000
+
+    # Batch all 4,000 trials (start + 2 evals + metrics = 16,000 commands) through a single release binary!
+    cmds: list[str] = []
+    py_results: list[tuple[bool, str, str]] = []
+    for mid in prices:
+        units = 3_000.0 / mid
+        g = PreTradeRiskGuard()
+        d1 = g.evaluate(
+            symbol="BTCUSDT", horizon="1m", close_sec=1, target_units=units,
+            mid_price=mid, quote_age_ms=0, spread_bps=1.0, now_ms=0, equity_usd=10_000.0,
+        )
+        d2 = g.evaluate(
+            symbol="BTCUSDT", horizon="5m", close_sec=1, target_units=units,
+            mid_price=mid, quote_age_ms=0, spread_bps=1.0, now_ms=0, equity_usd=10_000.0,
+        )
+        assert d1.allowed is True
+        py_results.append((d2.allowed, d2.reason, g.format_risk_metrics()))
+        cmds.append('{"op":"start_risk_guard"}')
+        cmds.append(json.dumps({
+            "op": "risk_evaluate", "symbol": "BTCUSDT", "horizon": "1m", "close_sec": 1,
+            "target_units": units, "mid_price": mid, "quote_age_ms": 0, "spread_bps": 1.0,
+            "now_ms": 0, "equity_usd": 10_000.0, "attempt": 0,
+        }, separators=(",", ":")))
+        cmds.append(json.dumps({
+            "op": "risk_evaluate", "symbol": "BTCUSDT", "horizon": "5m", "close_sec": 1,
+            "target_units": units, "mid_price": mid, "quote_age_ms": 0, "spread_bps": 1.0,
+            "now_ms": 0, "equity_usd": 10_000.0, "attempt": 0,
+        }, separators=(",", ":")))
+        cmds.append('{"op":"risk_metrics"}')
+
+    proc = subprocess.Popen(
+        [str(_binary_path())],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    out, err = proc.communicate("\n".join(cmds) + "\n", timeout=30)
+    assert proc.returncode == 0, f"stream-core failed: {err}"
+    lines = out.splitlines()
+    assert len(lines) == 4 * len(prices)
+
+    decision_mismatches = 0
+    metric_mismatches = 0
+    for idx, (py_allowed, py_reason, py_prom) in enumerate(py_results):
+        ev_ready = json.loads(lines[4 * idx])
+        ev_1 = json.loads(lines[4 * idx + 1])
+        ev_2 = json.loads(lines[4 * idx + 2])
+        ev_m = json.loads(lines[4 * idx + 3])
+        assert ev_ready["type"] == "risk_guard_ready"
+        assert ev_1["allowed"] is True
+        if ev_2["allowed"] is not py_allowed or ev_2["reason"] != py_reason:
+            decision_mismatches += 1
+        if ev_m["prometheus"] != py_prom:
+            metric_mismatches += 1
+
+    assert decision_mismatches == 0, f"{decision_mismatches}/4000 boundary decision mismatches!"
+    assert metric_mismatches == 0, f"{metric_mismatches}/4000 exact Prometheus string mismatches!"
+
 
 @pytest.mark.parametrize(
     "seed,limits",
@@ -236,7 +304,7 @@ def test_boundary_cases_and_exact_priority_order_parity() -> None:
         ),
     ],
 )
-def test_deterministic_randomized_fuzz_parity_600_steps(seed: int, limits: RiskLimits) -> None:
+def test_deterministic_randomized_fuzz_parity_700_steps(seed: int, limits: RiskLimits) -> None:
     """Run 350 steps per profile (700 total >= 500) comparing Python and Rust byte-for-byte."""
     rng = random.Random(seed)
     py = PreTradeRiskGuard(limits, is_dry_run_only=True)
@@ -251,7 +319,6 @@ def test_deterministic_randomized_fuzz_parity_600_steps(seed: int, limits: RiskL
         assert rust.start_guard(limits)["type"] == "risk_guard_ready"
 
         for i in range(steps):
-            # Advance clock monotonically, occasionally crossing UTC midnight
             roll = rng.random()
             if roll < 0.04:
                 now_ms = (now_ms // 86_400_000 + 1) * 86_400_000 + rng.randint(0, 5000)
@@ -263,7 +330,6 @@ def test_deterministic_randomized_fuzz_parity_600_steps(seed: int, limits: RiskL
             action = rng.random()
 
             if action < 0.10:
-                # update_mark (valid and invalid)
                 sym = rng.choice((*SYMBOLS, "SOLUSDT"))
                 mid = rng.choice([0.0, -5.0, 500.0, 1000.0, 3000.0, 50_000.0])
                 age = rng.choice([-1, 0, 100, 500, 501])
@@ -279,7 +345,6 @@ def test_deterministic_randomized_fuzz_parity_600_steps(seed: int, limits: RiskL
                 assert rust_res == {"type": "risk_mark_result", "updated": py_ok}, f"step {i}: mark mismatch"
 
             elif action < 0.18:
-                # reconcile_positions
                 n_pos = rng.randint(0, 4)
                 venue: dict[tuple[str, str], float] = {}
                 for _ in range(n_pos):
@@ -318,7 +383,6 @@ def test_deterministic_randomized_fuzz_parity_600_steps(seed: int, limits: RiskL
                     assert abs(rust_disc[k] - v) < 1e-12
 
             elif action < 0.23 and py.kill_switch_active:
-                # reset_kill_switch
                 py.reset_kill_switch(f"fuzz reset {i}")
                 rust_reset = rust.rpc({"op": "risk_reset_kill_switch", "operator_reason": f"fuzz reset {i}"})
                 assert rust_reset == {
@@ -327,7 +391,6 @@ def test_deterministic_randomized_fuzz_parity_600_steps(seed: int, limits: RiskL
                 }, f"step {i}: reset mismatch"
 
             else:
-                # evaluate (mix of normal, edge, and malformed cases)
                 sym = rng.choice((*SYMBOLS, "BADSYM")) if rng.random() < 0.05 else rng.choice(SYMBOLS)
                 hz = rng.choice((*HORIZONS, "1h")) if rng.random() < 0.05 else rng.choice(HORIZONS)
                 book = (sym, hz) if sym in SYMBOLS and hz in HORIZONS else (SYMBOLS[0], HORIZONS[0])
@@ -409,7 +472,6 @@ def test_rust_risk_evaluate_microbenchmark_latency() -> None:
 
 
 def test_daemon_opt_in_rust_risk_guard_handshake_and_fallback(tmp_path: Path, monkeypatch) -> None:
-    # 1) Default (unset) keeps rust_risk_guard disabled and sends no risk commands
     monkeypatch.delenv("NEUCAST_RUST_RISK_GUARD", raising=False)
     monkeypatch.setenv("NEUCAST_RISK_GUARD", "1")
     d_default = StreamingDaemon.from_env("postgresql://unused", root=tmp_path / "d0")
@@ -417,7 +479,6 @@ def test_daemon_opt_in_rust_risk_guard_handshake_and_fallback(tmp_path: Path, mo
     assert d_default.rust_risk_guard is False
     assert d_default._rust_risk_active is False
 
-    # 2) Opt-in NEUCAST_RUST_RISK_GUARD=1 activates against real release binary and falls back on error
     monkeypatch.setenv("NEUCAST_RUST_RISK_GUARD", "1")
     d_opt = StreamingDaemon.from_env(
         "postgresql://unused",
@@ -439,13 +500,11 @@ def test_daemon_opt_in_rust_risk_guard_handshake_and_fallback(tmp_path: Path, mo
                 await d_opt._start_native(bridge)
                 assert d_opt._rust_risk_active is True
 
-                # Sending risk_metrics confirms Rust risk guard was initialized with matching limits
                 await bridge.send({"op": "risk_metrics"})
                 ev = await asyncio.wait_for(bridge.recv(), timeout=5)
                 assert ev is not None and ev["type"] == "risk_metrics"
                 assert "neucast_stream_risk_kill_switch_active 0" in ev["prometheus"]
 
-                # Simulate Rust risk_guard_error -> cleanly disables Rust fast-path, falls back to Python
                 await d_opt._on_message({"type": "risk_guard_error", "error": "simulated fault"})
                 assert d_opt._rust_risk_active is False
                 assert d_opt.risk is not None
@@ -455,14 +514,10 @@ def test_daemon_opt_in_rust_risk_guard_handshake_and_fallback(tmp_path: Path, mo
 
     asyncio.run(_run_real())
 
-    # 3) Startup rejection falls back cleanly without crashing _start_native
     class _RejectBridge:
         def __init__(self) -> None:
             self.sent: list[dict[str, Any]] = []
-            self._resps = [
-                {"type": "ready"},
-                {"type": "risk_guard_error", "error": "unsupported"},
-            ]
+            self._resps = [{"type": "ready"}, {"type": "risk_guard_error", "error": "unsupported"}]
 
         async def send(self, payload: dict[str, Any]) -> None:
             self.sent.append(dict(payload))
@@ -475,3 +530,180 @@ def test_daemon_opt_in_rust_risk_guard_handshake_and_fallback(tmp_path: Path, mo
     asyncio.run(d_fallback._start_native(fb_bridge))  # type: ignore[arg-type]
     assert fb_bridge.sent[0]["op"] == "start_risk_guard"
     assert d_fallback._rust_risk_active is False
+
+
+def test_finding3_daemon_preserves_batch_order_and_recovers_from_rust_denial(tmp_path: Path, monkeypatch) -> None:
+    """End-to-end daemon test:
+    1) max_orders_per_10s=1 with [BTC, ETH] preserves exact order (BTC approved & filled, ETH rate-limited!).
+    2) A Rust denial clears journal._pending and restores Python risk state so a fresh close succeeds cleanly!
+    """
+    from app.highfreq.stream import daemon as daemon_mod
+    from tests.test_stream_store_metrics import _signal
+
+    d = StreamingDaemon(
+        "postgresql://unused",
+        root=tmp_path / "state",
+        binary=_binary_path(),
+        sim_execution=True,
+        risk_guard=True,
+        rust_risk_guard=True,
+    )
+    d.risk = PreTradeRiskGuard(RiskLimits(max_orders_per_10s=1, max_quote_age_ms=2500), is_dry_run_only=True)
+    d.db = open_db(tmp_path / "state/stream.sqlite3")
+    d.state = load_state(d.db)
+    d.journal = ExecutionJournal(tmp_path / "state")
+
+    now_sec = int(time.time()) - 5
+    close1 = (now_sec // 60) * 60
+    decision_sec = now_sec + 0.1
+    monkeypatch.setattr(daemon_mod.time, "time", lambda: decision_sec)
+
+    rows = [
+        _signal("1m", symbol="BTCUSDT", close_sec=close1, weight=0.1, pred_bps=20.0),
+        _signal("1m", symbol="ETHUSDT", close_sec=close1, weight=0.1, pred_bps=20.0),
+    ]
+    d.cache.evaluate_hft_bar_close = lambda *_a, **_kw: rows  # type: ignore[method-assign]
+
+    async def _run() -> None:
+        async with StreamBridge(_binary_path()) as bridge:
+            d.bridge = bridge
+            await bridge.send({"op": "go_live"})
+            await d._start_native(bridge)
+            assert d._rust_risk_active is True
+
+            # Seed live quotes for BTC and ETH
+            for sym in ("BTCUSDT", "ETHUSDT"):
+                await d._on_message({
+                    "type": "usdm_quote", "symbol": sym, "ts_sec": now_sec,
+                    "microprice": 1000.0, "spread_bps": 1.0, "mark_price": 1000.0,
+                    "funding_rate": 0.0, "next_funding_ms": (now_sec + 3600) * 1000,
+                })
+
+            await d._on_bar({"type": "bar_closed", "horizon": "1m", "close_sec": close1})
+
+            # Drain Rust outputs until we collect both risk_decisions
+            decisions: list[dict[str, Any]] = []
+            for _ in range(12):
+                ev = await asyncio.wait_for(bridge.recv(), timeout=5)
+                assert ev is not None
+                if ev.get("type") == "risk_decision":
+                    decisions.append(ev)
+                    await d._on_message(ev)
+                if len(decisions) == 2:
+                    break
+            assert len(decisions) == 2
+            # Exact sequential order preserved: BTC approved FIRST, ETH rate-limited SECOND!
+            assert (decisions[0]["symbol"], decisions[0]["allowed"], decisions[0]["reason"]) == ("BTCUSDT", True, "approved")
+            assert (decisions[1]["symbol"], decisions[1]["allowed"], decisions[1]["reason"]) == ("ETHUSDT", False, "rate_limit")
+            assert ("BTCUSDT", "1m") in d.journal._pending
+            assert ("ETHUSDT", "1m") not in d.journal._pending
+
+            # Now simulate an unexpected Rust denial on a pending BTCUSDT target:
+            # verify journal reservation is released and Python risk state rolls back so a fresh close succeeds!
+            prev_approved = d.risk._approved
+            prev_turnover = d.risk._daily_turnover_usd
+            # Re-register BTC inflight rollback record and deliver a Rust denial
+            undo = {
+                "key": ("BTCUSDT", "1m"),
+                "close_sec": close1,
+                "had_prev_pos": False,
+                "prev_pos": 0.0,
+                "had_prev_close": False,
+                "prev_close": -1,
+                "order_ts": int(decision_sec * 1000),
+                "turnover_delta": 1000.0,
+                "day_bucket": int(decision_sec * 1000) // 86_400_000,
+            }
+            d._rust_risk_inflight[("BTCUSDT", "1m", close1)] = undo
+            await d._on_message({
+                "type": "risk_decision",
+                "symbol": "BTCUSDT",
+                "horizon": "1m",
+                "close_sec": close1,
+                "allowed": False,
+                "reason": "symbol_notional_cap",
+                "approved_units": None,
+                "client_order_id": None,
+                "clamped_to_flatten": False,
+                "kill_switch_active": False,
+            })
+            assert ("BTCUSDT", "1m") not in d.journal._pending
+            assert ("BTCUSDT", "1m") not in d._risk_pending_units
+            assert d.risk._approved == prev_approved - 1
+            assert d.risk._daily_turnover_usd == pytest.approx(prev_turnover - 1000.0)
+            assert d.risk._rejected["symbol_notional_cap"] == 1
+            # A subsequent fresh close passes would_target cleanly!
+            next_sig = {"symbol": "BTCUSDT", "horizon": "1m", "close_sec": close1 + 60, "weight": 0.2}
+            assert d.journal.would_target(next_sig, (close1 + 60) * 1000 + 100) is True
+
+            if d._rust_risk_mirror_task is not None:
+                d._rust_risk_mirror_task.cancel()
+                await asyncio.gather(d._rust_risk_mirror_task, return_exceptions=True)
+
+    try:
+        asyncio.run(_run())
+    finally:
+        d.journal.close()
+        d.db.close()
+
+
+def test_finding6_stalled_writer_never_wedges_lock_reader_or_journal(tmp_path: Path, monkeypatch) -> None:
+    """Bounded writes: stalled bridge.send completes within timeout, releases _state_lock,
+    clears pending journal reservations, and never blocks _on_message (stdout reader)."""
+    from app.highfreq.stream import daemon as daemon_mod
+    from tests.test_stream_store_metrics import _signal
+
+    d = StreamingDaemon(
+        "postgresql://unused",
+        root=tmp_path / "state",
+        sim_execution=True,
+        risk_guard=True,
+        rust_risk_guard=True,
+    )
+    d._send_timeout_sec = 0.15
+    d._rust_risk_active = True
+    d.db = open_db(tmp_path / "state/stream.sqlite3")
+    d.state = load_state(d.db)
+    d.journal = ExecutionJournal(tmp_path / "state")
+
+    async def stalled_send(_payload: dict[str, Any]) -> None:
+        await asyncio.Future()
+
+    d.bridge = AsyncMock()
+    d.bridge.send.side_effect = stalled_send
+
+    close = 1_800_000_000
+    monkeypatch.setattr(daemon_mod.time, "time", lambda: close + 0.125)
+    d.cache.evaluate_hft_bar_close = lambda *_a, **_kw: [_signal("1m", symbol="BTCUSDT", close_sec=close, weight=0.1)]  # type: ignore[method-assign]
+
+    async def _run() -> None:
+        # 1) _on_message (stdout reader) must NOT block even when bridge.send is permanently stalled!
+        t_msg = time.monotonic()
+        await d._on_message({
+            "type": "usdm_quote", "symbol": "BTCUSDT", "ts_sec": close,
+            "microprice": 1000.0, "spread_bps": 1.0, "mark_price": 1000.0,
+            "funding_rate": 0.0, "next_funding_ms": (close + 3600) * 1000,
+        })
+        assert time.monotonic() - t_msg < 0.05
+        assert not d._state_lock.locked()
+
+        # 2) _on_bar must hit the bounded timeout, release _state_lock, and leave zero stranded journal reservations!
+        t_bar = time.monotonic()
+        await d._on_bar({"type": "bar_closed", "horizon": "1m", "close_sec": close})
+        elapsed = time.monotonic() - t_bar
+        assert elapsed < 0.6, f"_on_bar stalled for {elapsed:.2f}s"
+        assert not d._state_lock.locked()
+        assert d.journal._pending == {}
+        assert d._risk_pending_units == {}
+        assert d._rust_risk_active is False
+        assert d.stop.is_set() is True
+
+        if d._rust_risk_mirror_task is not None and not d._rust_risk_mirror_task.done():
+            d._rust_risk_mirror_task.cancel()
+            await asyncio.gather(d._rust_risk_mirror_task, return_exceptions=True)
+
+    try:
+        asyncio.run(_run())
+    finally:
+        d.journal.close()
+        d.db.close()

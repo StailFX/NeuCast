@@ -3,18 +3,26 @@
 //!
 //! Single-writer SIM guard: approval commits the target immediately as a
 //! dry-run fill. Live order routing is strictly prohibited.
+//!
+//! Includes a zero-dependency RFC-8259 raw JSON parser (`RawJson`) that keeps
+//! exact numeric lexemes so floating-point values are parsed with Rust stdlib
+//! `str::parse::<f64>()` (exact IEEE-754 rounding matching CPython `json.loads`
+//! bit-for-bit) and large integer IDs (`0..10^36`) are parsed losslessly as `u128`.
 
 use std::collections::VecDeque;
 
 use serde::Serialize;
 use serde_json::{json, Value};
 
+use crate::execution::Execution;
 use crate::types::Symbol;
 
 const MS_PER_DAY: i64 = 86_400_000;
 const RATE_WINDOW_10S_MS: i128 = 10_000;
 const RATE_WINDOW_60S_MS: i128 = 60_000;
 const MAX_CLIENT_ORDER_ID_LEN: usize = 36;
+const MAX_ID_INT: u128 = 1_000_000_000_000_000_000_000_000_000_000_000_000;
+const MAX_JSON_DEPTH: usize = 64;
 
 /// Canonical rejection reasons in alphabetical order (matches Python `_REJECTION_REASONS`).
 pub const REJECTION_REASONS: [&str; 9] = [
@@ -69,6 +77,14 @@ impl Horizon {
         }
     }
 
+    pub const fn duration_ms(self) -> i64 {
+        match self {
+            Horizon::M1 => 60_000,
+            Horizon::M5 => 300_000,
+            Horizon::M15 => 900_000,
+        }
+    }
+
     pub fn from_exact(s: &str) -> Option<Self> {
         match s {
             "1m" => Some(Horizon::M1),
@@ -96,6 +112,298 @@ impl BookKey {
             horizon: Horizon::from_exact(horizon)?,
         })
     }
+}
+
+/// Zero-dependency RFC-8259 JSON representation preserving exact numeric lexemes.
+#[derive(Debug, Clone, PartialEq)]
+pub enum RawJson<'a> {
+    Null,
+    Bool(bool),
+    Num(&'a str),
+    Str(String),
+    Array(Vec<RawJson<'a>>),
+    Object(Vec<(String, RawJson<'a>)>),
+}
+
+impl<'a> RawJson<'a> {
+    pub fn parse(input: &'a str) -> Result<Self, String> {
+        let mut p = JsonParser::new(input);
+        let val = p.parse_value(0)?;
+        p.skip_ws();
+        if p.pos != p.bytes.len() {
+            return Err("trailing characters after JSON value".to_string());
+        }
+        Ok(val)
+    }
+
+    pub fn as_object(&self) -> Option<&[(String, RawJson<'a>)]> {
+        match self {
+            RawJson::Object(entries) => Some(entries),
+            _ => None,
+        }
+    }
+
+    pub fn as_array(&self) -> Option<&[RawJson<'a>]> {
+        match self {
+            RawJson::Array(items) => Some(items),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(&self) -> Option<&str> {
+        match self {
+            RawJson::Str(s) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+
+    pub fn as_bool(&self) -> Option<bool> {
+        match self {
+            RawJson::Bool(b) => Some(*b),
+            _ => None,
+        }
+    }
+
+    pub fn is_null(&self) -> bool {
+        matches!(self, RawJson::Null)
+    }
+
+    /// Last-key-wins lookup matching Python `json.loads` dict semantics.
+    pub fn get(&self, key: &str) -> Option<&RawJson<'a>> {
+        let entries = self.as_object()?;
+        entries.iter().rev().find(|(k, _)| k == key).map(|(_, v)| v)
+    }
+}
+
+struct JsonParser<'a> {
+    src: &'a str,
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> JsonParser<'a> {
+    fn new(src: &'a str) -> Self {
+        Self {
+            src,
+            bytes: src.as_bytes(),
+            pos: 0,
+        }
+    }
+
+    fn skip_ws(&mut self) {
+        while self.pos < self.bytes.len() {
+            match self.bytes[self.pos] {
+                b' ' | b'\t' | b'\r' | b'\n' => self.pos += 1,
+                _ => break,
+            }
+        }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn parse_value(&mut self, depth: usize) -> Result<RawJson<'a>, String> {
+        if depth > MAX_JSON_DEPTH {
+            return Err("JSON nesting depth exceeded".to_string());
+        }
+        self.skip_ws();
+        match self.peek() {
+            Some(b'{') => self.parse_object(depth + 1),
+            Some(b'[') => self.parse_array(depth + 1),
+            Some(b'"') => self.parse_string().map(RawJson::Str),
+            Some(b't') => self.expect_lit(b"true").map(|_| RawJson::Bool(true)),
+            Some(b'f') => self.expect_lit(b"false").map(|_| RawJson::Bool(false)),
+            Some(b'n') => self.expect_lit(b"null").map(|_| RawJson::Null),
+            Some(b'-' | b'0'..=b'9') => self.parse_number().map(RawJson::Num),
+            _ => Err("invalid JSON value".to_string()),
+        }
+    }
+
+    fn expect_lit(&mut self, lit: &[u8]) -> Result<(), String> {
+        if self.bytes[self.pos..].starts_with(lit) {
+            self.pos += lit.len();
+            Ok(())
+        } else {
+            Err("invalid JSON literal".to_string())
+        }
+    }
+
+    fn parse_object(&mut self, depth: usize) -> Result<RawJson<'a>, String> {
+        self.pos += 1; // '{'
+        let mut entries = Vec::new();
+        self.skip_ws();
+        if self.peek() == Some(b'}') {
+            self.pos += 1;
+            return Ok(RawJson::Object(entries));
+        }
+        loop {
+            self.skip_ws();
+            if self.peek() != Some(b'"') {
+                return Err("expected JSON object key".to_string());
+            }
+            let key = self.parse_string()?;
+            self.skip_ws();
+            if self.peek() != Some(b':') {
+                return Err("expected ':' after object key".to_string());
+            }
+            self.pos += 1;
+            let val = self.parse_value(depth)?;
+            entries.push((key, val));
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => self.pos += 1,
+                Some(b'}') => {
+                    self.pos += 1;
+                    return Ok(RawJson::Object(entries));
+                }
+                _ => return Err("expected ',' or '}' in JSON object".to_string()),
+            }
+        }
+    }
+
+    fn parse_array(&mut self, depth: usize) -> Result<RawJson<'a>, String> {
+        self.pos += 1; // '['
+        let mut items = Vec::new();
+        self.skip_ws();
+        if self.peek() == Some(b']') {
+            self.pos += 1;
+            return Ok(RawJson::Array(items));
+        }
+        loop {
+            let val = self.parse_value(depth)?;
+            items.push(val);
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => self.pos += 1,
+                Some(b']') => {
+                    self.pos += 1;
+                    return Ok(RawJson::Array(items));
+                }
+                _ => return Err("expected ',' or ']' in JSON array".to_string()),
+            }
+        }
+    }
+
+    fn parse_hex4(&mut self) -> Result<u16, String> {
+        if self.pos + 4 > self.bytes.len() {
+            return Err("truncated unicode escape".to_string());
+        }
+        let hex = &self.src[self.pos..self.pos + 4];
+        self.pos += 4;
+        u16::from_str_radix(hex, 16).map_err(|_| "invalid unicode escape".to_string())
+    }
+
+    fn parse_string(&mut self) -> Result<String, String> {
+        self.pos += 1; // '"'
+        let mut out = String::new();
+        let mut chunk_start = self.pos;
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            if b == b'"' {
+                out.push_str(&self.src[chunk_start..self.pos]);
+                self.pos += 1;
+                return Ok(out);
+            }
+            if b == b'\\' {
+                out.push_str(&self.src[chunk_start..self.pos]);
+                self.pos += 1;
+                let Some(esc) = self.peek() else {
+                    return Err("unterminated escape".to_string());
+                };
+                self.pos += 1;
+                match esc {
+                    b'"' => out.push('"'),
+                    b'\\' => out.push('\\'),
+                    b'/' => out.push('/'),
+                    b'b' => out.push('\u{0008}'),
+                    b'f' => out.push('\u{000C}'),
+                    b'n' => out.push('\n'),
+                    b'r' => out.push('\r'),
+                    b't' => out.push('\t'),
+                    b'u' => {
+                        let code = self.parse_hex4()?;
+                        if (0xD800..=0xDBFF).contains(&code) {
+                            if !self.bytes[self.pos..].starts_with(b"\\u") {
+                                return Err("lone high surrogate".to_string());
+                            }
+                            self.pos += 2;
+                            let low = self.parse_hex4()?;
+                            if !(0xDC00..=0xDFFF).contains(&low) {
+                                return Err("invalid low surrogate".to_string());
+                            }
+                            let combined =
+                                0x10000 + (((code as u32 - 0xD800) << 10) | (low as u32 - 0xDC00));
+                            let ch = char::from_u32(combined)
+                                .ok_or_else(|| "invalid unicode scalar".to_string())?;
+                            out.push(ch);
+                        } else if (0xDC00..=0xDFFF).contains(&code) {
+                            return Err("lone low surrogate".to_string());
+                        } else {
+                            let ch = char::from_u32(code as u32)
+                                .ok_or_else(|| "invalid unicode scalar".to_string())?;
+                            out.push(ch);
+                        }
+                    }
+                    _ => return Err("invalid escape sequence".to_string()),
+                }
+                chunk_start = self.pos;
+                continue;
+            }
+            if b < 0x20 {
+                return Err("unescaped control char in JSON string".to_string());
+            }
+            self.pos += 1;
+        }
+        Err("unterminated JSON string".to_string())
+    }
+
+    fn parse_number(&mut self) -> Result<&'a str, String> {
+        let start = self.pos;
+        if self.peek() == Some(b'-') {
+            self.pos += 1;
+        }
+        match self.peek() {
+            Some(b'0') => self.pos += 1,
+            Some(b'1'..=b'9') => {
+                self.pos += 1;
+                while matches!(self.peek(), Some(b'0'..=b'9')) {
+                    self.pos += 1;
+                }
+            }
+            _ => return Err("invalid JSON number".to_string()),
+        }
+        if self.peek() == Some(b'.') {
+            self.pos += 1;
+            if !matches!(self.peek(), Some(b'0'..=b'9')) {
+                return Err("invalid JSON number fraction".to_string());
+            }
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+        }
+        if matches!(self.peek(), Some(b'e' | b'E')) {
+            self.pos += 1;
+            if matches!(self.peek(), Some(b'+' | b'-')) {
+                self.pos += 1;
+            }
+            if !matches!(self.peek(), Some(b'0'..=b'9')) {
+                return Err("invalid JSON number exponent".to_string());
+            }
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+        }
+        Ok(&self.src[start..self.pos])
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum QuoteAge {
+    Exact(i64),
+    /// Non-negative finite integer larger than `i64::MAX` (e.g. `10^40`),
+    /// which Python accepts as a valid integer quote age and treats as stale.
+    OversizedFinite,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -158,31 +466,31 @@ impl RiskLimits {
         Ok(())
     }
 
-    pub fn from_json(value: &Value) -> Result<Self, String> {
-        let Some(obj) = value.as_object() else {
+    pub fn from_raw_json(value: &RawJson<'_>) -> Result<Self, String> {
+        let Some(entries) = value.as_object() else {
             return Err("Invalid limits: expected JSON object".to_string());
         };
         let mut limits = Self::default();
-        for (key, val) in obj {
+        for (key, val) in entries {
             match key.as_str() {
                 "max_symbol_notional_usd" => {
                     limits.max_symbol_notional_usd =
-                        json_finite_f64(val).ok_or_else(|| format!("Invalid {key}"))?;
+                        raw_finite_f64(val).ok_or_else(|| format!("Invalid {key}"))?;
                 }
                 "max_total_symbol_notional_usd" => {
                     limits.max_total_symbol_notional_usd =
-                        json_finite_f64(val).ok_or_else(|| format!("Invalid {key}"))?;
+                        raw_finite_f64(val).ok_or_else(|| format!("Invalid {key}"))?;
                 }
                 "max_gross_notional_usd" => {
                     limits.max_gross_notional_usd =
-                        json_finite_f64(val).ok_or_else(|| format!("Invalid {key}"))?;
+                        raw_finite_f64(val).ok_or_else(|| format!("Invalid {key}"))?;
                 }
                 "max_daily_drawdown_usd" => {
                     limits.max_daily_drawdown_usd =
-                        json_finite_f64(val).ok_or_else(|| format!("Invalid {key}"))?;
+                        raw_finite_f64(val).ok_or_else(|| format!("Invalid {key}"))?;
                 }
                 "max_orders_per_10s" => {
-                    let v = json_strict_i64(val).ok_or_else(|| format!("Invalid {key}"))?;
+                    let v = raw_strict_i64(val).ok_or_else(|| format!("Invalid {key}"))?;
                     if v <= 0 {
                         return Err(format!("Invalid {key}"));
                     }
@@ -190,7 +498,7 @@ impl RiskLimits {
                         usize::try_from(v).map_err(|_| format!("Invalid {key}"))?;
                 }
                 "max_orders_per_60s" => {
-                    let v = json_strict_i64(val).ok_or_else(|| format!("Invalid {key}"))?;
+                    let v = raw_strict_i64(val).ok_or_else(|| format!("Invalid {key}"))?;
                     if v <= 0 {
                         return Err(format!("Invalid {key}"));
                     }
@@ -199,18 +507,18 @@ impl RiskLimits {
                 }
                 "max_quote_age_ms" => {
                     limits.max_quote_age_ms =
-                        json_strict_i64(val).ok_or_else(|| format!("Invalid {key}"))?;
+                        raw_strict_i64(val).ok_or_else(|| format!("Invalid {key}"))?;
                 }
                 "max_spread_bps" => {
                     limits.max_spread_bps =
-                        json_finite_f64(val).ok_or_else(|| format!("Invalid {key}"))?;
+                        raw_finite_f64(val).ok_or_else(|| format!("Invalid {key}"))?;
                 }
                 "max_daily_turnover_usd" => {
                     if val.is_null() {
                         limits.max_daily_turnover_usd = None;
                     } else {
                         limits.max_daily_turnover_usd =
-                            Some(json_finite_f64(val).ok_or_else(|| format!("Invalid {key}"))?);
+                            Some(raw_finite_f64(val).ok_or_else(|| format!("Invalid {key}"))?);
                     }
                 }
                 _ => return Err(format!("Unknown risk limit field: {key}")),
@@ -218,6 +526,12 @@ impl RiskLimits {
         }
         limits.validate()?;
         Ok(limits)
+    }
+
+    pub fn from_json(value: &Value) -> Result<Self, String> {
+        let text = serde_json::to_string(value).map_err(|e| e.to_string())?;
+        let raw = RawJson::parse(&text)?;
+        Self::from_raw_json(&raw)
     }
 }
 
@@ -252,18 +566,35 @@ impl RiskDecision {
     }
 }
 
+/// Correlated wire event emitted by `Runtime` for every `risk_evaluate` and
+/// risk-gated `sim_target` decision.
+#[derive(Debug, Clone, Serialize)]
+pub struct RiskDecisionEvent {
+    #[serde(rename = "type")]
+    pub event_type: &'static str,
+    pub symbol: Option<String>,
+    pub horizon: Option<String>,
+    pub close_sec: Option<u128>,
+    pub allowed: bool,
+    pub reason: &'static str,
+    pub approved_units: Option<f64>,
+    pub client_order_id: Option<String>,
+    pub clamped_to_flatten: bool,
+    pub kill_switch_active: bool,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct EvaluateRequest<'a> {
     pub symbol: &'a str,
     pub horizon: &'a str,
-    pub close_sec: i64,
+    pub close_sec: u128,
     pub target_units: f64,
     pub mid_price: f64,
     pub quote_age_ms: i64,
     pub spread_bps: f64,
     pub now_ms: i64,
     pub equity_usd: f64,
-    pub attempt: i64,
+    pub attempt: u128,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -286,10 +617,13 @@ impl ReconcileReport {
             .discrepancies
             .iter()
             .map(|d| {
+                // Clamp non-finite f64 overflow (e.g. +1e308 - -1e308) to finite JSON bounds
+                // so wire output is always a valid JSON number (never null).
+                let finite_delta = d.delta.clamp(-f64::MAX, f64::MAX);
                 json!({
                     "symbol": d.symbol.as_str(),
                     "horizon": d.horizon.as_str(),
-                    "delta": d.delta,
+                    "delta": finite_delta,
                 })
             })
             .collect();
@@ -310,8 +644,8 @@ pub struct PreTradeRiskGuard {
     positions: Vec<(BookKey, f64)>,
     /// Per-symbol `(mid_price, expiry_ms)` using `i128` expiry to avoid overflow.
     marks: [Option<(f64, i128)>; 3],
-    /// Last committed/reserved `close_sec` per `(symbol, horizon)`, `-1` if none.
-    last_close: [[i64; 3]; 3],
+    /// Last committed/reserved `close_sec` per `(symbol, horizon)`, `None` if none.
+    last_close: [[Option<u128>; 3]; 3],
     orders: VecDeque<i64>,
     rejected: [u64; 9],
     approved: u64,
@@ -335,7 +669,7 @@ impl PreTradeRiskGuard {
             limits,
             positions: Vec::with_capacity(9),
             marks: [None; 3],
-            last_close: [[-1; 3]; 3],
+            last_close: [[None; 3]; 3],
             orders: VecDeque::new(),
             rejected: [0; 9],
             approved: 0,
@@ -378,7 +712,7 @@ impl PreTradeRiskGuard {
     }
 
     pub fn reset_kill_switch(&mut self, operator_reason: &str) -> Result<(), String> {
-        if operator_reason.trim().is_empty() {
+        if operator_reason.chars().all(is_python_whitespace) {
             return Err("Operator reason required".to_string());
         }
         self.drawdown = false;
@@ -448,11 +782,10 @@ impl PreTradeRiskGuard {
             if units == 0.0 {
                 return None;
             }
-            let (price, expiry) = match self.marks[key.symbol.index()] {
+            let (price, _expiry) = match self.marks[key.symbol.index()] {
                 Some(mark) if now_i128 <= mark.1 => mark,
                 _ => return Some(RejectionReason::StaleQuote),
             };
-            let _ = expiry;
             let usd = units.abs() * price;
             if usd.is_nan() {
                 return Some(RejectionReason::StaleQuote);
@@ -522,17 +855,20 @@ impl PreTradeRiskGuard {
         true
     }
 
-    pub fn update_mark_json(&mut self, cmd: &Value) -> bool {
-        let Some(symbol) = cmd.get("symbol").and_then(Value::as_str) else {
+    pub fn update_mark_raw(&mut self, cmd: &RawJson<'_>) -> bool {
+        let Some(symbol) = cmd.get("symbol").and_then(RawJson::as_str) else {
             return false;
         };
-        let Some(mid_price) = cmd.get("mid_price").and_then(json_finite_f64) else {
+        let Some(mid_price) = cmd.get("mid_price").and_then(raw_finite_f64) else {
             return false;
         };
-        let Some(quote_age_ms) = cmd.get("quote_age_ms").and_then(json_strict_i64) else {
+        let Some(age) = cmd.get("quote_age_ms").and_then(raw_quote_age) else {
             return false;
         };
-        let Some(now_ms) = cmd.get("now_ms").and_then(json_strict_i64) else {
+        let QuoteAge::Exact(quote_age_ms) = age else {
+            return false;
+        };
+        let Some(now_ms) = cmd.get("now_ms").and_then(raw_strict_i64) else {
             return false;
         };
         self.update_mark(symbol, mid_price, quote_age_ms, now_ms)
@@ -540,11 +876,11 @@ impl PreTradeRiskGuard {
 
     pub fn evaluate(&mut self, req: EvaluateRequest<'_>) -> RiskDecision {
         // Step 1: validate book, target_units, close_sec, attempt, client_order_id.
-        // Malformed requests must not mutate clock, state, or counters.
         let Some(key) = BookKey::from_strs(req.symbol, req.horizon) else {
             return RiskDecision::rejected("invalid_input");
         };
-        if !req.target_units.is_finite() || req.close_sec < 0 || req.attempt < 0 {
+        if !req.target_units.is_finite() || req.close_sec >= MAX_ID_INT || req.attempt >= MAX_ID_INT
+        {
             return RiskDecision::rejected("invalid_input");
         }
         let Some(order_id) = format_client_order_id(key, req.close_sec, req.attempt) else {
@@ -561,29 +897,57 @@ impl PreTradeRiskGuard {
             return RiskDecision::rejected("invalid_quote");
         }
 
+        self.evaluate_validated(
+            key,
+            order_id,
+            req.close_sec,
+            req.target_units,
+            req.mid_price,
+            QuoteAge::Exact(req.quote_age_ms),
+            req.spread_bps,
+            req.now_ms,
+            req.equity_usd,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn evaluate_validated(
+        &mut self,
+        key: BookKey,
+        order_id: String,
+        close_sec: u128,
+        mut target_units: f64,
+        mid_price: f64,
+        quote_age: QuoteAge,
+        spread_bps: f64,
+        now_ms: i64,
+        equity_usd: f64,
+    ) -> RiskDecision {
         // Step 3: observe clock & equity (monotonic, UTC day rollover, drawdown).
-        if self.observe(req.now_ms, req.equity_usd).is_err() {
+        if self.observe(now_ms, equity_usd).is_err() {
             return RiskDecision::rejected("invalid_input");
         }
 
         // Step 4: quote freshness.
-        if req.quote_age_ms > self.limits.max_quote_age_ms {
-            return self.reject(RejectionReason::StaleQuote);
-        }
+        let quote_age_ms = match quote_age {
+            QuoteAge::Exact(age) if age <= self.limits.max_quote_age_ms => age,
+            _ => return self.reject(RejectionReason::StaleQuote),
+        };
 
         // Step 5: refresh symbol mark price & expiry.
-        let expiry = i128::from(req.now_ms) - i128::from(req.quote_age_ms)
+        let expiry = i128::from(now_ms) - i128::from(quote_age_ms)
             + i128::from(self.limits.max_quote_age_ms);
-        self.marks[key.symbol.index()] = Some((req.mid_price, expiry));
+        self.marks[key.symbol.index()] = Some((mid_price, expiry));
 
         // Step 6: duplicate / regressive close_sec check.
-        if req.close_sec <= self.last_close[key.symbol.index()][key.horizon.index()] {
+        if self.last_close[key.symbol.index()][key.horizon.index()]
+            .is_some_and(|last| close_sec <= last)
+        {
             return self.reject(RejectionReason::DuplicateIntent);
         }
 
         // Step 7: no-op check.
         let old = self.get_position(key);
-        let mut target_units = req.target_units;
         if target_units == old {
             return self.reject(RejectionReason::NoChange);
         }
@@ -598,17 +962,17 @@ impl PreTradeRiskGuard {
                 return self.reject(RejectionReason::KillSwitch);
             }
             if let Some(cap) = self.limits.max_daily_turnover_usd {
-                if self.daily_turnover_usd + (target_units - old).abs() * req.mid_price > cap {
+                if self.daily_turnover_usd + (target_units - old).abs() * mid_price > cap {
                     return self.reject(RejectionReason::DailyTurnoverCap);
                 }
             }
-            if let Some(reason) = self.exposure_gate(key, target_units, req.spread_bps) {
+            if let Some(reason) = self.exposure_gate(key, target_units, spread_bps) {
                 return self.reject(reason);
             }
         }
 
         // Step 9: sliding-window rate limits (60s and 10s).
-        let now_i128 = i128::from(req.now_ms);
+        let now_i128 = i128::from(now_ms);
         while self
             .orders
             .front()
@@ -625,196 +989,251 @@ impl PreTradeRiskGuard {
         }
 
         // Step 10: commit approval.
-        self.orders.push_back(req.now_ms);
+        self.orders.push_back(now_ms);
         self.approved += 1;
-        self.daily_turnover_usd += (target_units - old).abs() * req.mid_price;
-        self.last_close[key.symbol.index()][key.horizon.index()] = req.close_sec;
+        self.daily_turnover_usd += (target_units - old).abs() * mid_price;
+        self.last_close[key.symbol.index()][key.horizon.index()] = Some(close_sec);
         self.set_position(key, target_units);
 
         RiskDecision::approved(target_units, order_id, clamp)
     }
 
-    /// Evaluate a `risk_evaluate` JSON command with exact Python validation order
-    /// (`invalid_input` before `invalid_quote`, before clock/equity `invalid_input`).
-    pub fn evaluate_json(&mut self, cmd: &Value) -> RiskDecision {
+    /// Evaluate a `risk_evaluate` raw JSON command with exact IEEE-754 float parsing,
+    /// `u128` ID support (`0..10^36`), and exact Python validation order.
+    pub fn evaluate_raw(&mut self, cmd: &RawJson<'_>) -> RiskDecision {
         // Step A: book, target_units, close_sec, attempt, order_id.
-        let Some(symbol) = cmd.get("symbol").and_then(Value::as_str) else {
+        let Some(symbol) = cmd.get("symbol").and_then(RawJson::as_str) else {
             return RiskDecision::rejected("invalid_input");
         };
-        let Some(horizon) = cmd.get("horizon").and_then(Value::as_str) else {
+        let Some(horizon) = cmd.get("horizon").and_then(RawJson::as_str) else {
             return RiskDecision::rejected("invalid_input");
         };
         let Some(key) = BookKey::from_strs(symbol, horizon) else {
             return RiskDecision::rejected("invalid_input");
         };
-        let Some(target_units) = cmd.get("target_units").and_then(json_finite_f64) else {
+        let Some(target_units) = cmd.get("target_units").and_then(raw_finite_f64) else {
             return RiskDecision::rejected("invalid_input");
         };
         let Some(close_sec) = cmd
             .get("close_sec")
-            .and_then(json_strict_i64)
-            .filter(|&v| v >= 0)
+            .and_then(raw_strict_u128)
+            .filter(|&v| v < MAX_ID_INT)
         else {
             return RiskDecision::rejected("invalid_input");
         };
         let attempt = match cmd.get("attempt") {
-            None => 0,
-            Some(v) => match json_strict_i64(v).filter(|&a| a >= 0) {
+            None => 0_u128,
+            Some(v) => match raw_strict_u128(v).filter(|&a| a < MAX_ID_INT) {
                 Some(a) => a,
                 None => return RiskDecision::rejected("invalid_input"),
             },
         };
-        if format_client_order_id(key, close_sec, attempt).is_none() {
+        let Some(order_id) = format_client_order_id(key, close_sec, attempt) else {
             return RiskDecision::rejected("invalid_input");
-        }
+        };
 
         // Step B: quote validation.
         let Some(mid_price) = cmd
             .get("mid_price")
-            .and_then(json_finite_f64)
+            .and_then(raw_finite_f64)
             .filter(|&p| p > 0.0)
         else {
             return RiskDecision::rejected("invalid_quote");
         };
         let Some(spread_bps) = cmd
             .get("spread_bps")
-            .and_then(json_finite_f64)
+            .and_then(raw_finite_f64)
             .filter(|&s| s >= 0.0)
         else {
             return RiskDecision::rejected("invalid_quote");
         };
-        let Some(quote_age_ms) = cmd
-            .get("quote_age_ms")
-            .and_then(json_strict_i64)
-            .filter(|&a| a >= 0)
-        else {
+        let Some(quote_age) = cmd.get("quote_age_ms").and_then(raw_quote_age) else {
             return RiskDecision::rejected("invalid_quote");
         };
 
         // Step C: clock and equity.
-        let Some(now_ms) = cmd.get("now_ms").and_then(json_strict_i64) else {
+        let Some(now_ms) = cmd.get("now_ms").and_then(raw_strict_i64) else {
             return RiskDecision::rejected("invalid_input");
         };
-        let Some(equity_usd) = cmd.get("equity_usd").and_then(json_finite_f64) else {
+        let Some(equity_usd) = cmd.get("equity_usd").and_then(raw_finite_f64) else {
             return RiskDecision::rejected("invalid_input");
         };
 
-        self.evaluate(EvaluateRequest {
-            symbol,
-            horizon,
+        self.evaluate_validated(
+            key,
+            order_id,
             close_sec,
             target_units,
             mid_price,
-            quote_age_ms,
+            quote_age,
             spread_bps,
             now_ms,
             equity_usd,
-            attempt,
-        })
+        )
     }
 
-    /// Evaluate an inline `"risk"` object attached to a `sim_target` command.
-    pub fn evaluate_sim_target_json(&mut self, cmd: &Value, risk: &Value) -> RiskDecision {
-        if !risk.is_object() {
-            return RiskDecision::rejected("invalid_input");
-        }
-        let Some(symbol) = cmd.get("symbol").and_then(Value::as_str) else {
-            return RiskDecision::rejected("invalid_input");
+    /// Pre-validate the complete `sim_target` envelope and canonical target quantity
+    /// BEFORE mutating any risk state, returning `(decision, Some((exec_cmd, approved_units)))`
+    /// only when approved.
+    pub fn evaluate_sim_target_raw(
+        &mut self,
+        cmd: &RawJson<'_>,
+        risk: &RawJson<'_>,
+    ) -> (RiskDecision, Option<(Value, f64)>) {
+        // Step A: verify complete 7-field sim_target envelope (excluding "risk") before any mutation.
+        let Some(entries) = cmd.as_object() else {
+            return (RiskDecision::rejected("invalid_input"), None);
         };
-        let Some(horizon) = cmd.get("horizon").and_then(Value::as_str) else {
-            return RiskDecision::rejected("invalid_input");
+        if risk.as_object().is_none() {
+            return (RiskDecision::rejected("invalid_input"), None);
+        }
+        let mut unique_non_risk_keys: Vec<&str> = Vec::with_capacity(8);
+        for (k, _) in entries {
+            let ks = k.as_str();
+            if ks == "risk" {
+                continue;
+            }
+            if !unique_non_risk_keys.contains(&ks) {
+                unique_non_risk_keys.push(ks);
+            }
+        }
+        if unique_non_risk_keys.len() != 7 {
+            return (RiskDecision::rejected("invalid_input"), None);
+        }
+        if cmd.get("op").and_then(RawJson::as_str) != Some("sim_target") {
+            return (RiskDecision::rejected("invalid_input"), None);
+        }
+        let Some(symbol) = cmd.get("symbol").and_then(RawJson::as_str) else {
+            return (RiskDecision::rejected("invalid_input"), None);
+        };
+        let Some(horizon) = cmd.get("horizon").and_then(RawJson::as_str) else {
+            return (RiskDecision::rejected("invalid_input"), None);
         };
         let Some(key) = BookKey::from_strs(symbol, horizon) else {
-            return RiskDecision::rejected("invalid_input");
+            return (RiskDecision::rejected("invalid_input"), None);
         };
-        let explicit_units = match risk.get("target_units") {
-            Some(v) => match json_finite_f64(v) {
-                Some(u) => Some(u),
-                None => return RiskDecision::rejected("invalid_input"),
-            },
-            None => None,
-        };
-        let weight = if explicit_units.is_none() {
-            match cmd.get("weight").and_then(json_finite_f64) {
-                Some(w) => Some(w),
-                None => return RiskDecision::rejected("invalid_input"),
-            }
-        } else {
-            None
-        };
-        let Some(close_sec) = cmd
+        let Some(close_sec_i64) = cmd
             .get("close_sec")
-            .and_then(json_strict_i64)
+            .and_then(raw_strict_i64)
             .filter(|&v| v >= 0)
         else {
-            return RiskDecision::rejected("invalid_input");
+            return (RiskDecision::rejected("invalid_input"), None);
         };
+        let Some(decision_ms) = cmd
+            .get("decision_ms")
+            .and_then(raw_strict_i64)
+            .filter(|&v| v >= 0)
+        else {
+            return (RiskDecision::rejected("invalid_input"), None);
+        };
+        let Some(close_ms) = close_sec_i64.checked_mul(1000) else {
+            return (RiskDecision::rejected("invalid_input"), None);
+        };
+        if !(0..key.horizon.duration_ms()).contains(&(decision_ms - close_ms)) {
+            return (RiskDecision::rejected("invalid_input"), None);
+        }
+        let Some(weight) = cmd
+            .get("weight")
+            .and_then(raw_finite_f64)
+            .filter(|w| w.abs() <= 0.3334)
+        else {
+            return (RiskDecision::rejected("invalid_input"), None);
+        };
+        let Some(old_units) = cmd.get("old_units").and_then(raw_finite_f64) else {
+            return (RiskDecision::rejected("invalid_input"), None);
+        };
+        let mut exec_cmd = json!({
+            "op": "sim_target",
+            "symbol": symbol,
+            "horizon": horizon,
+            "close_sec": close_sec_i64,
+            "decision_ms": decision_ms,
+            "weight": weight,
+            "old_units": old_units,
+        });
+        if !Execution::validate_target(&exec_cmd) {
+            return (RiskDecision::rejected("invalid_input"), None);
+        }
+        let close_sec = close_sec_i64 as u128;
         let attempt = match risk.get("attempt") {
-            None => 0,
-            Some(v) => match json_strict_i64(v).filter(|&a| a >= 0) {
+            None => 0_u128,
+            Some(v) => match raw_strict_u128(v).filter(|&a| a < MAX_ID_INT) {
                 Some(a) => a,
-                None => return RiskDecision::rejected("invalid_input"),
+                None => return (RiskDecision::rejected("invalid_input"), None),
             },
         };
-        if format_client_order_id(key, close_sec, attempt).is_none() {
-            return RiskDecision::rejected("invalid_input");
-        }
+        let Some(order_id) = format_client_order_id(key, close_sec, attempt) else {
+            return (RiskDecision::rejected("invalid_input"), None);
+        };
+        let explicit_units = match risk.get("target_units") {
+            None => None,
+            Some(v) => match raw_finite_f64(v) {
+                Some(u) => Some(u),
+                None => return (RiskDecision::rejected("invalid_input"), None),
+            },
+        };
 
         // Step B: quote validation.
         let Some(mid_price) = risk
             .get("mid_price")
-            .and_then(json_finite_f64)
+            .and_then(raw_finite_f64)
             .filter(|&p| p > 0.0)
         else {
-            return RiskDecision::rejected("invalid_quote");
+            return (RiskDecision::rejected("invalid_quote"), None);
         };
         let Some(spread_bps) = risk
             .get("spread_bps")
-            .and_then(json_finite_f64)
+            .and_then(raw_finite_f64)
             .filter(|&s| s >= 0.0)
         else {
-            return RiskDecision::rejected("invalid_quote");
+            return (RiskDecision::rejected("invalid_quote"), None);
         };
-        let Some(quote_age_ms) = risk
-            .get("quote_age_ms")
-            .and_then(json_strict_i64)
-            .filter(|&a| a >= 0)
-        else {
-            return RiskDecision::rejected("invalid_quote");
+        let Some(quote_age) = risk.get("quote_age_ms").and_then(raw_quote_age) else {
+            return (RiskDecision::rejected("invalid_quote"), None);
         };
 
-        let target_units = match explicit_units {
-            Some(u) => u,
-            None => {
-                let u = weight.unwrap_or(0.0) * 10_000.0 / mid_price;
-                if !u.is_finite() {
-                    return RiskDecision::rejected("invalid_input");
-                }
-                u
+        // Canonical quantity: derive once from weight and mid_price; reject conflicting explicit target_units.
+        let canonical_units = weight * 10_000.0 / mid_price;
+        if !canonical_units.is_finite() {
+            return (RiskDecision::rejected("invalid_input"), None);
+        }
+        if let Some(explicit) = explicit_units {
+            let tol = 1e-9 * canonical_units.abs().max(1.0);
+            let same_sign = (explicit == 0.0 && weight == 0.0) || explicit * weight > 0.0;
+            if !same_sign || (explicit - canonical_units).abs() > tol {
+                return (RiskDecision::rejected("invalid_input"), None);
             }
-        };
+        }
 
         // Step C: clock and equity.
         let now_val = risk.get("now_ms").or_else(|| cmd.get("decision_ms"));
-        let Some(now_ms) = now_val.and_then(json_strict_i64) else {
-            return RiskDecision::rejected("invalid_input");
+        let Some(now_ms) = now_val.and_then(raw_strict_i64) else {
+            return (RiskDecision::rejected("invalid_input"), None);
         };
-        let Some(equity_usd) = risk.get("equity_usd").and_then(json_finite_f64) else {
-            return RiskDecision::rejected("invalid_input");
+        let Some(equity_usd) = risk.get("equity_usd").and_then(raw_finite_f64) else {
+            return (RiskDecision::rejected("invalid_input"), None);
         };
 
-        self.evaluate(EvaluateRequest {
-            symbol,
-            horizon,
+        let decision = self.evaluate_validated(
+            key,
+            order_id,
             close_sec,
-            target_units,
+            canonical_units,
             mid_price,
-            quote_age_ms,
+            quote_age,
             spread_bps,
             now_ms,
             equity_usd,
-            attempt,
-        })
+        );
+        if decision.allowed {
+            let approved_units = decision.approved_units.unwrap_or(0.0);
+            if decision.clamped_to_flatten {
+                exec_cmd["weight"] = json!(0.0);
+            }
+            (decision, Some((exec_cmd, approved_units)))
+        } else {
+            (decision, None)
+        }
     }
 
     pub fn reconcile_positions(
@@ -824,7 +1243,7 @@ impl PreTradeRiskGuard {
         now_ms: i64,
         tolerance: f64,
         accept_authoritative: bool,
-        open_orders: &[(&str, &str, i64)],
+        open_orders: &[(&str, &str, u128)],
     ) -> Result<ReconcileReport, String> {
         if !tolerance.is_finite() || tolerance < 0.0 {
             return Err("Invalid reconciliation".to_string());
@@ -849,11 +1268,8 @@ impl PreTradeRiskGuard {
             let Some(key) = BookKey::from_strs(sym, hz) else {
                 return Err("Invalid open order".to_string());
             };
-            if close_sec < 0 {
-                return Err("Invalid open order".to_string());
-            }
             let slot = &mut closes[key.symbol.index()][key.horizon.index()];
-            *slot = (*slot).max(close_sec);
+            *slot = Some(slot.map_or(close_sec, |prev| prev.max(close_sec)));
         }
 
         self.observe(now_ms, equity_usd)?;
@@ -904,10 +1320,10 @@ impl PreTradeRiskGuard {
         })
     }
 
-    pub fn reconcile_json(&mut self, cmd: &Value) -> Result<ReconcileReport, String> {
+    pub fn reconcile_raw(&mut self, cmd: &RawJson<'_>) -> Result<ReconcileReport, String> {
         let tolerance = match cmd.get("tolerance") {
             None => 1e-9,
-            Some(v) => json_finite_f64(v).ok_or_else(|| "Invalid reconciliation".to_string())?,
+            Some(v) => raw_finite_f64(v).ok_or_else(|| "Invalid reconciliation".to_string())?,
         };
         let accept_authoritative = match cmd.get("accept_authoritative") {
             None => false,
@@ -917,31 +1333,31 @@ impl PreTradeRiskGuard {
         };
         let equity_usd = cmd
             .get("equity_usd")
-            .and_then(json_finite_f64)
+            .and_then(raw_finite_f64)
             .ok_or_else(|| "Invalid clock or equity".to_string())?;
         let now_ms = cmd
             .get("now_ms")
-            .and_then(json_strict_i64)
+            .and_then(raw_strict_i64)
             .ok_or_else(|| "Invalid clock or equity".to_string())?;
 
         // Parse venue_positions: accepts array of {"symbol","horizon","units"},
         // array of [symbol, horizon, units], or object {"BTCUSDT:1m": units}.
         let mut owned_venue: Vec<(String, String, f64)> = Vec::new();
         match cmd.get("venue_positions") {
-            Some(Value::Array(items)) => {
+            Some(RawJson::Array(items)) => {
                 for item in items {
-                    if let Some(obj) = item.as_object() {
-                        let s = obj
+                    if item.as_object().is_some() {
+                        let s = item
                             .get("symbol")
-                            .and_then(Value::as_str)
+                            .and_then(RawJson::as_str)
                             .ok_or_else(|| "Invalid reconciliation".to_string())?;
-                        let h = obj
+                        let h = item
                             .get("horizon")
-                            .and_then(Value::as_str)
+                            .and_then(RawJson::as_str)
                             .ok_or_else(|| "Invalid reconciliation".to_string())?;
-                        let u = obj
+                        let u = item
                             .get("units")
-                            .and_then(json_finite_f64)
+                            .and_then(raw_finite_f64)
                             .ok_or_else(|| "Invalid reconciliation".to_string())?;
                         owned_venue.push((s.to_owned(), h.to_owned(), u));
                     } else if let Some(arr) = item.as_array() {
@@ -954,7 +1370,7 @@ impl PreTradeRiskGuard {
                         let h = arr[1]
                             .as_str()
                             .ok_or_else(|| "Invalid reconciliation".to_string())?;
-                        let u = json_finite_f64(&arr[2])
+                        let u = raw_finite_f64(&arr[2])
                             .ok_or_else(|| "Invalid reconciliation".to_string())?;
                         owned_venue.push((s.to_owned(), h.to_owned(), u));
                     } else {
@@ -962,13 +1378,13 @@ impl PreTradeRiskGuard {
                     }
                 }
             }
-            Some(Value::Object(map)) => {
-                for (k, v) in map {
+            Some(RawJson::Object(entries)) => {
+                for (k, v) in entries {
                     let Some((s, h)) = k.split_once(':').or_else(|| k.split_once('/')) else {
                         return Err("Invalid reconciliation".to_string());
                     };
                     let u =
-                        json_finite_f64(v).ok_or_else(|| "Invalid reconciliation".to_string())?;
+                        raw_finite_f64(v).ok_or_else(|| "Invalid reconciliation".to_string())?;
                     owned_venue.push((s.to_owned(), h.to_owned(), u));
                 }
             }
@@ -976,24 +1392,24 @@ impl PreTradeRiskGuard {
         }
 
         // Parse open_orders: optional array of {"symbol","horizon","close_sec"} or [s, h, close_sec].
-        let mut owned_orders: Vec<(String, String, i64)> = Vec::new();
+        let mut owned_orders: Vec<(String, String, u128)> = Vec::new();
         if let Some(raw_orders) = cmd.get("open_orders") {
             let Some(items) = raw_orders.as_array() else {
                 return Err("Invalid open order".to_string());
             };
             for item in items {
-                if let Some(obj) = item.as_object() {
-                    let s = obj
+                if item.as_object().is_some() {
+                    let s = item
                         .get("symbol")
-                        .and_then(Value::as_str)
+                        .and_then(RawJson::as_str)
                         .ok_or_else(|| "Invalid open order".to_string())?;
-                    let h = obj
+                    let h = item
                         .get("horizon")
-                        .and_then(Value::as_str)
+                        .and_then(RawJson::as_str)
                         .ok_or_else(|| "Invalid open order".to_string())?;
-                    let c = obj
+                    let c = item
                         .get("close_sec")
-                        .and_then(json_strict_i64)
+                        .and_then(raw_strict_u128)
                         .ok_or_else(|| "Invalid open order".to_string())?;
                     owned_orders.push((s.to_owned(), h.to_owned(), c));
                 } else if let Some(arr) = item.as_array() {
@@ -1006,7 +1422,7 @@ impl PreTradeRiskGuard {
                     let h = arr[1]
                         .as_str()
                         .ok_or_else(|| "Invalid open order".to_string())?;
-                    let c = json_strict_i64(&arr[2])
+                    let c = raw_strict_u128(&arr[2])
                         .ok_or_else(|| "Invalid open order".to_string())?;
                     owned_orders.push((s.to_owned(), h.to_owned(), c));
                 } else {
@@ -1019,7 +1435,7 @@ impl PreTradeRiskGuard {
             .iter()
             .map(|(s, h, u)| (s.as_str(), h.as_str(), *u))
             .collect();
-        let order_refs: Vec<(&str, &str, i64)> = owned_orders
+        let order_refs: Vec<(&str, &str, u128)> = owned_orders
             .iter()
             .map(|(s, h, c)| (s.as_str(), h.as_str(), *c))
             .collect();
@@ -1078,17 +1494,34 @@ impl PreTradeRiskGuard {
         out
     }
 
-    pub fn decision_event(&self, decision: &RiskDecision) -> Value {
-        json!({
-            "type": "risk_decision",
-            "allowed": decision.allowed,
-            "reason": decision.reason,
-            "approved_units": decision.approved_units,
-            "client_order_id": decision.client_order_id,
-            "clamped_to_flatten": decision.clamped_to_flatten,
-            "kill_switch_active": self.kill_switch_active(),
-        })
+    pub fn decision_event_for_cmd(
+        &self,
+        cmd: &RawJson<'_>,
+        decision: &RiskDecision,
+    ) -> RiskDecisionEvent {
+        let symbol = cmd.get("symbol").and_then(RawJson::as_str).map(str::to_owned);
+        let horizon = cmd
+            .get("horizon")
+            .and_then(RawJson::as_str)
+            .map(str::to_owned);
+        let close_sec = cmd.get("close_sec").and_then(raw_strict_u128);
+        RiskDecisionEvent {
+            event_type: "risk_decision",
+            symbol,
+            horizon,
+            close_sec,
+            allowed: decision.allowed,
+            reason: decision.reason,
+            approved_units: decision.approved_units,
+            client_order_id: decision.client_order_id.clone(),
+            clamped_to_flatten: decision.clamped_to_flatten,
+            kill_switch_active: self.kill_switch_active(),
+        }
     }
+}
+
+fn is_python_whitespace(c: char) -> bool {
+    c.is_whitespace() || matches!(c, '\u{001c}'..='\u{001f}')
 }
 
 fn symbol_base_lower(symbol: Symbol) -> &'static str {
@@ -1099,7 +1532,7 @@ fn symbol_base_lower(symbol: Symbol) -> &'static str {
     }
 }
 
-fn format_client_order_id(key: BookKey, close_sec: i64, attempt: i64) -> Option<String> {
+fn format_client_order_id(key: BookKey, close_sec: u128, attempt: u128) -> Option<String> {
     let order_id = format!(
         "ncv3_{}_{}_{}_{}",
         symbol_base_lower(key.symbol),
@@ -1119,16 +1552,44 @@ fn format_client_order_id(key: BookKey, close_sec: i64, attempt: i64) -> Option<
     Some(order_id)
 }
 
-fn json_finite_f64(v: &Value) -> Option<f64> {
+fn is_json_integer_lexeme(s: &str) -> bool {
+    !s.contains('.') && !s.contains('e') && !s.contains('E')
+}
+
+fn raw_finite_f64(v: &RawJson<'_>) -> Option<f64> {
     match v {
-        Value::Number(n) => n.as_f64().filter(|x| x.is_finite()),
+        RawJson::Num(s) => s.parse::<f64>().ok().filter(|x| x.is_finite()),
         _ => None,
     }
 }
 
-fn json_strict_i64(v: &Value) -> Option<i64> {
+fn raw_strict_i64(v: &RawJson<'_>) -> Option<i64> {
     match v {
-        Value::Number(n) => n.as_i64(),
+        RawJson::Num(s) if is_json_integer_lexeme(s) => s.parse::<i64>().ok(),
+        _ => None,
+    }
+}
+
+fn raw_strict_u128(v: &RawJson<'_>) -> Option<u128> {
+    match v {
+        RawJson::Num(s) if is_json_integer_lexeme(s) && !s.starts_with('-') => {
+            s.parse::<u128>().ok()
+        }
+        _ => None,
+    }
+}
+
+fn raw_quote_age(v: &RawJson<'_>) -> Option<QuoteAge> {
+    match v {
+        RawJson::Num(s) if is_json_integer_lexeme(s) && !s.starts_with('-') => {
+            if let Ok(exact) = s.parse::<i64>() {
+                Some(QuoteAge::Exact(exact))
+            } else if s.parse::<f64>().is_ok_and(|x| x.is_finite()) {
+                Some(QuoteAge::OversizedFinite)
+            } else {
+                None
+            }
+        }
         _ => None,
     }
 }

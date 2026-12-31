@@ -133,9 +133,12 @@ class StreamingDaemon:
         self.auto_watermark_ms, self.perp_ws_klines, self.risk_guard = auto_watermark_ms, perp_ws_klines, risk_guard
         self.rust_risk_guard = rust_risk_guard
         self._rust_risk_active = False
+        self._send_timeout_sec = 1.0
         self._rust_risk_batch_marks_ms = 0
-        self._rust_risk_inline: dict[tuple[str, str], dict[str, Any]] = {}
-        self._rust_risk_rejected_evals: list[dict[str, Any]] = []
+        self._rust_risk_batch_ops: list[dict[str, Any]] = []
+        self._rust_risk_inflight: dict[tuple[str, str, int], dict[str, Any]] = {}
+        self._rust_risk_mirror_queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=256)
+        self._rust_risk_mirror_task: asyncio.Task[None] | None = None
         self.bridge: StreamBridge | None = None
         self.journal: ExecutionJournal | None = None
         self.risk: PreTradeRiskGuard | None = None
@@ -256,28 +259,146 @@ class StreamingDaemon:
             "accept_authoritative": True,
         }
 
-    async def _send_rust_risk(self, payload: dict[str, Any]) -> None:
+    async def _send_bounded(self, payload: dict[str, Any], timeout: float | None = None) -> None:
+        """Send one command with Python 3.10-safe cancellation and strict deadline."""
+        limit = self._send_timeout_sec if timeout is None else timeout
+        send = asyncio.create_task(self._send_target(payload))
+        try:
+            done, _ = await asyncio.wait({send}, timeout=max(0.0, limit))
+            if not done:
+                raise asyncio.TimeoutError(f"{payload.get('op', 'bridge')} send timed out")
+            send.result()
+        except BaseException:
+            send.cancel()
+            await asyncio.gather(send, return_exceptions=True)
+            raise
+
+    def _clear_mirror_queue(self) -> None:
+        while True:
+            try:
+                self._rust_risk_mirror_queue.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+
+    def _enqueue_rust_risk_mirror(self, payload: dict[str, Any]) -> None:
         if not self._rust_risk_active or self.bridge is None or self.stop.is_set():
             return
         try:
-            await self.bridge.send(payload)
-        except Exception as exc:  # noqa: BLE001
-            LOG.warning("Rust risk guard IPC failed, falling back to Python: %s", exc)
+            self._rust_risk_mirror_queue.put_nowait(payload)
+        except asyncio.QueueFull:
+            LOG.warning("Rust risk mirror queue full, falling back to Python")
             self._rust_risk_active = False
+            self._clear_mirror_queue()
+            return
+        if self._rust_risk_mirror_task is None or self._rust_risk_mirror_task.done():
+            self._rust_risk_mirror_task = asyncio.create_task(self._drain_rust_risk_mirrors())
 
-    async def _mirror_rust_risk_marks(self, risk_now_ms: int) -> None:
+    def _enqueue_rust_risk_marks(self, risk_now_ms: int) -> None:
         if not self._rust_risk_active or self.bridge is None or self.stop.is_set():
             return
         for sym in MAJORS:
             q = self._quote_for_risk(sym, risk_now_ms)
             if q is not None:
-                await self._send_rust_risk({
+                self._enqueue_rust_risk_mirror({
                     "op": "risk_update_mark",
                     "symbol": sym,
                     "mid_price": q[0],
                     "quote_age_ms": q[2],
                     "now_ms": risk_now_ms,
                 })
+
+    async def _drain_rust_risk_mirrors(self) -> None:
+        """Drain queued mirror writes outside _state_lock so stdout stays non-blocking."""
+        try:
+            while self._rust_risk_active and not self.stop.is_set():
+                try:
+                    payload = self._rust_risk_mirror_queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    return
+                try:
+                    await self._send_bounded(payload)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:  # noqa: BLE001
+                    LOG.warning("Rust risk mirror send failed, falling back to Python: %s", exc)
+                    self._rust_risk_active = False
+                    self._clear_mirror_queue()
+                    return
+        except asyncio.CancelledError:
+            raise
+
+    async def _flush_rust_risk_mirrors_before_bar(self, deadline: float) -> bool:
+        """Preserve strict FIFO ordering between queued mirrors and a bar batch within deadline."""
+        task = self._rust_risk_mirror_task
+        if task is not None and not task.done():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+                self._rust_risk_active = False
+                self._clear_mirror_queue()
+                return False
+            done, _ = await asyncio.wait({task}, timeout=remaining)
+            if not done:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+                self._rust_risk_active = False
+                self._clear_mirror_queue()
+                return False
+            task.result()
+        while self._rust_risk_active and not self.stop.is_set():
+            try:
+                payload = self._rust_risk_mirror_queue.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                self._rust_risk_active = False
+                self._clear_mirror_queue()
+                return False
+            await self._send_bounded(payload, timeout=remaining)
+        return self._rust_risk_active
+
+    def _rollback_risk_approval(
+        self,
+        undo: dict[str, Any],
+        *,
+        reason: str | None = None,
+        kill_switch_active: bool | None = None,
+    ) -> None:
+        """Release journal reservation and revert a speculative Python approval cleanly."""
+        key = undo["key"]
+        close_sec = undo["close_sec"]
+        if self.journal is not None:
+            pending = self.journal._pending.get(key)
+            if pending is not None and pending.get("close_sec") == close_sec:
+                self.journal._pending.pop(key, None)
+        self._risk_pending_units.pop(key, None)
+        self._rust_risk_inflight.pop((key[0], key[1], close_sec), None)
+        if self.risk is not None:
+            if undo["had_prev_pos"]:
+                self.risk._positions[key] = undo["prev_pos"]
+            else:
+                self.risk._positions.pop(key, None)
+            if undo["had_prev_close"]:
+                self.risk._last_close[key] = undo["prev_close"]
+            else:
+                self.risk._last_close.pop(key, None)
+            if self.risk._approved > 0:
+                self.risk._approved -= 1
+            if self.risk._now >= 0 and self.risk._now // 86_400_000 == undo["day_bucket"]:
+                self.risk._daily_turnover_usd = max(
+                    0.0, self.risk._daily_turnover_usd - undo["turnover_delta"],
+                )
+            ts = undo["order_ts"]
+            for idx in range(len(self.risk._orders) - 1, -1, -1):
+                if self.risk._orders[idx] == ts:
+                    del self.risk._orders[idx]
+                    break
+            if reason and reason in self.risk._rejected:
+                self.risk._rejected[reason] += 1
+            if kill_switch_active is True:
+                self.risk._drawdown = True
 
     def _gated_signal(self, signal: dict[str, Any], decision_ms: int) -> dict[str, Any]:
         """Mirror forward_hft._fill using this journal's actual SIM inventory."""
@@ -299,8 +420,7 @@ class StreamingDaemon:
     def _risk_filter_signals(
         self, fresh: list[dict[str, Any]], decision_ms: int,
     ) -> tuple[list[dict[str, Any]], dict[tuple[str, str], float]]:
-        self._rust_risk_inline = {}
-        self._rust_risk_rejected_evals = []
+        self._rust_risk_batch_ops = []
         if self.risk is None or self.journal is None or self.state is None:
             return fresh, {}
         equity = self._sim_equity_usd()
@@ -313,14 +433,20 @@ class StreamingDaemon:
             if not self.journal.would_target(signal, decision_ms):
                 continue
             sym, hz = str(signal["symbol"]), str(signal["horizon"])
+            key = (sym, hz)
             q = self._quote_for_risk(sym, risk_now_ms)
             if q is None:
                 mid_price, spread_bps = 1.0, 0.0
                 quote_age_ms = self.risk.limits.max_quote_age_ms + 1
             else:
                 mid_price, spread_bps, quote_age_ms = q
-            target_units = float(signal["weight"]) * 10_000.0 / mid_price
+            orig_weight = float(signal["weight"])
+            target_units = orig_weight * 10_000.0 / mid_price
             close_sec = int(signal["close_sec"])
+            had_prev_pos = key in self.risk._positions
+            prev_pos = self.risk._positions.get(key, 0.0)
+            had_prev_close = key in self.risk._last_close
+            prev_close = self.risk._last_close.get(key, -1)
             decision = self.risk.evaluate(
                 symbol=sym,
                 horizon=hz,
@@ -333,33 +459,54 @@ class StreamingDaemon:
                 equity_usd=equity,
             )
             if decision.allowed:
+                eff_units = float(decision.approved_units) if decision.approved_units is not None else target_units
                 if decision.approved_units is not None:
-                    approved_units[(sym, hz)] = float(decision.approved_units)
+                    approved_units[key] = eff_units
                 if self._rust_risk_active:
-                    self._rust_risk_inline[(sym, hz)] = {
-                        "mid_price": mid_price,
-                        "quote_age_ms": quote_age_ms,
-                        "spread_bps": spread_bps,
-                        "equity_usd": equity,
-                        "now_ms": risk_now_ms,
-                        "target_units": target_units,
-                        "attempt": 0,
-                    }
+                    self._rust_risk_batch_ops.append({
+                        "kind": "target",
+                        "key": key,
+                        "close_sec": close_sec,
+                        "orig_weight": orig_weight,
+                        "clamped_to_flatten": decision.clamped_to_flatten,
+                        "risk": {
+                            "mid_price": mid_price,
+                            "quote_age_ms": quote_age_ms,
+                            "spread_bps": spread_bps,
+                            "equity_usd": equity,
+                            "now_ms": risk_now_ms,
+                            "attempt": 0,
+                        },
+                        "undo": {
+                            "key": key,
+                            "close_sec": close_sec,
+                            "had_prev_pos": had_prev_pos,
+                            "prev_pos": prev_pos,
+                            "had_prev_close": had_prev_close,
+                            "prev_close": prev_close,
+                            "order_ts": risk_now_ms,
+                            "turnover_delta": abs(eff_units - prev_pos) * mid_price,
+                            "day_bucket": risk_now_ms // 86_400_000,
+                        },
+                    })
                 approved.append(dict(signal, weight=0.0) if decision.clamped_to_flatten else signal)
             else:
                 if self._rust_risk_active:
-                    self._rust_risk_rejected_evals.append({
-                        "op": "risk_evaluate",
-                        "symbol": sym,
-                        "horizon": hz,
-                        "close_sec": close_sec,
-                        "target_units": target_units,
-                        "mid_price": mid_price,
-                        "quote_age_ms": quote_age_ms,
-                        "spread_bps": spread_bps,
-                        "now_ms": risk_now_ms,
-                        "equity_usd": equity,
-                        "attempt": 0,
+                    self._rust_risk_batch_ops.append({
+                        "kind": "reject",
+                        "payload": {
+                            "op": "risk_evaluate",
+                            "symbol": sym,
+                            "horizon": hz,
+                            "close_sec": close_sec,
+                            "target_units": target_units,
+                            "mid_price": mid_price,
+                            "quote_age_ms": quote_age_ms,
+                            "spread_bps": spread_bps,
+                            "now_ms": risk_now_ms,
+                            "equity_usd": equity,
+                            "attempt": 0,
+                        },
                     })
                 LOG.warning("Risk guard rejected SIM target %s/%s: %s", sym, hz, decision.reason)
         return approved, approved_units
@@ -524,34 +671,84 @@ class StreamingDaemon:
                         fresh = [self._gated_signal(signal, decision_ms) for signal in fresh]
                     target_signals, approved_units = self._risk_filter_signals(fresh, decision_ms)
                     targets = self.journal.targets(target_signals, decision_ms)
-                    if self._rust_risk_active:
-                        await self._mirror_rust_risk_marks(self._rust_risk_batch_marks_ms)
-                        for eval_cmd in self._rust_risk_rejected_evals:
-                            await self._send_rust_risk(eval_cmd)
+                    batch_ops = list(self._rust_risk_batch_ops)
+                    self._rust_risk_batch_ops = []
                     for target in targets:
                         key = (str(target["symbol"]), str(target["horizon"]))
                         if key in approved_units:
                             self._risk_pending_units[key] = approved_units[key]
-                        if self._rust_risk_active and key in self._rust_risk_inline:
-                            target["risk"] = self._rust_risk_inline[key]
-                    self._rust_risk_inline = {}
-                    self._rust_risk_rejected_evals = []
-                    for target in targets:
-                        if self.stop.is_set():
-                            return
-                        dispatched_any = True
-                        # Python 3.10 wait_for can swallow cancellation if the send just finished.
-                        send = asyncio.create_task(self._send_target(target))
+                    if self._rust_risk_active and batch_ops:
+                        targets_by_key = {
+                            (str(t["symbol"]), str(t["horizon"])): t for t in targets
+                        }
+                        # Preserve exact chronological order: queued mirrors -> bar marks -> signals in fresh order.
+                        deadline = time.monotonic() + self._send_timeout_sec
+                        unsent_undos = [
+                            op["undo"] for op in batch_ops if op["kind"] == "target"
+                        ]
                         try:
-                            done, _ = await asyncio.wait({send}, timeout=1)
-                            if not done:
-                                raise asyncio.TimeoutError("sim_target send timed out")
-                            send.result()
+                            if not await self._flush_rust_risk_mirrors_before_bar(deadline):
+                                raise asyncio.TimeoutError("rust risk mirror flush timed out")
+                            for sym in MAJORS:
+                                q = self._quote_for_risk(sym, self._rust_risk_batch_marks_ms)
+                                if q is not None:
+                                    remaining = deadline - time.monotonic()
+                                    if remaining <= 0:
+                                        raise asyncio.TimeoutError("risk_update_mark send timed out")
+                                    await self._send_bounded({
+                                        "op": "risk_update_mark",
+                                        "symbol": sym,
+                                        "mid_price": q[0],
+                                        "quote_age_ms": q[2],
+                                        "now_ms": self._rust_risk_batch_marks_ms,
+                                    }, timeout=remaining)
+                            for op in batch_ops:
+                                if self.stop.is_set():
+                                    for undo in unsent_undos:
+                                        self._rollback_risk_approval(undo)
+                                    return
+                                if op["kind"] == "reject":
+                                    await self._send_bounded(op["payload"])
+                                    continue
+                                key = op["key"]
+                                undo = op["undo"]
+                                target = targets_by_key.get(key)
+                                if target is None:
+                                    unsent_undos.remove(undo)
+                                    continue
+                                wire_target = dict(target)
+                                if op["clamped_to_flatten"]:
+                                    wire_target["weight"] = op["orig_weight"]
+                                wire_target["risk"] = op["risk"]
+                                inflight_key = (key[0], key[1], op["close_sec"])
+                                self._rust_risk_inflight[inflight_key] = undo
+                                dispatched_any = True
+                                await self._send_bounded(wire_target)
+                                unsent_undos.remove(undo)
                         except BaseException:
+                            self._rust_risk_active = False
+                            self._clear_mirror_queue()
+                            for undo in unsent_undos:
+                                self._rollback_risk_approval(undo)
                             self.stop.set()  # No replay of uncertain in-flight targets.
-                            send.cancel()
-                            await asyncio.gather(send, return_exceptions=True)
                             raise
+                    else:
+                        for idx, target in enumerate(targets):
+                            if self.stop.is_set():
+                                return
+                            dispatched_any = True
+                            try:
+                                await self._send_bounded(target)
+                            except BaseException:
+                                self.stop.set()  # No replay of uncertain in-flight targets.
+                                # Release journal reservations for this failed target and any unsent targets.
+                                for rem in targets[idx:]:
+                                    rem_key = (str(rem["symbol"]), str(rem["horizon"]))
+                                    pend = self.journal._pending.get(rem_key)
+                                    if pend is not None and pend.get("close_sec") == rem["close_sec"]:
+                                        self.journal._pending.pop(rem_key, None)
+                                    self._risk_pending_units.pop(rem_key, None)
+                                raise
                 if self.stop.is_set():
                     return
                 if rows:
@@ -648,10 +845,42 @@ class StreamingDaemon:
         if mtype == "risk_guard_error":
             LOG.warning("Rust risk guard error, falling back to Python: %s", message.get("error"))
             self._rust_risk_active = False
+            self._clear_mirror_queue()
+            async with self._state_lock:
+                if self._rust_risk_inflight:
+                    for undo in list(self._rust_risk_inflight.values()):
+                        self._rollback_risk_approval(undo)
+                    self._rust_risk_inflight.clear()
+                    self._metrics()
             return
-        if mtype in ("risk_decision", "risk_mark_result", "risk_reconcile_result", "risk_metrics", "risk_kill_switch_reset"):
-            if mtype == "risk_decision" and message.get("allowed") is False:
+        if mtype == "risk_decision":
+            sym = message.get("symbol")
+            hz = message.get("horizon")
+            close_sec = message.get("close_sec")
+            allowed = message.get("allowed")
+            if isinstance(sym, str) and isinstance(hz, str) and type(close_sec) is int:
+                inflight_key = (sym, hz, close_sec)
+                if allowed is True:
+                    self._rust_risk_inflight.pop(inflight_key, None)
+                elif allowed is False:
+                    LOG.warning("Rust risk guard rejected target %s/%s@%s: %s", sym, hz, close_sec, message.get("reason"))
+                    async with self._state_lock:
+                        undo = self._rust_risk_inflight.pop(inflight_key, None)
+                        if undo is not None:
+                            self._rollback_risk_approval(
+                                undo,
+                                reason=message.get("reason") if isinstance(message.get("reason"), str) else None,
+                                kill_switch_active=(
+                                    message.get("kill_switch_active")
+                                    if isinstance(message.get("kill_switch_active"), bool)
+                                    else None
+                                ),
+                            )
+                            self._metrics()
+            elif allowed is False:
                 LOG.warning("Rust risk guard rejected target: %s", message.get("reason"))
+            return
+        if mtype in ("risk_mark_result", "risk_reconcile_result", "risk_metrics", "risk_kill_switch_reset"):
             return
         if mtype == "sim_execution" and self.journal is not None:
             observed_ms = int(time.time() * 1000)
@@ -661,6 +890,9 @@ class StreamingDaemon:
                 self.journal.record(message, observed_ms)
                 if self.risk is not None:
                     key = (str(message.get("symbol", "")), str(message.get("horizon", "")))
+                    close_sec = message.get("close_sec")
+                    if type(close_sec) is int:
+                        self._rust_risk_inflight.pop((key[0], key[1], close_sec), None)
                     self._risk_pending_units.pop(key, None)
                     merged = {**self.journal.positions_units(), **self._risk_pending_units}
                     merged = {k: v for k, v in merged.items() if v != 0.0}
@@ -674,8 +906,8 @@ class StreamingDaemon:
                         accept_authoritative=True,
                     )
                     if self._rust_risk_active:
-                        await self._mirror_rust_risk_marks(risk_now_ms)
-                        await self._send_rust_risk(self._risk_reconcile_payload(merged, risk_now_ms, equity))
+                        self._enqueue_rust_risk_marks(risk_now_ms)
+                        self._enqueue_rust_risk_mirror(self._risk_reconcile_payload(merged, risk_now_ms, equity))
                 self._metrics()
             return
         if mtype == "bar_closed":
@@ -705,7 +937,7 @@ class StreamingDaemon:
                 risk_now_ms = self._monotonic_risk_ms(recv_ms)
                 self._refresh_risk_marks(risk_now_ms)
                 if self._rust_risk_active:
-                    await self._mirror_rust_risk_marks(risk_now_ms)
+                    self._enqueue_rust_risk_marks(risk_now_ms)
             self._metrics()
 
     async def _reader(self, bridge: StreamBridge) -> None:
@@ -756,16 +988,16 @@ class StreamingDaemon:
         self._rust_risk_active = False
         if self.risk_guard and self.rust_risk_guard and self.risk is not None:
             try:
-                await bridge.send({
+                await asyncio.wait_for(bridge.send({
                     "op": "start_risk_guard",
                     "is_dry_run_only": True,
                     "limits": self._risk_limits_payload(),
-                })
+                }), timeout=10)
                 rg_res = await asyncio.wait_for(bridge.recv(), timeout=10)
                 if rg_res and rg_res.get("type") == "risk_guard_ready":
                     positions = self.journal.positions_units() if self.journal is not None else {}
                     init_now = self._risk_now_ms if self._risk_now_ms > 0 else self._monotonic_risk_ms(int(time.time() * 1000))
-                    await bridge.send(self._risk_reconcile_payload(positions, init_now))
+                    await asyncio.wait_for(bridge.send(self._risk_reconcile_payload(positions, init_now)), timeout=10)
                     rec_res = await asyncio.wait_for(bridge.recv(), timeout=10)
                     if rec_res and rec_res.get("type") == "risk_reconcile_result":
                         self._rust_risk_active = True
@@ -831,9 +1063,13 @@ class StreamingDaemon:
             if self.book_seeder is not None:
                 await self.book_seeder.cancel_all()
                 self.book_seeder = None
-            for task in tasks + list(self._bar_tasks):
+            extra_tasks = list(self._bar_tasks)
+            if self._rust_risk_mirror_task is not None:
+                extra_tasks.append(self._rust_risk_mirror_task)
+                self._rust_risk_mirror_task = None
+            for task in tasks + extra_tasks:
                 task.cancel()
-            await asyncio.gather(*tasks, *self._bar_tasks, return_exceptions=True)
+            await asyncio.gather(*tasks, *extra_tasks, return_exceptions=True)
 
     async def _refresh_oi_radar(self) -> None:
         try:
