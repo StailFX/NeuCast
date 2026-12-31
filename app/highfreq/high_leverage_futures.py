@@ -1,7 +1,8 @@
 """Binance USDM High-Leverage Perpetual Futures League (10x Cross V5 & 20x/50x Isolated Sniper).
 
 Models realistic exchange margin and execution physics (strictly SIM-ONLY):
-  1. ``v5_cross_10x`` — 10x Half-Kelly Cross-Margin scaling of the 47-pair 4h V5
+  Guarded V5.2 accounts scale the perp book independently of spot-backed carry.
+  1. Deprecated ``v5_cross_10x`` — 10x Half-Kelly Cross-Margin scaling of the 47-pair 4h V5
      portfolio with causal CPPI drawdown de-leveraging and Cross MMR checks.
   2. ``sniper_20x``   — 20x Isolated-Margin Sniper (4.0% equity per shot, max 3
      concurrent positions) on high-conviction 15m & 1h Perpetual ML + L2/OI gates,
@@ -283,13 +284,140 @@ def resolve_isolated_position_bar(
     return updated, None
 
 
+@dataclass(frozen=True)
+class GuardedCrossConfig:
+    profile_id: str
+    base_leverage: float
+    carry_leverage_cap: float
+    cppi_dd_start_pct: float
+    cppi_dd_end_pct: float
+    lev_floor: float
+    vol_target_ann: float
+    max_gross_notional: float
+    hard_kill_dd_pct: float
+    use_tiered_mmr: bool = True
+
+    def __post_init__(self) -> None:
+        if not 0 <= self.carry_leverage_cap <= 1:
+            raise ValueError("carry_leverage_cap must be in [0, 1]")
+        if not (0 <= self.cppi_dd_start_pct < self.cppi_dd_end_pct <= 100 and 0 < self.hard_kill_dd_pct <= 100):
+            raise ValueError("invalid drawdown thresholds")
+        if not 0 <= self.lev_floor <= self.base_leverage or not all(
+            0 < x < math.inf for x in (self.base_leverage, self.vol_target_ann, self.max_gross_notional)
+        ):
+            raise ValueError("invalid leverage or volatility parameters")
+
+
+V52_CONSERVATIVE_RETAIL_2X = GuardedCrossConfig(
+    "v52_perp_2x_retail", base_leverage=2.0, carry_leverage_cap=0.0, cppi_dd_start_pct=10.0,
+    cppi_dd_end_pct=15.0, lev_floor=0.75, vol_target_ann=0.28, max_gross_notional=2.8, hard_kill_dd_pct=15.0,
+)
+V52_AGGRESSIVE_FUND_3X = GuardedCrossConfig(
+    "v52_cross_3x_fund", base_leverage=3.0, carry_leverage_cap=1.0, cppi_dd_start_pct=11.0,
+    cppi_dd_end_pct=18.0, lev_floor=1.0, vol_target_ann=0.42, max_gross_notional=4.0, hard_kill_dd_pct=20.0,
+)
+
+
+def _replay_guarded_account(
+    rows: list[dict[str, Any]], cfg: GuardedCrossConfig, capital: float,
+    perp_fee: float, carry_fee: float, rv14: np.ndarray,
+) -> dict[str, Any]:
+    """Close-based CPPI. Wicks test solvency, but never set tomorrow's CPPI."""
+    equity = peak = capital
+    killed = liquidated = False
+    close_dd = sync_dd = real_dd = lev = carry_lev = 0.0
+    returns = np.zeros(len(rows))
+    for i, row in enumerate(rows):
+        dd = (1 - equity / peak) * 100
+        span = cfg.cppi_dd_end_pct - cfg.cppi_dd_start_pct
+        fraction = min(1.0, max(0.0, (dd - cfg.cppi_dd_start_pct) / span))
+        cppi = cfg.base_leverage - fraction * (cfg.base_leverage - cfg.lev_floor)
+        gross = float(row["gross_perp_leverage"])
+        carry = float(row.get("gross_carry_leverage", 0.0))
+        vol = float(row.get("rv14_ann", rv14[i]))
+        lev = min(cppi, cfg.vol_target_ann / max(vol, 1e-12), cfg.max_gross_notional / max(gross, 1e-12))
+        carry_lev = cfg.carry_leverage_cap / max(1.0, carry)
+        perp_cost = perp_fee * float(row.get("turnover_perp", 0.0))
+        carry_cost = carry_fee * float(row.get("turnover_carry", 0.0))
+        fees = perp_cost * lev + carry_cost * carry_lev
+        pnl = lev * row["perp_gross_bps"] + carry_lev * row.get("carry_gross_bps", 0.0) - fees
+        mmr = 0.01 * (lev * gross + carry_lev * carry)
+        if cfg.use_tiered_mmr:
+            mmr = lev * row.get("tiered_mmr_req", 0.01 * gross) + carry_lev * row.get("carry_mmr_req", 0.01 * carry)
+
+        # The aggregate 1x scenarios include the carry basis shock exactly once.
+        basis = row.get("carry_stress_loss_bps", 0.0)
+        sync = row.get("sync_stress_loss_bps", 0.0)
+        real = max(sync, row.get("real_stress_loss_bps", 0.0))
+        close_factor = 1.0 + pnl / 1e4
+        fixed_loss = basis * carry_lev + max(0.0, fees)
+        sync_factor = min(close_factor, 1.0 - (max(0.0, sync - basis) * lev + fixed_loss) / 1e4)
+        real_factor = min(close_factor, 1.0 - (max(0.0, real - basis) * lev + fixed_loss) / 1e4)
+        sync_dd = min(sync_dd, (equity * sync_factor / peak - 1) * 100)
+        real_dd = min(real_dd, (equity * real_factor / peak - 1) * 100)
+        liquidated = real_factor <= mmr
+        returns[i] = -1.0 if liquidated else pnl / 1e4
+        equity *= 1 + returns[i]
+        peak = max(peak, equity)
+        close_dd = min(close_dd, (equity / peak - 1) * 100)
+        if liquidated or -close_dd >= cfg.hard_kill_dd_pct - 1e-12:
+            killed = True
+            lev = carry_lev = 0.0
+            break
+
+    std = float(returns.std(ddof=1)) if len(rows) > 1 else 0.0
+    return {
+        "equity_usd": equity, "effective_leverage": lev, "carry_leverage": carry_lev,
+        "max_dd_pct": close_dd, "sync_stress_dd": sync_dd, "real_stress_dd": real_dd,
+        "kill_switch_active": killed, "n_liquidations": int(liquidated),
+        "sharpe": float(returns.mean()) / std * math.sqrt(365 * 6) if std else 0.0,
+    }
+
+
+def compute_guarded_v52_cross_from_ledger(
+    rows: list[dict[str, Any]], cfg: GuardedCrossConfig, *, initial_capital_usd: float = 10_000.0,
+    extra_slip_bps: float = 0.0,
+) -> dict[str, Any]:
+    """SIM-only replay of separate active and carry books. Drawdowns are percentages.
+
+    Each account owns its peak, leverage and liquidation state. Only settled
+    returns enter the trailing volatility estimate. No intra-bar rebalancing.
+    """
+    if not 0 < initial_capital_usd < math.inf or not 0 <= extra_slip_bps < math.inf:
+        raise ValueError("invalid capital or slippage")
+    rows = list(rows)
+    for row in rows:
+        for key in ("perp_gross_bps", "gross_perp_leverage"):
+            if not math.isfinite(row[key]):
+                raise ValueError(f"invalid {key}")
+        for key in ("gross_perp_leverage", "gross_carry_leverage", "rv14_ann", "tiered_mmr_req",
+                    "carry_mmr_req", "turnover_perp", "turnover_carry", "carry_stress_loss_bps",
+                    "sync_stress_loss_bps", "real_stress_loss_bps"):
+            if key in row and (row[key] is None or not 0 <= row[key] < math.inf):
+                raise ValueError(f"invalid or missing {key}")
+        if not math.isfinite(row.get("carry_gross_bps", 0.0)):
+            raise ValueError("invalid carry_gross_bps")
+    raw = pd.Series([r["perp_gross_bps"] for r in rows], dtype=float) / 1e4
+    rv14 = (raw.shift(1).rolling(14 * 6, min_periods=18).std().fillna(0) * math.sqrt(365 * 6)).to_numpy()
+    accounts = {
+        name: _replay_guarded_account(rows, cfg, initial_capital_usd, p + extra_slip_bps, c + 2 * extra_slip_bps, rv14)
+        for name, p, c in (("retail", 5.0, 15.0), ("maker", 2.0, 6.0), ("fund", -0.5, 0.0))
+    }
+    primary = "retail" if cfg.carry_leverage_cap == 0 else "fund"
+    return {
+        "profile_id": cfg.profile_id, "is_paper_only": True, "n_bars_processed": len(rows),
+        "accounts": accounts, **accounts[primary],
+        **{f"equity_{name}_usd": account["equity_usd"] for name, account in accounts.items()},
+    }
+
+
 def compute_v5_cross_10x_from_ledger(
     paper_root: Path,
     *,
     base_leverage: float = 10.0,
     mmr_cross: float = 0.005,
 ) -> dict[str, Any]:
-    """Causally replay the 47-pair 4h V5 ledger at 10x Half-Kelly Cross-Margin + CPPI throttle."""
+    """Deprecated stress benchmark. Causally replay the 47-pair 4h V5 ledger at 10x Half-Kelly Cross-Margin + CPPI throttle."""
     p4 = load_paper_state(paper_root / "portfolio_paper_state.json")
     led_fp = paper_root / "portfolio_paper_ledger.jsonl"
 

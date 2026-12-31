@@ -7,6 +7,7 @@ Stop budget targets orderly execution. Gaps may consume the isolated margin.
 from __future__ import annotations
 
 import math
+import os
 from dataclasses import replace
 from itertools import groupby
 
@@ -239,11 +240,30 @@ def _mark(bot, pos, t):
         )
 
 
-def step_sniper(state: dict, signals: list[dict], ticks: list[dict], *, horizon_cost_gate: bool = False) -> list[dict]:
+def sniper_entries_enabled() -> bool:
+    mode = os.getenv("NEUCAST_SNIPER_MODE", "legacy").strip().lower()
+    if mode == "legacy":
+        return True
+    if mode in ("disabled", "shadow_only"):
+        return False
+    raise ValueError(f"Unknown NEUCAST_SNIPER_MODE: {mode!r}")
+
+
+def step_sniper(
+    state: dict, signals: list[dict], ticks: list[dict], *,
+    horizon_cost_gate: bool = False, allow_new_entries: bool = True,
+) -> list[dict]:
     """Advance a dedicated JSON substate using chronological proxy quotes only."""
+    allow_new_entries = allow_new_entries and sniper_entries_enabled()
     bots = state.setdefault("bots", {c.bot_id: _account() for c in _CONFIGS})
     seen = state.setdefault("seen", {})
     pending = state.setdefault("pending", {})
+    if not allow_new_entries:
+        # Cancel queued fills even if the disable arrives between ticks.
+        for decision in pending.values():
+            for bot_id in decision["eligible"]:
+                _reject(bots[bot_id], "disabled")
+        pending.clear()
     events = []
     timed = (s for s in signals if all(type(s.get(k)) is int for k in ("close_sec", "decision_sec")))
     for s in sorted(timed, key=lambda row: row["close_sec"]):
@@ -255,6 +275,9 @@ def step_sniper(state: dict, signals: list[dict], ticks: list[dict], *, horizon_
         seen[key] = s["close_sec"]
         eligible = []
         for cfg in _CONFIGS:
+            if not allow_new_entries:
+                _reject(bots[cfg.bot_id], "disabled")
+                continue
             reason = _gate(cfg, s)
             if s["decision_sec"] < state.get("last_sec", 0):
                 reason = "stale"

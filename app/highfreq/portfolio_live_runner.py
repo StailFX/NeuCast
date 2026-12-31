@@ -15,7 +15,7 @@ Execution contract (runs every 4h shortly after UTC bar close, e.g. 00:02 UTC):
   5. Compute strictly causal target weights via :mod:`app.highfreq.portfolio_engine`,
      apply Garleanu-Pedersen continuous smoothing against persisted live weights,
      and account fees simultaneously under Retail Taker (5 / 12.5 bps) and
-     VIP Maker (2 / 4 bps) schedules.
+     VIP Maker (2 / 4 bps) schedules alongside configured and realistic fees.
   6. Atomically persist ``portfolio_paper_state.json`` (tmp + fsync + replace),
      append an immutable audit line to ``portfolio_paper_ledger.jsonl``, and
      write Prometheus metrics to ``portfolio_paper.prom``.
@@ -39,11 +39,11 @@ import numpy as np
 import pandas as pd
 
 from app.highfreq.portfolio_engine import (
-    BARS_PER_DAY_4H,
-    BARS_PER_YEAR_4H,
     PortfolioEngineConfig,
-    _cross_sectional_zscore,
-    beta_neutralize_weights,
+    _cap_perp,
+    _portfolio_targets,
+    _step_perp,
+    portfolio_stress,
 )
 
 logger = logging.getLogger("neucast.portfolio_live")
@@ -114,6 +114,7 @@ class PortfolioPaperState:
     gross_perp_leverage: float = 0.0
     gross_spot_exposure: float = 0.0
     net_market_beta: float = 0.0
+    equity_config_usd: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -193,10 +194,11 @@ def fetch_live_universe_4h(
 
         fk = pd.DataFrame(
             [
-                [int(x[0]), float(x[1]), float(x[2]), float(x[3]), float(x[4]), float(x[5])]
+                [int(x[0]), float(x[1]), float(x[2]), float(x[3]), float(x[4]), float(x[5]),
+                 float(x[7] or 0) if len(x) > 7 else 0.0, float(x[9] or 0) if len(x) > 9 else 0.0]
                 for x in fk_closed
             ],
-            columns=["open_ms", "open", "high", "low", "close", "vol"],
+            columns=["open_ms", "open", "high", "low", "close", "vol", "qvol", "taker_buy_base"],
         )
         fk["ts"] = pd.to_datetime(fk["open_ms"], unit="ms", utc=True)
         fk = fk.drop_duplicates("ts").sort_values("ts").set_index("ts")
@@ -222,7 +224,8 @@ def fetch_live_universe_4h(
         df = fk.join(sk.drop(columns="open_ms"), how="inner")
         # Funding settled at the close of bar t (timestamp t + 4h) is KNOWN once bar t closes!
         df["funding_at_close"] = fund_s.reindex(df.index + pd.Timedelta(hours=4)).fillna(0.0).to_numpy()
-        df["funding_obs"] = fund_s.reindex(df.index).fillna(0.0).to_numpy()
+        df["funding_obs"] = df["funding_at_close"]
+        df["funding_next"] = fund_s.reindex(df.index + pd.Timedelta(hours=8)).fillna(0.0).to_numpy()
         df["basis_bps"] = ((df["close"] / df["spot_close"]) - 1.0) * 1e4
         frames[sym] = df
 
@@ -248,7 +251,9 @@ def fetch_live_universe_4h(
         next_c = d["close"].reindex(common_idx + pd.Timedelta(hours=4))
         next_c.index = common_idx
         d["fut_ret_next"] = (next_c / d["close"]) - 1.0
-        d["funding_next"] = d["funding_at_close"]
+        next_spot = d["spot_close"].reindex(common_idx + pd.Timedelta(hours=4))
+        next_spot.index = common_idx
+        d["spot_ret_next"] = (next_spot / d["spot_close"]) - 1.0
         aligned[sym] = d
 
     return aligned, common_idx, srv_ms
@@ -259,182 +264,21 @@ def _compute_target_signals_at_bar(
     idx: pd.DatetimeIndex,
     bar_pos: int,
     cfg: PortfolioEngineConfig,
+    history: dict[str, Any] | None = None,
 ) -> tuple[dict[str, float], dict[str, float], dict[str, float], dict[str, float], dict[str, float]]:
     """Compute strictly causal sleeve targets ``(w_mn_now, w_cta_now, ann_fund, basis_bps, beta_now)``
     using ONLY history ``[:bar_pos + 1]``."""
-    syms = sorted(aligned.keys())
-    n_t = bar_pos + 1
-    n_s = len(syms)
-    sub_idx = idx[:n_t]
+    if history is None:
+        end = bar_pos + 1
+        history = _portfolio_targets({s: d.iloc[:end] for s, d in aligned.items()}, idx[:end], cfg)
 
-    rv_m = np.zeros((n_t, n_s), dtype=float)
-    ann_vol_m = np.zeros((n_t, n_s), dtype=float)
-    beta_m = np.ones((n_t, n_s), dtype=float)
-    f_carry = np.zeros((n_t, n_s), dtype=float)
-    f_mom = np.zeros((n_t, n_s), dtype=float)
-    f_bab = np.zeros((n_t, n_s), dtype=float)
-    cta_sig = np.zeros((n_t, n_s), dtype=float)
-    ret_hist_m = np.zeros((n_t, n_s), dtype=float)
-    fund_hist_m = np.zeros((n_t, n_s), dtype=float)
+    def at(key: str, scale: float | np.ndarray = 1.0) -> dict[str, float]:
+        values = history[key][bar_pos] * scale
+        return dict(zip(history["symbols"], values.tolist()))
 
-    ann_fund_now: dict[str, float] = {}
-    basis_now: dict[str, float] = {}
-    beta_now: dict[str, float] = {}
-
-    ref_sym = cfg.beta_reference_symbol if cfg.beta_reference_symbol in aligned else syms[0]
-    ref_c = aligned[ref_sym].iloc[:n_t]["close"].astype(float)
-    ref_r = (ref_c / ref_c.shift(1) - 1.0).fillna(0.0)
-    ref_var30 = ref_r.rolling(30 * BARS_PER_DAY_4H, min_periods=24).var().clip(lower=1e-8)
-
-    for j, s in enumerate(syms):
-        d = aligned[s].iloc[:n_t]
-        c = d["close"].astype(float)
-        h = d["high"].astype(float)
-        lo = d["low"].astype(float)
-        r = (c / c.shift(1) - 1.0).fillna(0.0)
-
-        rv14 = r.rolling(14 * BARS_PER_DAY_4H, min_periods=12).std().clip(lower=1e-4)
-        rv30 = r.rolling(30 * BARS_PER_DAY_4H, min_periods=24).std().clip(lower=1e-4)
-        rv_m[:, j] = rv14.fillna(0.015).to_numpy()
-        ann_vol_m[:, j] = (rv14 * math.sqrt(BARS_PER_YEAR_4H)).fillna(0.65).clip(0.20, 2.50).to_numpy()
-        cov_ref = r.rolling(30 * BARS_PER_DAY_4H, min_periods=24).cov(ref_r)
-        beta_s = (cov_ref / ref_var30).fillna(1.0).clip(0.2, 3.0)
-        beta_m[:, j] = beta_s.to_numpy()
-        beta_now[s] = float(beta_s.iloc[-1])
-
-        # Use funding_at_close (already realized at close of bar t <= bar_pos)
-        f_realized = d["funding_at_close"].astype(float)
-        f5d = f_realized.rolling(30, min_periods=6).sum() * (365.0 / 5.0) * 100.0
-        f2d = f_realized.rolling(12, min_periods=3).sum() * (365.0 / 2.0) * 100.0
-        ann_fund_now[s] = float((0.40 * f2d.iloc[-1] + 0.60 * f5d.iloc[-1]))
-        basis_now[s] = float(d["basis_bps"].iloc[-1])
-
-        if cfg.normalize_funding_carry_daily:
-            f3d = f_realized.rolling(18, min_periods=3).sum() / 3.0
-            f7d = f_realized.rolling(42, min_periods=6).sum() / 7.0
-        else:
-            f3d = f_realized.rolling(18, min_periods=3).sum()
-            f7d = f_realized.rolling(42, min_periods=6).sum()
-        f_carry[:, j] = -(0.50 * f3d + 0.50 * f7d).fillna(0.0).to_numpy()
-
-        m7 = (c / c.shift(7 * BARS_PER_DAY_4H) - 1.0) / (rv14 * math.sqrt(7 * BARS_PER_DAY_4H))
-        m21 = (c / c.shift(21 * BARS_PER_DAY_4H) - 1.0) / (rv14 * math.sqrt(21 * BARS_PER_DAY_4H))
-        m60 = (c / c.shift(60 * BARS_PER_DAY_4H) - 1.0) / (rv30 * math.sqrt(60 * BARS_PER_DAY_4H))
-        if cfg.use_residual_momentum:
-            r_resid = (r - beta_s.shift(1).fillna(1.0) * ref_r).fillna(0.0)
-            rv_res14 = r_resid.rolling(14 * BARS_PER_DAY_4H, min_periods=12).std().clip(lower=1e-4)
-            rv_res30 = r_resid.rolling(30 * BARS_PER_DAY_4H, min_periods=24).std().clip(lower=1e-4)
-            rm7 = r_resid.rolling(7 * BARS_PER_DAY_4H, min_periods=12).sum() / (rv_res14 * math.sqrt(7 * BARS_PER_DAY_4H))
-            rm21 = r_resid.rolling(21 * BARS_PER_DAY_4H, min_periods=24).sum() / (rv_res14 * math.sqrt(21 * BARS_PER_DAY_4H))
-            rm60 = r_resid.rolling(60 * BARS_PER_DAY_4H, min_periods=48).sum() / (rv_res30 * math.sqrt(60 * BARS_PER_DAY_4H))
-            f_mom[:, j] = (0.35 * rm7 + 0.40 * rm21 + 0.25 * rm60).fillna(0.0).to_numpy()
-        else:
-            f_mom[:, j] = (0.35 * m7 + 0.40 * m21 + 0.25 * m60).fillna(0.0).to_numpy()
-        f_bab[:, j] = -np.log(rv30.clip(lower=1e-4)).fillna(0.0).to_numpy()
-
-        s_7 = np.tanh(m7 * 0.8)
-        s_14 = np.tanh(
-            ((c / c.shift(14 * BARS_PER_DAY_4H) - 1.0) / (rv14 * math.sqrt(14 * BARS_PER_DAY_4H))) * 0.8
-        )
-        s_30 = np.tanh(
-            ((c / c.shift(30 * BARS_PER_DAY_4H) - 1.0) / (rv14 * math.sqrt(30 * BARS_PER_DAY_4H))) * 0.8
-        )
-        s_60 = np.tanh(m60 * 0.8)
-        hi20 = h.rolling(20 * BARS_PER_DAY_4H, min_periods=12).max()
-        lo20 = lo.rolling(20 * BARS_PER_DAY_4H, min_periods=12).min()
-        don20 = (2.0 * (c - lo20) / (hi20 - lo20).clip(lower=1e-9) - 1.0).clip(-1.0, 1.0)
-        e5 = c.ewm(span=5 * BARS_PER_DAY_4H, adjust=False).mean()
-        e25 = c.ewm(span=25 * BARS_PER_DAY_4H, adjust=False).mean()
-        s_ema = np.tanh(((e5 / e25 - 1.0) / (rv14 * math.sqrt(10 * BARS_PER_DAY_4H))) * 1.2)
-        cta_sig[:, j] = (
-            0.15 * s_7 + 0.25 * s_14 + 0.25 * s_30 + 0.15 * s_60 + 0.10 * don20 + 0.10 * s_ema
-        ).fillna(0.0).to_numpy()
-
-        # Realized bar returns for causal trailing unit-portfolio volatility (bars 1..n_t-1)
-        ret_hist_m[:, j] = r.fillna(0.0).to_numpy()
-        fund_hist_m[:, j] = f_realized.fillna(0.0).to_numpy()
-
-    # Cross-sectional MN raw unit-gross weights (True Beta-Neutral + Residual Momentum in V3)
-    z_aqr = (
-        _cross_sectional_zscore(f_carry)
-        + _cross_sectional_zscore(f_mom)
-        + _cross_sectional_zscore(f_bab)
-    ) / 3.0
-    mn_raw = z_aqr / np.clip(rv_m, 0.005, 0.08)
-    if cfg.use_eigenfactor_mn and n_s >= 3:
-        from app.highfreq.portfolio_v5_risk import (
-            analytical_nonlinear_shrinkage_cov,
-            eigenfactor_neutralize_and_cap,
-        )
-
-        cov_win = max(24, int(cfg.cov_window_days) * BARS_PER_DAY_4H)
-        mn_aim = beta_neutralize_weights(mn_raw, beta_m)
-        spec_last = analytical_nonlinear_shrinkage_cov(ret_hist_m[max(1, n_t - cov_win) :])
-        mn_aim[-1] = eigenfactor_neutralize_and_cap(
-            mn_raw[-1],
-            spec_last["eigvals_raw"],
-            spec_last["eigvecs"],
-            spec_last["mp_upper"],
-            vol=spec_last["vol"],
-            secondary_pc_cap=cfg.secondary_pc_cap,
-            max_pcs=cfg.max_neutral_pcs,
-        )
-    elif cfg.beta_neutral_mn:
-        mn_aim = beta_neutralize_weights(mn_raw, beta_m)
-    else:
-        mn_raw = mn_raw - np.mean(mn_raw, axis=1, keepdims=True)
-        mn_l1 = np.sum(np.abs(mn_raw), axis=1, keepdims=True)
-        mn_aim = np.where(mn_l1 > 1e-9, mn_raw / np.maximum(mn_l1, 1e-9), 0.0)
-
-    # Realized trailing 30d vol of unit-gross MN portfolio: weight[t-1] * (ret[t] - fund[t])
-    if n_t > 2:
-        mn_prev = mn_aim[:-1]
-        mn_u_ret = np.sum(mn_prev * (ret_hist_m[1:] - fund_hist_m[1:]), axis=1)
-        tail_mn = mn_u_ret[-30 * BARS_PER_DAY_4H:]
-        mn_vol = float(np.std(tail_mn, ddof=1) * math.sqrt(BARS_PER_YEAR_4H)) if len(tail_mn) >= 24 else 0.15
-    else:
-        mn_vol = 0.15
-    mn_vol = float(np.clip(mn_vol, 0.05, 0.60))
-    w_mn_now = mn_aim[-1] * min(cfg.mn_max_leverage, cfg.mn_target_vol / mn_vol)
-
-    # CTA Trend unit-gross weights
-    cta_raw = cta_sig / ann_vol_m
-    cta_l1 = np.sum(np.abs(cta_raw), axis=1, keepdims=True)
-    cta_aim = np.where(cta_l1 > 1e-9, cta_raw / np.maximum(cta_l1, 1e-9), 0.0)
-    if n_t > 2:
-        cta_prev = cta_aim[:-1]
-        cta_u_ret = np.sum(cta_prev * (ret_hist_m[1:] - fund_hist_m[1:]), axis=1)
-        tail_cta = cta_u_ret[-30 * BARS_PER_DAY_4H:]
-        cta_vol = float(np.std(tail_cta, ddof=1) * math.sqrt(BARS_PER_YEAR_4H)) if len(tail_cta) >= 24 else 0.45
-    else:
-        cta_vol = 0.45
-    cta_vol = float(np.clip(cta_vol, 0.15, 1.50))
-    w_cta_now = cta_aim[-1] * min(cfg.cta_max_leverage, cfg.cta_target_vol / cta_vol)
-
-    # Realized trailing 14d vol of active book for V4 causal volatility ceiling
-    vol_cap_mult = 1.0
-    if cfg.portfolio_vol_cap is not None and cfg.portfolio_vol_cap > 0.0 and n_t > 2:
-        # Approximate trailing 14d realized vol of the scaled MN+CTA portfolio strictly causally
-        comb_prev = cfg.portfolio_scale * (
-            cfg.w_market_neutral * (mn_aim[:-1] * min(cfg.mn_max_leverage, cfg.mn_target_vol / mn_vol))
-            + cfg.w_trend_cta * (cta_aim[:-1] * min(cfg.cta_max_leverage, cfg.cta_target_vol / cta_vol))
-        )
-        comb_u_ret = np.sum(comb_prev * (ret_hist_m[1:] - fund_hist_m[1:]), axis=1)
-        tail_14d = comb_u_ret[-14 * BARS_PER_DAY_4H:]
-        if len(tail_14d) >= 18:
-            rv14_p = float(np.std(tail_14d, ddof=1) * math.sqrt(BARS_PER_YEAR_4H))
-            vol_cap_mult = float(
-                np.clip(min(1.0, cfg.portfolio_vol_cap / max(rv14_p, 1e-6)), cfg.portfolio_vol_cap_floor, 1.0)
-            )
-
-    _ = sub_idx  # explicit reference
-    return (
-        {s: float(w_mn_now[j] * vol_cap_mult) for j, s in enumerate(syms)},
-        {s: float(w_cta_now[j] * vol_cap_mult) for j, s in enumerate(syms)},
-        ann_fund_now,
-        basis_now,
-        beta_now,
-    )
+    mult = history["signal_mult"][bar_pos]
+    return (at("w_mn_aim", mult), at("w_cta_aim", mult),
+            at("ann_fund"), at("basis"), at("beta_matrix"))
 
 
 def _cross_stress_bounds(
@@ -499,7 +343,6 @@ def step_paper_portfolio(
     cfg = config or PortfolioEngineConfig()
     syms = sorted(aligned.keys())
     n_s = len(syms)
-    latest_ts = idx[-1]
 
     if state.last_bar_ts is not None:
         last_ts = pd.Timestamp(state.last_bar_ts)
@@ -520,7 +363,8 @@ def step_paper_portfolio(
 
     top_k = min(cfg.carry_top_k, n_s)
     carry_slot = cfg.portfolio_scale * cfg.w_carry * cfg.carry_notional_mult * (cfg.carry_notional_budget / max(1, top_k))
-    dz_per_asset = (cfg.gp_deadzone * cfg.portfolio_scale) / n_s
+    # One causal pass for the entire catch-up batch, including the covariance cache.
+    history = _portfolio_targets(aligned, idx, cfg) if n_s >= 2 or cfg.use_matrix_gp else None
 
     for pos_i in new_positions:
         bar_ts = idx[pos_i]
@@ -549,11 +393,11 @@ def step_paper_portfolio(
 
         # 2) Compute new target signals at close of bar_ts (strictly causal <= pos_i)
         w_mn_now, w_cta_now, ann_fund_now, basis_now, beta_now = _compute_target_signals_at_bar(
-            aligned, idx, pos_i, cfg,
+            aligned, idx, pos_i, cfg, history,
         )
 
         # Update Delta-Neutral Carry hysteresis book first so idle carry can be redeployed cleanly
-        new_c = dict(cur_c)
+        new_c = dict(cur_c) if cfg.w_carry else dict.fromkeys(syms, 0.0)
         for s in syms:
             if new_c[s] > 0.0:
                 age_c[s] += 1
@@ -564,7 +408,7 @@ def step_paper_portfolio(
                     age_c[s] = 0
 
         active_cnt = sum(1 for v in new_c.values() if v > 0.0)
-        if active_cnt < top_k:
+        if carry_slot > 0 and active_cnt < top_k:
             for s in sorted(syms, key=lambda x: -ann_fund_now[x]):
                 if active_cnt >= top_k:
                     break
@@ -594,50 +438,38 @@ def step_paper_portfolio(
             w_cta_eff = cfg.w_trend_cta
 
         # Update Garleanu-Pedersen netted perpetual book (Scalar V4 or Matrix V5)
-        new_p: dict[str, float] = {}
-        dp_sum = 0.0
-        target_vec = np.array(
-            [cfg.portfolio_scale * (w_mn_eff * w_mn_now[s] + w_cta_eff * w_cta_now[s]) for s in syms],
-            dtype=float,
+        target_vec = np.array([
+            cfg.portfolio_scale * (w_mn_eff * w_mn_now[s] + w_cta_eff * w_cta_now[s]) for s in syms
+        ])
+        cur_vec = np.array([cur_p[s] for s in syms])
+        carry_vec = np.array([cur_c[s] for s in syms])
+        new_vec = _step_perp(
+            cur_vec, _cap_perp(target_vec, cfg.max_symbol_weight), cfg,
+            history["cov_cache"][pos_i] if history else None,
+            history["illiq"][pos_i] if history else np.ones(n_s),
         )
-        cur_vec = np.array([cur_p[s] for s in syms], dtype=float)
-        if cfg.use_matrix_gp and n_s >= 3 and pos_i >= 12:
-            from app.highfreq.portfolio_v5_risk import (
-                analytical_nonlinear_shrinkage_cov,
-                matrix_garleanu_pedersen_step,
-            )
+        new_p = dict(zip(syms, new_vec.tolist()))
+        dp_sum = float(np.abs(new_vec - cur_vec).sum())
 
-            cov_win = max(24, int(cfg.cov_window_days) * BARS_PER_DAY_4H)
-            ret_win = np.column_stack([
-                aligned[s]["fut_ret_bar"].iloc[max(1, pos_i + 1 - cov_win) : pos_i + 1].fillna(0.0).to_numpy(dtype=float)
-                for s in syms
+        # The return and stress refer to the prior book, not the new targets.
+        def wick_return(column: str) -> np.ndarray:
+            return np.array([
+                aligned[s][column].iloc[pos_i] / aligned[s]["close"].iloc[pos_i - 1] - 1.0 for s in syms
             ])
-            spec_gp = analytical_nonlinear_shrinkage_cov(ret_win)
-            cov_t = spec_gp["cov"]
-            phi_ref = min(max(float(cfg.matrix_gp_target_trace_phi), 0.01), 0.80)
-            med_eig = max(float(np.median(np.linalg.eigvalsh(cov_t))), 1e-8)
-            om_base = med_eig * ((1.0 - phi_ref) / phi_ref)
-            new_vec = matrix_garleanu_pedersen_step(
-                cur_vec,
-                target_vec,
-                cov_t,
-                omega_base=om_base,
-                risk_aversion_gamma=1.0,
-                deadzone_per_asset=dz_per_asset,
-            )
-            for j_s, s in enumerate(syms):
-                nw = float(new_vec[j_s])
-                dp_sum += abs(nw - cur_p[s])
-                new_p[s] = nw
-        else:
-            for j_s, s in enumerate(syms):
-                target_s = float(target_vec[j_s])
-                proposed = (1.0 - cfg.gp_phi) * cur_p[s] + cfg.gp_phi * target_s
-                nw = proposed if abs(proposed - cur_p[s]) >= dz_per_asset else cur_p[s]
-                dp_sum += abs(nw - cur_p[s])
-                new_p[s] = float(nw)
 
-        # Dual fee schedule accounting (Retail Taker 5/12.5 bps & VIP Maker 2/4 bps)
+        low = wick_return("low") if stress_loss is not None else np.zeros(n_s)
+        high = wick_return("high") if stress_loss is not None else np.zeros(n_s)
+        stress = portfolio_stress(syms, cur_vec, carry_vec, low, high)
+        if stress_loss is None and (cur_vec.any() or carry_vec.any()):
+            for field_name in ("sync_stress_loss_bps", "real_stress_loss_bps", "active_indep_stress_loss_bps"):
+                stress[field_name] = None
+
+        fee_config = dp_sum * cfg.futures_fee_bps_per_side + dc_sum * cfg.carry_two_leg_fee_bps_per_side
+        net_config_bps = gross_r * 1e4 - fee_config
+        if state.equity_config_usd is None:
+            # Legacy snapshots have no configured-fee history. Start a new series.
+            state.equity_config_usd = state.initial_capital_usd
+        state.equity_config_usd *= 1.0 + max(-0.95, net_config_bps / 1e4)
         fee_retail_r = dp_sum * (5.0 / 1e4) + dc_sum * (12.5 / 1e4)
         fee_maker_r = dp_sum * (2.0 / 1e4) + dc_sum * (4.0 / 1e4)
 
@@ -666,8 +498,9 @@ def step_paper_portfolio(
         state.w_perp = new_p
         state.w_carry = new_c
         state.carry_hold_age = dict(age_c)
+        version = "v52" if cfg.max_symbol_weight is not None else "v5"
         state.engine_version = (
-            f"v5_{len(syms)}pair_nls_mp_matrixgp"
+            f"{version}_{len(syms)}pair_nls_mp_matrixgp"
             if (cfg.use_eigenfactor_mn or cfg.use_matrix_gp)
             else f"v4_{len(syms)}pair_volcap_beta_neutral"
         )
@@ -690,7 +523,15 @@ def step_paper_portfolio(
             "turnover_carry": round(dc_sum, 6),
             "equity_retail_usd": round(state.equity_retail_usd, 4),
             "equity_maker_usd": round(state.equity_maker_usd, 4),
-            "gross_perp_leverage": round(state.gross_perp_leverage, 4),
+            **stress,
+            "post_rebalance_net_perp_leverage": state.gross_perp_leverage,
+            "perp_gross_bps": gross_perp_r * 1e4,
+            "carry_gross_bps": gross_carry_r * 1e4,
+            "fee_config_bps": fee_config,
+            "net_config_bps": net_config_bps,
+            "equity_config_usd": state.equity_config_usd,
+            "net_retail_real_bps": gross_r * 1e4 - (5 * dp_sum + 15 * dc_sum),
+            "net_maker_real_bps": gross_r * 1e4 - (2 * dp_sum + 6 * dc_sum),
             "gross_spot_exposure": round(state.gross_spot_exposure, 4),
             "net_market_beta": round(state.net_market_beta, 4),
             "active_carry_coins": sorted(s for s, v in new_c.items() if v > 0.0),
@@ -699,7 +540,6 @@ def step_paper_portfolio(
         cur_p = new_p
         cur_c = new_c
 
-    _ = latest_ts
     return state, ledger_entries
 
 

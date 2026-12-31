@@ -27,7 +27,7 @@ import gzip
 import hashlib
 import json
 import math
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -110,8 +110,30 @@ class PortfolioEngineConfig:
     warmup_days: int = 65
     holdout_days: int = 365
 
+    max_symbol_weight: float | None = None
+
+    def __post_init__(self) -> None:
+        cap = self.max_symbol_weight
+        if cap is not None and (not math.isfinite(cap) or cap <= 0):
+            raise ValueError("max_symbol_weight must be finite and positive")
+
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+
+PORTFOLIO_V52_PURE_PERP_CONFIG = PortfolioEngineConfig(
+    w_carry=0.0, w_market_neutral=0.60, w_trend_cta=0.40, redeploy_idle_carry=False,
+    gp_deadzone=0.038, max_symbol_weight=0.060, use_eigenfactor_mn=True,
+    secondary_pc_cap=0.22, use_matrix_gp=True, matrix_gp_target_trace_phi=0.12,
+    matrix_gp_illiq_weight=0.25, use_4h_crowding_gate=True, crowding_gate_q0=2.2,
+    crowding_gate_q1=4.2, crowding_gate_gmin=0.45, cov_reestimate_bars=6,
+    futures_fee_bps_per_side=5.0, carry_two_leg_fee_bps_per_side=15.0,
+)
+PORTFOLIO_V52_FULL_MAKER_CONFIG = replace(
+    PORTFOLIO_V52_PURE_PERP_CONFIG,
+    w_carry=0.25, w_market_neutral=0.45, w_trend_cta=0.30, redeploy_idle_carry=True,
+    futures_fee_bps_per_side=2.0, carry_two_leg_fee_bps_per_side=6.0,
+)
 
 
 def _cross_sectional_zscore(mat: np.ndarray, *, clip: float = 2.5) -> np.ndarray:
@@ -185,12 +207,12 @@ def load_universe_from_json_gz(
         fr = fr.drop_duplicates("ts").sort_values("ts").set_index("ts")
 
         df = fk.join(sk[["spot_close", "spot_qvol"]], how="left")
-        # Funding paid/received at END of bar [t, t+4h] occurs at t+4h
+        # Entering at t+4h earns the settlement at t+8h.
         df["funding_next"] = (
-            fr["funding_rate"].reindex(df.index + pd.Timedelta(hours=4)).fillna(0.0).to_numpy()
+            fr["funding_rate"].reindex(df.index + pd.Timedelta(hours=8)).fillna(0.0).to_numpy()
         )
-        # Strictly causal observed funding settled at <= t
-        df["funding_obs"] = fr["funding_rate"].reindex(df.index).fillna(0.0).to_numpy()
+        # The settlement at the signal close is already known.
+        df["funding_obs"] = fr["funding_rate"].reindex(df.index + pd.Timedelta(hours=4)).fillna(0.0).to_numpy()
         df["basis_bps"] = ((df["close"] / df["spot_close"]) - 1.0) * 1e4
         frames[sym] = df
 
@@ -328,22 +350,12 @@ def circular_block_bootstrap_sharpe(
     }
 
 
-def run_multi_sleeve_portfolio(
-    aligned: dict[str, pd.DataFrame],
-    idx: pd.DatetimeIndex,
-    *,
-    config: PortfolioEngineConfig | None = None,
+def _portfolio_targets(
+    aligned: dict[str, pd.DataFrame], idx: pd.DatetimeIndex, cfg: PortfolioEngineConfig,
 ) -> dict[str, Any]:
-    """Run the strictly causal 3-sleeve netted crypto portfolio simulation.
-
-    Returns exact executed weight matrices, gross/net bar returns, turnover,
-    leverage/exposure diagnostics, and per-sleeve components.
-    """
-    cfg = config or PortfolioEngineConfig()
+    """Shared causal signal history for paper execution and archive replay."""
     syms = sorted(aligned.keys())
     n_t, n_s = len(idx), len(syms)
-    if n_s < 2 or n_t < 10:
-        raise ValueError(f"Need at least 2 symbols and 10 bars, got n_s={n_s}, n_t={n_t}")
 
     ret1_m = np.column_stack([aligned[s]["fut_ret_next"].fillna(0.0).to_numpy(dtype=float) for s in syms])
     spot1_m = np.column_stack([aligned[s]["spot_ret_next"].fillna(0.0).to_numpy(dtype=float) for s in syms])
@@ -500,6 +512,9 @@ def run_multi_sleeve_portfolio(
         for t in range(n_t):
             spec_t = cov_cache[t]
             assert spec_t is not None
+            if n_s < 3 or t < 12:
+                mn_aim[t] = beta_neutralize_weights(mn_raw[t:t+1], beta_m[t:t+1])[0]
+                continue
             mn_aim[t] = eigenfactor_neutralize_and_cap(
                 mn_raw[t],
                 spec_t["eigvals_raw"],
@@ -566,6 +581,7 @@ def run_multi_sleeve_portfolio(
     w_perp_target = cfg.portfolio_scale * (w_mn_eff * w_mn_aim + w_cta_eff * w_cta_aim)
     w_carry_scaled = cfg.portfolio_scale * (cfg.w_carry * cfg.carry_notional_mult * w_carry)
 
+    cap_mult = np.ones(n_t)
     if cfg.portfolio_vol_cap is not None and cfg.portfolio_vol_cap > 0.0:
         # Strictly causal 1-bar-shifted 14-day realized portfolio volatility ceiling:
         # throttles exposure ONLY when short-term realized vol exceeds the ceiling.
@@ -584,44 +600,124 @@ def run_multi_sleeve_portfolio(
         )
         w_perp_target = w_perp_target * cap_mult[:, None]
 
-    w_perp = np.zeros((n_t, n_s), dtype=float)
-    cur_p = np.zeros(n_s, dtype=float)
-    dz_per_asset = (cfg.gp_deadzone * cfg.portfolio_scale) / n_s
+    capped = _cap_perp(w_perp_target, cfg.max_symbol_weight)
+    # Share the net cap across both contributions without clipping the raw
+    # (pre-allocation) MN and CTA signals independently.
+    signal_mult = cap_mult[:, None]
+    if cfg.max_symbol_weight is not None:
+        signal_mult = signal_mult * np.divide(
+            capped, w_perp_target, out=np.ones_like(capped), where=w_perp_target != 0,
+        )
+    return {
+        "symbols": syms, "w_perp_target": capped,
+        "w_carry": w_carry_scaled, "w_mn_aim": w_mn_aim, "w_cta_aim": w_cta_aim,
+        "beta_matrix": beta_m, "ann_fund": ann_fund_m, "basis": basis_m,
+        "signal_mult": signal_mult, "cov_cache": cov_cache, "illiq": illiq_m,
+        "ret1": ret1_m, "spot1": spot1_m, "fund_next": fund_next_m,
+    }
+
+
+def _cap_perp(weights: np.ndarray, cap: float | None) -> np.ndarray:
+    if cap is None:
+        return weights
+    w = np.nan_to_num(weights, nan=0.0, posinf=0.0, neginf=0.0)
+    # Preserve dollar and factor neutrality on neutral books. A blended CTA
+    # book is directional by design, so clip its outliers individually.
+    neutral = np.abs(w.sum(axis=-1, keepdims=True)) < 1e-12
+    scale = cap / np.maximum(cap, np.max(np.abs(w), axis=-1, keepdims=True))
+    return np.clip(np.where(neutral, w * scale, w), -cap, cap)
+
+
+def portfolio_stress(
+    symbols: list[str], perp: np.ndarray, carry: np.ndarray,
+    low_return: np.ndarray, high_return: np.ndarray,
+) -> dict[str, float]:
+    """SIM scenarios on held weights. Keep carry basis stress separate for scaling."""
+    if not np.isfinite(low_return).all() or not np.isfinite(high_return).all() or (low_return > high_return).any():
+        raise ValueError("invalid intrabar stress range")
+    # Static simulation buckets. Use blended 1% for mid-caps and unknown assets.
+    majors = {"BTCUSDT", "ETHUSDT"}
+    small = {"POWRUSDT", "SUPERUSDT", "ZILUSDT", "BATUSDT", "JTOUSDT", "DASHUSDT", "GALAUSDT"}
+    rates = np.array([0.005 if s in majors else 0.015 if s in small else 0.01 for s in symbols])
+    down, up = perp * low_return, perp * high_return
+    sync = max(0.0, -down.sum(), -up.sum())
+    adverse = np.maximum(0.0, -np.minimum(down, up))
+    real = max(sync, np.sort(adverse)[-3:].sum())
+    gross_carry = float(np.abs(carry).sum())
+    shock = gross_carry * 50.0
+    return {
+        "gross_perp_leverage": float(np.abs(perp).sum()),
+        "gross_carry_leverage": gross_carry,
+        "tiered_mmr_req": float(np.abs(perp) @ rates),
+        "carry_mmr_req": float(np.abs(carry) @ rates),
+        "carry_stress_loss_bps": shock,
+        "sync_stress_loss_bps": float(sync * 1e4 + shock),
+        "real_stress_loss_bps": float(real * 1e4 + shock),
+        "active_indep_stress_loss_bps": float(adverse.sum() * 1e4),
+    }
+
+
+def _step_perp(
+    cur_p: np.ndarray, target: np.ndarray, cfg: PortfolioEngineConfig,
+    spec_t: dict[str, Any] | None, illiq: np.ndarray,
+) -> np.ndarray:
+    dz_per_asset = (cfg.gp_deadzone * cfg.portfolio_scale) / len(cur_p)
     if cfg.use_matrix_gp:
         from app.highfreq.portfolio_v5_risk import matrix_garleanu_pedersen_step
 
+        assert spec_t is not None
         phi_ref = min(max(float(cfg.matrix_gp_target_trace_phi), 0.01), 0.80)
-        for t in range(n_t):
-            spec_t = cov_cache[t]
-            assert spec_t is not None
-            cov_t = spec_t["cov"]
-            # Calibrate baseline Omega to the MEDIAN covariance eigenvalue (not mean(diag),
-            # which is 3x inflated by PC1!) so cross-sectional MN directions trade at phi_ref
-            # while PC1/PC2 unhedged factor drift closes rapidly!
-            cov_eigs = np.linalg.eigvalsh(cov_t)
-            med_eig = max(float(np.median(cov_eigs)), 1e-8)
-            om_base = med_eig * ((1.0 - phi_ref) / phi_ref)
-            illiq_row = illiq_m[t] / max(float(np.median(illiq_m[t])), 1e-9) - 1.0
-            illiq_row = np.clip(illiq_row, 0.0, 4.0)
-            cur_p = matrix_garleanu_pedersen_step(
-                cur_p,
-                w_perp_target[t],
-                cov_t,
-                omega_base=om_base * (1.0 - 0.25 * cfg.matrix_gp_illiq_weight),
-                omega_illiquidity_mult=om_base * cfg.matrix_gp_illiq_weight,
-                illiquidity_ratio=illiq_row,
-                risk_aversion_gamma=1.0,
-                deadzone_per_asset=dz_per_asset,
-            )
-            w_perp[t] = cur_p
+        cov_t = spec_t["cov"]
+        # Calibrate baseline Omega to the MEDIAN covariance eigenvalue (not mean(diag),
+        # which is 3x inflated by PC1!) so cross-sectional MN directions trade at phi_ref
+        # while PC1/PC2 unhedged factor drift closes rapidly!
+        cov_eigs = np.linalg.eigvalsh(cov_t)
+        med_eig = max(float(np.median(cov_eigs)), 1e-8)
+        om_base = med_eig * ((1.0 - phi_ref) / phi_ref)
+        illiq_row = illiq / max(float(np.median(illiq)), 1e-9) - 1.0
+        illiq_row = np.clip(illiq_row, 0.0, 4.0)
+        cur_p = matrix_garleanu_pedersen_step(
+            cur_p,
+            target,
+            cov_t,
+            omega_base=om_base * (1.0 - 0.25 * cfg.matrix_gp_illiq_weight),
+            omega_illiquidity_mult=om_base * cfg.matrix_gp_illiq_weight,
+            illiquidity_ratio=illiq_row,
+            risk_aversion_gamma=1.0,
+            deadzone_per_asset=dz_per_asset,
+        )
     else:
-        for t in range(n_t):
-            proposed = (1.0 - cfg.gp_phi) * cur_p + cfg.gp_phi * w_perp_target[t]
-            move = np.abs(proposed - cur_p) >= dz_per_asset
-            cur_p = np.where(move, proposed, cur_p)
-            w_perp[t] = cur_p
+        proposed = (1.0 - cfg.gp_phi) * cur_p + cfg.gp_phi * target
+        cur_p = np.where(np.abs(proposed - cur_p) >= dz_per_asset, proposed, cur_p)
+    return _cap_perp(cur_p, cfg.max_symbol_weight)
 
-    # Optional latency stress shift (+k bars)
+
+def run_multi_sleeve_portfolio(
+    aligned: dict[str, pd.DataFrame],
+    idx: pd.DatetimeIndex,
+    *,
+    config: PortfolioEngineConfig | None = None,
+) -> dict[str, Any]:
+    """Run the strictly causal 3-sleeve netted crypto portfolio simulation.
+
+    Returns exact executed weight matrices, gross/net bar returns, turnover,
+    leverage/exposure diagnostics, and per-sleeve components.
+    """
+    cfg = config or PortfolioEngineConfig()
+    n_s, n_t = len(aligned), len(idx)
+    if n_s < 2 or n_t < 10:
+        raise ValueError(f"Need at least 2 symbols and 10 bars, got n_s={n_s}, n_t={n_t}")
+    signals = _portfolio_targets(aligned, idx, cfg)
+    syms = signals["symbols"]
+    ret1_m, spot1_m, fund_next_m = signals["ret1"], signals["spot1"], signals["fund_next"]
+    w_carry_scaled = signals["w_carry"]
+    beta_m = signals["beta_matrix"]
+    w_perp = np.zeros_like(w_carry_scaled)
+    cur_p = np.zeros(n_s)
+    for t, target in enumerate(signals["w_perp_target"]):
+        cur_p = _step_perp(cur_p, target, cfg, signals["cov_cache"][t], signals["illiq"][t])
+        w_perp[t] = cur_p
+
     lag = max(0, int(cfg.extra_lag_bars))
     if lag > 0:
         w_perp_exec = np.vstack([np.zeros((lag, n_s)), w_perp[:-lag]])
@@ -655,8 +751,13 @@ def run_multi_sleeve_portfolio(
         "net_carry_returns": gross_carry - fee_carry,
         "w_perp": w_perp_exec,
         "w_carry": w_carry_exec,
-        "w_mn_aim": w_mn_aim,
-        "w_cta_aim": w_cta_aim,
+        "w_mn_aim": signals["w_mn_aim"],
+        "w_cta_aim": signals["w_cta_aim"],
+        "w_perp_target": signals["w_perp_target"],
+        "gross_perp_returns": gross_perp,
+        "gross_carry_returns": gross_carry,
+        "turnover_perp": dp.sum(axis=1),
+        "turnover_carry": dc.sum(axis=1),
         "beta_matrix": beta_m,
         "gross_perp_leverage": np.sum(np.abs(net_perp_book), axis=1),
         "gross_spot_exposure": np.sum(np.abs(w_carry_exec), axis=1),
@@ -680,15 +781,22 @@ def verify_portfolio_prefix_invariance(
     perturbed: dict[str, pd.DataFrame] = {}
     for sym, df in aligned.items():
         d = df.copy()
-        mult = rng.uniform(0.5, 2.0, size=len(d) - cut)
-        for col in ("open", "high", "low", "close", "spot_close", "vol"):
+        for col in ("open", "high", "low", "close", "spot_close", "vol", "qvol", "taker_buy_base"):
             if col in d.columns:
+                mult = rng.uniform(0.5, 2.0, size=len(d) - cut)
+                d[col] = d[col].astype(float)
                 d.iloc[cut:, d.columns.get_loc(col)] = d.iloc[cut:][col].to_numpy() * mult
         if "funding_obs" in d.columns:
             d.iloc[cut:, d.columns.get_loc("funding_obs")] = d.iloc[cut:]["funding_obs"].to_numpy() + 0.005
         if "basis_bps" in d.columns:
             tail_basis = ((d["close"].iloc[cut:].to_numpy() / d["spot_close"].iloc[cut:].to_numpy()) - 1.0) * 1e4
             d.iloc[cut:, d.columns.get_loc("basis_bps")] = tail_basis
+        # Include the last prefix bar: its holding-period outcome is still unknown.
+        for src, dst in (("close", "fut_ret_next"), ("spot_close", "spot_ret_next"), ("funding_obs", "funding_next")):
+            nxt = d[src].reindex(d.index + pd.Timedelta(hours=4))
+            nxt.index = d.index
+            values = nxt.fillna(0.0) if src == "funding_obs" else nxt / d[src] - 1.0
+            d.loc[d.index[cut - 1:], dst] = values.iloc[cut - 1:]
         perturbed[sym] = d
 
     pert = run_multi_sleeve_portfolio(perturbed, idx, config=config)

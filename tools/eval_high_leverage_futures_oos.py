@@ -1,8 +1,10 @@
 """MacBook Out-of-Sample Historical Stress-Test for the High-Leverage Perpetual Futures League.
 
 Evaluates strictly out-of-sample (zero lookahead, worst-case-first intrabar OHLC):
-  1. ``v5_cross_10x`` — 47-Pair 4h V5 Portfolio at 10x Half-Kelly Cross-Margin + CPPI
-     across Full 3-Year OOS (6,184 bars) and Frozen 12-Month Bear Holdout (2,190 bars),
+  Guarded V5.2 retail and fund accounts use separate active and carry books.
+  Run with --v52-only to print SIM gates without updating the legacy report.
+  1. Deprecated ``v5_cross_10x`` — 47-Pair 4h V5 Portfolio at 10x Half-Kelly Cross-Margin + CPPI
+     across Full 3-Year OOS (6,184 bars) and Frozen 12-Month Bear Holdout (2,189 bars),
      including Binance Cross Maintenance Margin (MMR = 0.5%) liquidation checks.
   2. ``sniper_20x``   — 20x Isolated-Margin ATR-Guarded Sniper (4.0% equity/trade)
      on untouched 20% OOS Holdouts of 15m (BTC/ETH/BNB) and 1h (15 USDM Perps).
@@ -13,6 +15,7 @@ Evaluates strictly out-of-sample (zero lookahead, worst-case-first intrabar OHLC
 """
 from __future__ import annotations
 
+import argparse
 import dataclasses
 import gzip
 import hashlib
@@ -31,6 +34,10 @@ from app.highfreq.high_leverage_futures import (
     SNIPER_20X_CONFIG,
     SNIPER_50X_CONFIG,
     SniperBotConfig,
+    GuardedCrossConfig,
+    V52_AGGRESSIVE_FUND_3X,
+    V52_CONSERVATIVE_RETAIL_2X,
+    compute_guarded_v52_cross_from_ledger,
     compute_v5_cross_10x_from_ledger,
     simulate_sniper_on_historical_bars,
 )
@@ -42,6 +49,9 @@ from app.highfreq.portable_perp_bundle import (
 from app.highfreq.portfolio_engine import (
     BARS_PER_DAY_4H,
     PortfolioEngineConfig,
+    PORTFOLIO_V52_FULL_MAKER_CONFIG,
+    PORTFOLIO_V52_PURE_PERP_CONFIG,
+    portfolio_stress,
     load_universe_from_json_gz,
     run_multi_sleeve_portfolio,
 )
@@ -178,6 +188,88 @@ def deployment_eligibility_gate(
     }
 
 
+def _portfolio_ledger(aligned: dict[str, pd.DataFrame], sim: dict[str, Any]) -> list[dict[str, float]]:
+    """Each target at close t is held through the OHLC of t+1."""
+    syms = sim["symbols"]
+    close = np.column_stack([aligned[s]["close"] for s in syms])[:-1]
+    low = np.column_stack([aligned[s]["low"] for s in syms])[1:] / close - 1
+    high = np.column_stack([aligned[s]["high"] for s in syms])[1:] / close - 1
+    rows = []
+    for i in range(len(close)):
+        stress = portfolio_stress(syms, sim["w_perp"][i], sim["w_carry"][i], low[i], high[i])
+        rows.append({
+            **stress,
+            "perp_gross_bps": float(sim["gross_perp_returns"][i] * 1e4),
+            "carry_gross_bps": float(sim["gross_carry_returns"][i] * 1e4),
+            "turnover_perp": float(sim["turnover_perp"][i]),
+            "turnover_carry": float(sim["turnover_carry"][i]),
+            # Legacy envelope has no offset between opposite adverse wicks.
+            "cross_stress_loss_bps": stress["active_indep_stress_loss_bps"] + stress["carry_stress_loss_bps"],
+            "cross_stress_gross": stress["gross_perp_leverage"] + stress["gross_carry_leverage"],
+        })
+    return rows
+
+
+def v52_deployment_eligibility_gate(
+    cfg: GuardedCrossConfig, *, n_liquidations: int, sync_stress_dd: float,
+    bear_holdout_sharpe: float, plus_5bp_slip_cagr: float,
+) -> dict[str, Any]:
+    """SIM eligibility only. Drawdown and CAGR are expressed in percentage points."""
+    checks = {
+        "n_liquidations": n_liquidations == 0,
+        "sync_stress_dd": -cfg.hard_kill_dd_pct <= sync_stress_dd <= 0,
+        "bear_holdout_sharpe": 1.5 <= bear_holdout_sharpe < float("inf"),
+        "plus_5bp_slip_cagr": 0 < plus_5bp_slip_cagr < float("inf"),
+    }
+    return {
+        "deployment_eligible": all(checks.values()),
+        "reasons": [k for k, passed in checks.items() if not passed],
+        "n_liquidations": n_liquidations, "sync_stress_dd": sync_stress_dd,
+        "bear_holdout_sharpe": bear_holdout_sharpe, "plus_5bp_slip_cagr": plus_5bp_slip_cagr,
+    }
+
+
+def evaluate_v52_guarded_oos() -> dict[str, Any]:
+    aligned, idx, sha = load_universe_from_json_gz(UNIVERSE_50_GZ)
+    if len(idx) <= (65 + 365) * BARS_PER_DAY_4H:
+        raise ValueError("archive does not cover warmup and bear holdout")
+    out = {}
+    for cfg, engine, accounts in (
+        (V52_CONSERVATIVE_RETAIL_2X, PORTFOLIO_V52_PURE_PERP_CONFIG, ("retail",)),
+        (V52_AGGRESSIVE_FUND_3X, PORTFOLIO_V52_FULL_MAKER_CONFIG, ("maker", "fund")),
+    ):
+        ledger = _portfolio_ledger(aligned, run_multi_sleeve_portfolio(aligned, idx, config=engine))
+        windows = {}
+        for label, start in (
+            ("full_3y_oos", engine.warmup_days * BARS_PER_DAY_4H),
+            ("bear_12m_holdout", len(idx) - engine.holdout_days * BARS_PER_DAY_4H),
+        ):
+            rows = ledger[start:]
+            stats = {}
+            for slip in (0, 5):
+                replay = compute_guarded_v52_cross_from_ledger(rows, cfg, extra_slip_bps=slip)
+                for name in accounts:
+                    result = replay["accounts"][name]
+                    cagr = (result["equity_usd"] / 10_000) ** (365 * BARS_PER_DAY_4H / len(rows)) - 1
+                    stats[name + ("_plus_5bp" if slip else "")] = {**result, "cagr_pct": cagr * 100}
+            windows[label] = {"n_bars": len(rows), "accounts": stats}
+        gates = {}
+        for name in accounts:
+            base = [w["accounts"][name] for w in windows.values()]
+            stressed = [w["accounts"][name + "_plus_5bp"] for w in windows.values()]
+            gates[name] = v52_deployment_eligibility_gate(
+                cfg, n_liquidations=sum(x["n_liquidations"] for x in base + stressed),
+                sync_stress_dd=min(x["sync_stress_dd"] for x in base),
+                bear_holdout_sharpe=windows["bear_12m_holdout"]["accounts"][name]["sharpe"],
+                plus_5bp_slip_cagr=min(x["cagr_pct"] for x in stressed),
+            )
+        out[cfg.profile_id] = {
+            "universe_sha256": sha, **windows, "gates": gates,
+            "deployment_eligible": all(g["deployment_eligible"] for g in gates.values()),
+        }
+    return out
+
+
 def evaluate_v5_10x_cross_oos() -> dict[str, Any]:
     aligned, idx, _sha = load_universe_from_json_gz(UNIVERSE_50_GZ)
     n_t = len(idx)
@@ -202,6 +294,7 @@ def evaluate_v5_10x_cross_oos() -> dict[str, Any]:
     cfg_r = dataclasses.replace(cfg_m, futures_fee_bps_per_side=5.0, carry_two_leg_fee_bps_per_side=12.5)
     sim_m = run_multi_sleeve_portfolio(aligned, idx, config=cfg_m)
     sim_r = run_multi_sleeve_portfolio(aligned, idx, config=cfg_r)
+    ledger = _portfolio_ledger(aligned, sim_m)
 
     out: dict[str, Any] = {}
     for slice_name, sl in (("full_3y_oos", slice(warmup, n_t - 1)), ("bear_12m_holdout", slice(i_ho, n_t - 1))):
@@ -214,9 +307,9 @@ def evaluate_v5_10x_cross_oos() -> dict[str, Any]:
                 {
                     "net_maker_bps": float(m_v * 1e4),
                     "net_retail_bps": float(r_v * 1e4),
-                    "gross_perp_leverage": 1.0,
+                    **row,
                 }
-                for m_v, r_v in zip(rm, rr)
+                for row, m_v, r_v in zip(ledger[sl], rm, rr)
             ]
             (tpath / "portfolio_paper_ledger.jsonl").write_text(
                 "\n".join(json.dumps(x) for x in rows) + "\n", encoding="utf-8",
@@ -232,7 +325,14 @@ def evaluate_v5_10x_cross_oos() -> dict[str, Any]:
 
 
 def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--v52-only", action="store_true", help="Print guarded SIM results without writing reports")
+    args = parser.parse_args()
     t0 = time.monotonic()
+    v52 = evaluate_v52_guarded_oos()
+    if args.v52_only:
+        print(json.dumps(v52, indent=2, allow_nan=False))
+        return
     print("[1/3] Evaluating 4h V5 10x Half-Kelly Cross-Margin + CPPI across 3y OOS & 12m Bear Holdout...", flush=True)
     v5_10x = evaluate_v5_10x_cross_oos()
     f3 = v5_10x["full_3y_oos"]
@@ -335,7 +435,8 @@ def main() -> None:
             "sniper_50x_15m": val50_15_meta,
         },
         "deployment_eligibility": deployment_gate,
-        "v5_cross_10x": v5_10x,
+        "v5_cross_10x": {**v5_10x, "status": "deprecated_stress_benchmark"},
+        "v52_guarded": v52,
         "isolated_snipers_holdout": {
             "sniper_20x_1h": ho_20x_1h,
             "sniper_20x_15m": ho_20x_15m,
