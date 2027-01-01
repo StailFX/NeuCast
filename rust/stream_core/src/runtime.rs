@@ -6,7 +6,7 @@ use stream_core::{
     engine::StreamEngine,
     execution::Execution,
     orderbook::BookUpdate,
-    risk_guard::{PreTradeRiskGuard, RawJson, RiskLimits},
+    risk_guard::{PreTradeRiskGuard, RawJson, RiskDecision, RiskLimits},
     types::{Symbol, Venue},
 };
 
@@ -258,8 +258,31 @@ impl Runtime {
             "risk_evaluate" => {
                 match &mut self.risk_guard {
                     Some(guard) => {
-                        let decision = guard.evaluate_raw(cmd);
-                        emit(out, [guard.decision_event_for_cmd(cmd, &decision)])?;
+                        let reject_only = match cmd.get("reject_only") {
+                            None => false,
+                            Some(v) => match v.as_bool() {
+                                Some(b) => b,
+                                None => {
+                                    let dec = RiskDecision::rejected("invalid_input");
+                                    emit(out, [guard.decision_event_for_cmd(cmd, &dec)])?;
+                                    return Ok(true);
+                                }
+                            },
+                        };
+                        if reject_only {
+                            let mut preview = guard.clone();
+                            let decision = preview.evaluate_raw(cmd);
+                            if decision.allowed {
+                                // Never commit an unexpected approval on a reject-only replay.
+                                emit(out, [guard.diverged_decision_event_for_cmd(cmd)])?;
+                            } else {
+                                *guard = preview;
+                                emit(out, [guard.decision_event_for_cmd(cmd, &decision)])?;
+                            }
+                        } else {
+                            let decision = guard.evaluate_raw(cmd);
+                            emit(out, [guard.decision_event_for_cmd(cmd, &decision)])?;
+                        }
                     }
                     None => {
                         emit(
@@ -354,13 +377,25 @@ impl Runtime {
                     )?;
                     return Ok(true);
                 };
-                let (decision, approved_exec) = guard.evaluate_sim_target_raw(cmd, risk_val);
-                emit(out, [guard.decision_event_for_cmd(cmd, &decision)])?;
+                // Atomic preview + stateful Execution preflight: never commit a risk approval
+                // that Execution would silently discard (consumed close or underflowing tiny magnitude).
+                let mut preview = guard.clone();
+                let (decision, approved_exec) = preview.evaluate_sim_target_raw(cmd, risk_val);
                 if let Some((exec_cmd, approved_units)) = approved_exec {
+                    if !sim.can_accept(&exec_cmd, approved_units) {
+                        let refused = RiskDecision::rejected("invalid_input");
+                        emit(out, [guard.decision_event_for_cmd(cmd, &refused)])?;
+                        return Ok(true);
+                    }
+                    *guard = preview;
+                    emit(out, [guard.decision_event_for_cmd(cmd, &decision)])?;
                     emit(
                         out,
                         sim.submit_with_approved_units(&exec_cmd, approved_units, now),
                     )?;
+                } else {
+                    *guard = preview;
+                    emit(out, [guard.decision_event_for_cmd(cmd, &decision)])?;
                 }
                 Ok(true)
             }

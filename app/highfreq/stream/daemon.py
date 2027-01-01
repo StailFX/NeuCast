@@ -135,8 +135,11 @@ class StreamingDaemon:
         self._rust_risk_active = False
         self._send_timeout_sec = 1.0
         self._rust_risk_batch_marks_ms = 0
+        self._rust_risk_batch_seq = 0
         self._rust_risk_batch_ops: list[dict[str, Any]] = []
         self._rust_risk_inflight: dict[tuple[str, str, int], dict[str, Any]] = {}
+        self._rust_risk_reject_inflight: dict[tuple[str, str, int], dict[str, Any]] = {}
+        self._rust_risk_denied_batches: set[int] = set()
         self._rust_risk_mirror_queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=256)
         self._rust_risk_mirror_task: asyncio.Task[None] | None = None
         self.bridge: StreamBridge | None = None
@@ -426,6 +429,8 @@ class StreamingDaemon:
         equity = self._sim_equity_usd()
         risk_now_ms = self._monotonic_risk_ms(decision_ms)
         self._rust_risk_batch_marks_ms = risk_now_ms
+        self._rust_risk_batch_seq += 1
+        batch_id = self._rust_risk_batch_seq
         self._refresh_risk_marks(risk_now_ms)
         approved: list[dict[str, Any]] = []
         approved_units: dict[tuple[str, str], float] = {}
@@ -478,6 +483,7 @@ class StreamingDaemon:
                             "attempt": 0,
                         },
                         "undo": {
+                            "batch_id": batch_id,
                             "key": key,
                             "close_sec": close_sec,
                             "had_prev_pos": had_prev_pos,
@@ -494,8 +500,13 @@ class StreamingDaemon:
                 if self._rust_risk_active:
                     self._rust_risk_batch_ops.append({
                         "kind": "reject",
+                        "batch_id": batch_id,
+                        "key": key,
+                        "close_sec": close_sec,
+                        "py_reason": decision.reason,
                         "payload": {
                             "op": "risk_evaluate",
+                            "reject_only": True,
                             "symbol": sym,
                             "horizon": hz,
                             "close_sec": close_sec,
@@ -708,6 +719,11 @@ class StreamingDaemon:
                                         self._rollback_risk_approval(undo)
                                     return
                                 if op["kind"] == "reject":
+                                    rej_key = (op["key"][0], op["key"][1], op["close_sec"])
+                                    self._rust_risk_reject_inflight[rej_key] = {
+                                        "batch_id": op["batch_id"],
+                                        "py_reason": op["py_reason"],
+                                    }
                                     await self._send_bounded(op["payload"])
                                     continue
                                 key = op["key"]
@@ -846,6 +862,7 @@ class StreamingDaemon:
             LOG.warning("Rust risk guard error, falling back to Python: %s", message.get("error"))
             self._rust_risk_active = False
             self._clear_mirror_queue()
+            self._rust_risk_reject_inflight.clear()
             async with self._state_lock:
                 if self._rust_risk_inflight:
                     for undo in list(self._rust_risk_inflight.values()):
@@ -858,18 +875,64 @@ class StreamingDaemon:
             hz = message.get("horizon")
             close_sec = message.get("close_sec")
             allowed = message.get("allowed")
+            diverged = message.get("diverged") is True
+            reason = message.get("reason") if isinstance(message.get("reason"), str) else None
             if isinstance(sym, str) and isinstance(hz, str) and type(close_sec) is int:
                 inflight_key = (sym, hz, close_sec)
-                if allowed is True:
-                    self._rust_risk_inflight.pop(inflight_key, None)
-                elif allowed is False:
-                    LOG.warning("Rust risk guard rejected target %s/%s@%s: %s", sym, hz, close_sec, message.get("reason"))
+                if diverged:
+                    LOG.warning(
+                        "Rust reject_only replay diverged on %s/%s@%s (unbooked in Rust): %s",
+                        sym, hz, close_sec, reason,
+                    )
                     async with self._state_lock:
+                        rej_meta = self._rust_risk_reject_inflight.pop(inflight_key, None)
+                        if rej_meta is not None and self.risk is not None:
+                            py_reason = rej_meta["py_reason"]
+                            if py_reason in self.risk._rejected and self.risk._rejected[py_reason] > 0:
+                                self.risk._rejected[py_reason] -= 1
+                            if rej_meta["batch_id"] not in self._rust_risk_denied_batches:
+                                LOG.warning("Unexplained Rust risk divergence, falling back to Python")
+                                self._rust_risk_active = False
+                                self._clear_mirror_queue()
+                            self._metrics()
+                elif allowed is True:
+                    if inflight_key in self._rust_risk_reject_inflight:
+                        self._rust_risk_reject_inflight.pop(inflight_key, None)
+                        LOG.warning(
+                            "Unexpected Rust approval on denied replay %s/%s@%s, falling back to Python",
+                            sym, hz, close_sec,
+                        )
+                        self._rust_risk_active = False
+                        self._clear_mirror_queue()
+                    else:
+                        self._rust_risk_inflight.pop(inflight_key, None)
+                elif allowed is False:
+                    async with self._state_lock:
+                        rej_meta = self._rust_risk_reject_inflight.pop(inflight_key, None)
+                        if rej_meta is not None:
+                            if (
+                                self.risk is not None
+                                and reason is not None
+                                and reason != rej_meta["py_reason"]
+                            ):
+                                py_reason = rej_meta["py_reason"]
+                                if py_reason in self.risk._rejected and self.risk._rejected[py_reason] > 0:
+                                    self.risk._rejected[py_reason] -= 1
+                                if reason in self.risk._rejected:
+                                    self.risk._rejected[reason] += 1
+                                self._metrics()
+                            return
+                        LOG.warning("Rust risk guard rejected target %s/%s@%s: %s", sym, hz, close_sec, reason)
                         undo = self._rust_risk_inflight.pop(inflight_key, None)
                         if undo is not None:
+                            batch_id = undo.get("batch_id")
+                            if type(batch_id) is int:
+                                self._rust_risk_denied_batches.add(batch_id)
+                                if len(self._rust_risk_denied_batches) > 32:
+                                    self._rust_risk_denied_batches.discard(min(self._rust_risk_denied_batches))
                             self._rollback_risk_approval(
                                 undo,
-                                reason=message.get("reason") if isinstance(message.get("reason"), str) else None,
+                                reason=reason,
                                 kill_switch_active=(
                                     message.get("kill_switch_active")
                                     if isinstance(message.get("kill_switch_active"), bool)
@@ -878,7 +941,7 @@ class StreamingDaemon:
                             )
                             self._metrics()
             elif allowed is False:
-                LOG.warning("Rust risk guard rejected target: %s", message.get("reason"))
+                LOG.warning("Rust risk guard rejected target: %s", reason)
             return
         if mtype in ("risk_mark_result", "risk_reconcile_result", "risk_metrics", "risk_kill_switch_reset"):
             return

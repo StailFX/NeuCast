@@ -286,10 +286,13 @@ impl<'a> JsonParser<'a> {
     }
 
     fn parse_hex4(&mut self) -> Result<u16, String> {
-        if self.pos + 4 > self.bytes.len() {
+        let Some(slice) = self.bytes.get(self.pos..self.pos + 4) else {
             return Err("truncated unicode escape".to_string());
+        };
+        if !slice.iter().all(u8::is_ascii_hexdigit) {
+            return Err("invalid unicode escape".to_string());
         }
-        let hex = &self.src[self.pos..self.pos + 4];
+        let hex = std::str::from_utf8(slice).map_err(|_| "invalid unicode escape".to_string())?;
         self.pos += 4;
         u16::from_str_radix(hex, 16).map_err(|_| "invalid unicode escape".to_string())
     }
@@ -577,6 +580,8 @@ pub struct RiskDecisionEvent {
     pub close_sec: Option<u128>,
     pub allowed: bool,
     pub reason: &'static str,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub diverged: bool,
     pub approved_units: Option<f64>,
     pub client_order_id: Option<String>,
     pub clamped_to_flatten: bool,
@@ -636,6 +641,7 @@ impl ReconcileReport {
     }
 }
 
+#[derive(Clone)]
 pub struct PreTradeRiskGuard {
     is_dry_run_only: bool,
     limits: RiskLimits,
@@ -1499,6 +1505,23 @@ impl PreTradeRiskGuard {
         cmd: &RawJson<'_>,
         decision: &RiskDecision,
     ) -> RiskDecisionEvent {
+        self.decision_event_with_flag(cmd, decision, false)
+    }
+
+    pub fn diverged_decision_event_for_cmd(&self, cmd: &RawJson<'_>) -> RiskDecisionEvent {
+        self.decision_event_with_flag(
+            cmd,
+            &RiskDecision::rejected("unexpected_approval_divergence"),
+            true,
+        )
+    }
+
+    fn decision_event_with_flag(
+        &self,
+        cmd: &RawJson<'_>,
+        decision: &RiskDecision,
+        diverged: bool,
+    ) -> RiskDecisionEvent {
         let symbol = cmd.get("symbol").and_then(RawJson::as_str).map(str::to_owned);
         let horizon = cmd
             .get("horizon")
@@ -1512,6 +1535,7 @@ impl PreTradeRiskGuard {
             close_sec,
             allowed: decision.allowed,
             reason: decision.reason,
+            diverged,
             approved_units: decision.approved_units,
             client_order_id: decision.client_order_id.clone(),
             clamped_to_flatten: decision.clamped_to_flatten,

@@ -950,3 +950,314 @@ fn in_process_evaluate_microbenchmark_under_10us() {
         "in-process PreTradeRiskGuard::evaluate too slow: {us_per_op:.3} us/op"
     );
 }
+
+#[test]
+fn b3_malformed_non_ascii_unicode_escape_never_panics() {
+    // Unit-level: multibyte UTF-8 characters spanning the 4-byte \uXXXX window must return Err, never panic.
+    for bad in [
+        r#"{"op":"risk_evaluate","symbol":"\uаб"}"#,
+        r#"{"op":"\u00а"}"#,
+        r#"{"op":"\u€x"}"#,
+        r#"{"op":"\u00"}"#,
+        r#"{"op":"risk_evaluate","symbol":"\uD800\uаб"}"#,
+    ] {
+        assert!(RawJson::parse(bad).is_err(), "expected parse error for {bad}");
+    }
+
+    // Subprocess-level: sending malformed multibyte \u escapes must NOT crash stream-core.
+    let (mut child, mut stdin, mut stdout) = spawn_binary();
+    send_raw(&mut stdin, r#"{"op":"risk_evaluate","symbol":"\uаб"}"#);
+    send_raw(&mut stdin, r#"{"op":"\u00а"}"#);
+    let (ready, _) = send_recv_skip_quotes(
+        &mut stdin,
+        &mut stdout,
+        &json!({"op": "start_risk_guard", "is_dry_run_only": true}),
+        "risk_guard_ready",
+    );
+    assert_eq!(ready["type"], "risk_guard_ready");
+    let (dec, _) = send_recv_skip_quotes(
+        &mut stdin,
+        &mut stdout,
+        &json!({
+            "op": "risk_evaluate", "symbol": "BTCUSDT", "horizon": "1m",
+            "close_sec": 1, "target_units": 1.0, "mid_price": 1000.0,
+            "quote_age_ms": 0, "spread_bps": 1.0, "now_ms": 0, "equity_usd": 10_000.0
+        }),
+        "risk_decision",
+    );
+    assert_eq!(dec["allowed"], true);
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
+}
+
+#[test]
+fn b1_reject_only_never_commits_unexpected_approval() {
+    let (mut child, mut stdin, mut stdout) = spawn_binary();
+    let (ready, _) = send_recv_skip_quotes(
+        &mut stdin,
+        &mut stdout,
+        &json!({
+            "op": "start_risk_guard",
+            "is_dry_run_only": true,
+            "limits": {"max_orders_per_10s": 1}
+        }),
+        "risk_guard_ready",
+    );
+    assert_eq!(ready["type"], "risk_guard_ready");
+
+    let (metrics_before, _) =
+        send_recv_skip_quotes(&mut stdin, &mut stdout, &json!({"op": "risk_metrics"}), "risk_metrics");
+
+    // Non-boolean reject_only fails closed without mutating state
+    let (bad_flag, _) = send_recv_skip_quotes(
+        &mut stdin,
+        &mut stdout,
+        &json!({
+            "op": "risk_evaluate", "reject_only": "yes",
+            "symbol": "ETHUSDT", "horizon": "1m", "close_sec": 1, "target_units": 1.0,
+            "mid_price": 1000.0, "quote_age_ms": 0, "spread_bps": 1.0,
+            "now_ms": NOW, "equity_usd": 10_000.0
+        }),
+        "risk_decision",
+    );
+    assert_eq!(bad_flag["allowed"], false);
+    assert_eq!(bad_flag["reason"], "invalid_input");
+
+    // reject_only=true when order WOULD be approved -> emits diverged=true and leaves state untouched!
+    let (div, _) = send_recv_skip_quotes(
+        &mut stdin,
+        &mut stdout,
+        &json!({
+            "op": "risk_evaluate", "reject_only": true,
+            "symbol": "ETHUSDT", "horizon": "1m", "close_sec": 1, "target_units": 1.0,
+            "mid_price": 1000.0, "quote_age_ms": 0, "spread_bps": 1.0,
+            "now_ms": NOW, "equity_usd": 10_000.0
+        }),
+        "risk_decision",
+    );
+    assert_eq!(div["allowed"], false);
+    assert_eq!(div["reason"], "unexpected_approval_divergence");
+    assert_eq!(div["diverged"], true);
+    assert_eq!(div["symbol"], "ETHUSDT");
+    assert_eq!(div["horizon"], "1m");
+    assert_eq!(div["close_sec"], 1);
+
+    let (metrics_after_div, _) =
+        send_recv_skip_quotes(&mut stdin, &mut stdout, &json!({"op": "risk_metrics"}), "risk_metrics");
+    assert_eq!(metrics_after_div["prometheus"], metrics_before["prometheus"]);
+
+    // Rate slot is still free -> BTC approves cleanly!
+    let (btc_ok, _) = send_recv_skip_quotes(
+        &mut stdin,
+        &mut stdout,
+        &json!({
+            "op": "risk_evaluate",
+            "symbol": "BTCUSDT", "horizon": "1m", "close_sec": 1, "target_units": 1.0,
+            "mid_price": 1000.0, "quote_age_ms": 0, "spread_bps": 1.0,
+            "now_ms": NOW, "equity_usd": 10_000.0
+        }),
+        "risk_decision",
+    );
+    assert_eq!(btc_ok["allowed"], true);
+
+    // Now ETH with reject_only=true IS genuinely rejected (rate_limit) -> commits rejection without diverged flag!
+    let (eth_rej, _) = send_recv_skip_quotes(
+        &mut stdin,
+        &mut stdout,
+        &json!({
+            "op": "risk_evaluate", "reject_only": true,
+            "symbol": "ETHUSDT", "horizon": "1m", "close_sec": 1, "target_units": 1.0,
+            "mid_price": 1000.0, "quote_age_ms": 0, "spread_bps": 1.0,
+            "now_ms": NOW, "equity_usd": 10_000.0
+        }),
+        "risk_decision",
+    );
+    assert_eq!(eth_rej["allowed"], false);
+    assert_eq!(eth_rej["reason"], "rate_limit");
+    assert!(eth_rej.get("diverged").is_none());
+
+    let (metrics_final, _) =
+        send_recv_skip_quotes(&mut stdin, &mut stdout, &json!({"op": "risk_metrics"}), "risk_metrics");
+    let prom = metrics_final["prometheus"].as_str().unwrap();
+    assert!(prom.contains("neucast_stream_risk_approved_total 1\n"));
+    assert!(prom.contains("neucast_stream_risk_rejected_total{reason=\"rate_limit\"} 1\n"));
+
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
+}
+
+#[test]
+fn b2_execution_preflight_prevents_silent_discard_after_approval() {
+    let (mut child, mut stdin, mut stdout) = spawn_binary();
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    let close1 = (now_ms / 1000) - 10;
+    let d1 = now_ms - 80;
+
+    let (ready, _) = send_recv_skip_quotes(&mut stdin, &mut stdout, &json!({"op": "go_live"}), "ready");
+    assert_eq!(ready["type"], "ready");
+    let (sim_ready, _) = send_recv_skip_quotes(&mut stdin, &mut stdout, &json!({"op": "start_execution"}), "sim_ready");
+    assert_eq!(sim_ready["type"], "sim_ready");
+    let (rg_ready, _) = send_recv_skip_quotes(
+        &mut stdin,
+        &mut stdout,
+        &json!({"op": "start_risk_guard", "is_dry_run_only": true}),
+        "risk_guard_ready",
+    );
+    assert_eq!(rg_ready["type"], "risk_guard_ready");
+
+    // B2a: Omitted-risk BTC target consumes close1 in Execution and fills 1.0 unit
+    send_cmd(
+        &mut stdin,
+        &json!({
+            "op": "sim_target", "symbol": "BTCUSDT", "horizon": "1m",
+            "close_sec": close1, "decision_ms": d1, "weight": 0.1, "old_units": 0.0
+        }),
+    );
+    let (fill1, _) = send_recv_skip_quotes(
+        &mut stdin,
+        &mut stdout,
+        &json!({
+            "op": "ws", "venue": "usdm", "recv_ms": d1 + 20,
+            "msg": {
+                "stream": "btcusdt@depth20@100ms",
+                "data": {"e": "depthUpdate", "E": d1 + 15, "s": "BTCUSDT", "u": 301,
+                         "b": [["999", "10"]], "a": [["1001", "10"]]}
+            }
+        }),
+        "sim_execution",
+    );
+    assert_eq!(fill1["status"], "filled");
+    assert_eq!(fill1["new_units"], 1.0);
+
+    // Authoritatively reconcile BTC=1.0 and refresh BTC mark
+    let (rec, _) = send_recv_skip_quotes(
+        &mut stdin,
+        &mut stdout,
+        &json!({
+            "op": "risk_reconcile",
+            "venue_positions": [{"symbol": "BTCUSDT", "horizon": "1m", "units": 1.0}],
+            "equity_usd": 10_000.0,
+            "now_ms": d1 + 25,
+            "accept_authoritative": true
+        }),
+        "risk_reconcile_result",
+    );
+    assert_eq!(rec["reason"], "reconciled");
+    let (mk, _) = send_recv_skip_quotes(
+        &mut stdin,
+        &mut stdout,
+        &json!({
+            "op": "risk_update_mark", "symbol": "BTCUSDT",
+            "mid_price": 1000.0, "quote_age_ms": 0, "now_ms": d1 + 25
+        }),
+        "risk_mark_result",
+    );
+    assert_eq!(mk["updated"], true);
+
+    let (metrics_before_b2a, _) =
+        send_recv_skip_quotes(&mut stdin, &mut stdout, &json!({"op": "risk_metrics"}), "risk_metrics");
+
+    // Guarded target on the SAME already-consumed close1 must be refused before any risk state mutation!
+    let (refused_close, _) = send_recv_skip_quotes(
+        &mut stdin,
+        &mut stdout,
+        &json!({
+            "op": "sim_target", "symbol": "BTCUSDT", "horizon": "1m",
+            "close_sec": close1, "decision_ms": d1 + 30, "weight": 0.2, "old_units": 1.0,
+            "risk": {"mid_price": 1000.0, "quote_age_ms": 0, "spread_bps": 1.0, "equity_usd": 10_000.0}
+        }),
+        "risk_decision",
+    );
+    assert_eq!(refused_close["allowed"], false);
+    assert_eq!(refused_close["reason"], "invalid_input");
+
+    let (metrics_after_b2a, _) =
+        send_recv_skip_quotes(&mut stdin, &mut stdout, &json!({"op": "risk_metrics"}), "risk_metrics");
+    assert_eq!(metrics_after_b2a["prometheus"], metrics_before_b2a["prometheus"]);
+
+    // Subsequent valid target on close1 + 1 approves and settles cleanly!
+    let (ok_btc2, _) = send_recv_skip_quotes(
+        &mut stdin,
+        &mut stdout,
+        &json!({
+            "op": "sim_target", "symbol": "BTCUSDT", "horizon": "1m",
+            "close_sec": close1 + 1, "decision_ms": d1 + 35, "weight": 0.2, "old_units": 1.0,
+            "risk": {"mid_price": 1000.0, "quote_age_ms": 0, "spread_bps": 1.0, "equity_usd": 10_000.0}
+        }),
+        "risk_decision",
+    );
+    assert_eq!(ok_btc2["allowed"], true);
+    assert_eq!(ok_btc2["approved_units"], 2.0);
+    let (fill2, _) = send_recv_skip_quotes(
+        &mut stdin,
+        &mut stdout,
+        &json!({
+            "op": "ws", "venue": "usdm", "recv_ms": d1 + 50,
+            "msg": {
+                "stream": "btcusdt@depth20@100ms",
+                "data": {"e": "depthUpdate", "E": d1 + 45, "s": "BTCUSDT", "u": 302,
+                         "b": [["999", "10"]], "a": [["1001", "10"]]}
+            }
+        }),
+        "sim_execution",
+    );
+    assert_eq!(fill2["status"], "filled");
+    assert_eq!(fill2["new_units"], 2.0);
+
+    // B2b: Tiny underflowing weight=1e-200 at mid=1000 (units*weight underflows to 0.0)
+    // must be refused before any risk state mutation, allowing a corrected SAME-close retry to settle!
+    let (metrics_before_b2b, _) =
+        send_recv_skip_quotes(&mut stdin, &mut stdout, &json!({"op": "risk_metrics"}), "risk_metrics");
+
+    let (refused_tiny, _) = send_recv_skip_quotes(
+        &mut stdin,
+        &mut stdout,
+        &json!({
+            "op": "sim_target", "symbol": "ETHUSDT", "horizon": "1m",
+            "close_sec": close1, "decision_ms": d1 + 55, "weight": 1e-200, "old_units": 0.0,
+            "risk": {"mid_price": 1000.0, "quote_age_ms": 0, "spread_bps": 1.0, "equity_usd": 10_000.0}
+        }),
+        "risk_decision",
+    );
+    assert_eq!(refused_tiny["allowed"], false);
+    assert_eq!(refused_tiny["reason"], "invalid_input");
+
+    let (metrics_after_b2b, _) =
+        send_recv_skip_quotes(&mut stdin, &mut stdout, &json!({"op": "risk_metrics"}), "risk_metrics");
+    assert_eq!(metrics_after_b2b["prometheus"], metrics_before_b2b["prometheus"]);
+
+    // Corrected retry on the EXACT SAME close1 succeeds and settles!
+    let (ok_eth, _) = send_recv_skip_quotes(
+        &mut stdin,
+        &mut stdout,
+        &json!({
+            "op": "sim_target", "symbol": "ETHUSDT", "horizon": "1m",
+            "close_sec": close1, "decision_ms": d1 + 60, "weight": 0.1, "old_units": 0.0,
+            "risk": {"mid_price": 1000.0, "quote_age_ms": 0, "spread_bps": 1.0, "equity_usd": 10_000.0}
+        }),
+        "risk_decision",
+    );
+    assert_eq!(ok_eth["allowed"], true);
+    assert_eq!(ok_eth["approved_units"], 1.0);
+    let (fill_eth, _) = send_recv_skip_quotes(
+        &mut stdin,
+        &mut stdout,
+        &json!({
+            "op": "ws", "venue": "usdm", "recv_ms": d1 + 75,
+            "msg": {
+                "stream": "ethusdt@depth20@100ms",
+                "data": {"e": "depthUpdate", "E": d1 + 70, "s": "ETHUSDT", "u": 303,
+                         "b": [["999", "10"]], "a": [["1001", "10"]]}
+            }
+        }),
+        "sim_execution",
+    );
+    assert_eq!(fill_eth["status"], "filled");
+    assert_eq!(fill_eth["new_units"], 1.0);
+
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
+}

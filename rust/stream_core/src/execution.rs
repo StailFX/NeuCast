@@ -190,6 +190,28 @@ impl Execution {
         Target::parse(intent).is_some()
     }
 
+    /// Stateful preflight verifying that `submit_with_approved_units` will
+    /// accept `intent` with `approved_units` without silently discarding it.
+    /// Checks envelope syntax, exact sign/magnitude compatibility (matching
+    /// Python `ExecutionJournal._validate` so tiny underflowing products like
+    /// `1e-200 * 1e-199 == 0.0` are rejected before mutation), and lane `close_sec`.
+    pub fn can_accept(&self, intent: &Value, approved_units: f64) -> bool {
+        if !approved_units.is_finite() {
+            return false;
+        }
+        let Some((symbol, hz, close, target)) = Target::parse(intent) else {
+            return false;
+        };
+        if !((approved_units == 0.0 && target.weight == 0.0)
+            || approved_units * target.weight > 0.0)
+        {
+            return false;
+        }
+        !self.lanes[symbol.index()][hz]
+            .close
+            .is_some_and(|last| last >= close)
+    }
+
     pub fn submit(&mut self, intent: &Value, now_ms: i64) -> Vec<Value> {
         self.submit_inner(intent, None, now_ms)
     }

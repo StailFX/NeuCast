@@ -553,8 +553,8 @@ def test_finding3_daemon_preserves_batch_order_and_recovers_from_rust_denial(tmp
     d.state = load_state(d.db)
     d.journal = ExecutionJournal(tmp_path / "state")
 
-    now_sec = int(time.time()) - 5
-    close1 = (now_sec // 60) * 60
+    close1 = 1_800_000_000
+    now_sec = close1 + 5
     decision_sec = now_sec + 0.1
     monkeypatch.setattr(daemon_mod.time, "time", lambda: decision_sec)
 
@@ -701,6 +701,190 @@ def test_finding6_stalled_writer_never_wedges_lock_reader_or_journal(tmp_path: P
         if d._rust_risk_mirror_task is not None and not d._rust_risk_mirror_task.done():
             d._rust_risk_mirror_task.cancel()
             await asyncio.gather(d._rust_risk_mirror_task, return_exceptions=True)
+
+    try:
+        asyncio.run(_run())
+    finally:
+        d.journal.close()
+        d.db.close()
+
+
+def test_b1_mixed_batch_real_rust_denial_and_next_fill_recovery(tmp_path: Path, monkeypatch) -> None:
+    """Exact RT1b B1 regression:
+    - max_orders_per_10s=1, Bar 1 has [BTC, ETH] at weight=0.1, mid=1000, spread=1.
+    - Test bridge injects spread_bps=26 on the first inline BTC target ONLY.
+    - Rust denies BTC (spread_circuit_breaker) and ETH reject_only returns diverged=True WITHOUT booking ETH.
+    - Journal is empty, Python & Rust metrics/positions/rate-slots match identically.
+    - Bar 2 (within same 10s window, fresh close, BTC weight=0.2, spread=1) is approved by both guards
+      and settles a real 2.0-unit SIM fill in ExecutionJournal with identical Python & Rust metrics!
+    """
+    from app.highfreq.stream import daemon as daemon_mod
+    from tests.test_stream_store_metrics import _signal
+
+    d = StreamingDaemon(
+        "postgresql://unused",
+        root=tmp_path / "state",
+        binary=_binary_path(),
+        sim_execution=True,
+        risk_guard=True,
+        rust_risk_guard=True,
+    )
+    d.risk = PreTradeRiskGuard(RiskLimits(max_orders_per_10s=1, max_quote_age_ms=2500), is_dry_run_only=True)
+    d.db = open_db(tmp_path / "state/stream.sqlite3")
+    d.state = load_state(d.db)
+    d.journal = ExecutionJournal(tmp_path / "state")
+
+    real_now_ms = int(time.time() * 1000)
+    close1 = (real_now_ms // 1000) - 10
+    close2 = close1 + 1
+    clock_sec = {"t": (real_now_ms - 80) / 1000.0}
+    monkeypatch.setattr(daemon_mod.time, "time", lambda: clock_sec["t"])
+
+    current_rows: list[dict[str, Any]] = [
+        _signal("1m", symbol="BTCUSDT", close_sec=close1, weight=0.1, pred_bps=20.0),
+        _signal("1m", symbol="ETHUSDT", close_sec=close1, weight=0.1, pred_bps=20.0),
+    ]
+    d.cache.evaluate_hft_bar_close = lambda *_a, **_kw: list(current_rows)  # type: ignore[method-assign]
+
+    async def _run() -> None:
+        async with StreamBridge(_binary_path()) as bridge:
+            fault_injected = {"done": False}
+            orig_send = bridge.send
+
+            async def fault_bridge_send(payload: dict[str, Any]) -> None:
+                msg = dict(payload)
+                if (
+                    not fault_injected["done"]
+                    and msg.get("op") == "sim_target"
+                    and msg.get("symbol") == "BTCUSDT"
+                    and isinstance(msg.get("risk"), dict)
+                ):
+                    fault_injected["done"] = True
+                    msg["risk"] = dict(msg["risk"], spread_bps=26.0)
+                await orig_send(msg)
+
+            bridge.send = fault_bridge_send  # type: ignore[method-assign]
+            d.bridge = bridge
+            await orig_send({"op": "go_live"})
+            await d._start_native(bridge)
+            assert d._rust_risk_active is True
+
+            # Seed live quotes for BTC and ETH at the current fresh second
+            quote_ts_sec = int(clock_sec["t"])
+            for sym in ("BTCUSDT", "ETHUSDT"):
+                await d._on_message({
+                    "type": "usdm_quote", "symbol": sym, "ts_sec": quote_ts_sec,
+                    "microprice": 1000.0, "spread_bps": 1.0, "mark_price": 1000.0,
+                    "funding_rate": 0.0, "next_funding_ms": (quote_ts_sec + 3600) * 1000,
+                })
+
+            # Bar 1: BTC (fault spread=26 in Rust) + ETH (rate-limited in Python -> reject_only in Rust)
+            await d._on_bar({"type": "bar_closed", "horizon": "1m", "close_sec": close1})
+            assert fault_injected["done"] is True
+
+            decisions1: list[dict[str, Any]] = []
+            for _ in range(16):
+                ev = await asyncio.wait_for(bridge.recv(), timeout=5)
+                assert ev is not None
+                await d._on_message(ev)
+                if ev.get("type") == "risk_decision":
+                    decisions1.append(ev)
+                if len(decisions1) == 2:
+                    break
+            assert len(decisions1) == 2
+            assert (decisions1[0]["symbol"], decisions1[0]["allowed"], decisions1[0]["reason"]) == (
+                "BTCUSDT", False, "spread_circuit_breaker",
+            )
+            assert (decisions1[1]["symbol"], decisions1[1]["allowed"], decisions1[1]["reason"], decisions1[1].get("diverged")) == (
+                "ETHUSDT", False, "unexpected_approval_divergence", True,
+            )
+
+            # After Bar 1: journal empty, ETH NOT booked, rate slots free, Python & Rust metrics byte-for-byte identical!
+            assert d.journal._pending == {}
+            assert d.journal.positions_units() == {}
+            assert d._risk_pending_units == {}
+            assert d.risk is not None and d.risk._positions == {}
+            assert len(d.risk._orders) == 0
+            await orig_send({"op": "risk_metrics"})
+            m1 = await asyncio.wait_for(bridge.recv(), timeout=5)
+            while m1 is not None and m1.get("type") != "risk_metrics":
+                await d._on_message(m1)
+                m1 = await asyncio.wait_for(bridge.recv(), timeout=5)
+            assert m1 is not None
+            assert m1["prometheus"] == d.risk.format_risk_metrics()
+            assert "neucast_stream_risk_approved_total 0\n" in m1["prometheus"]
+            assert 'neucast_stream_risk_rejected_total{reason="spread_circuit_breaker"} 1\n' in m1["prometheus"]
+            assert 'neucast_stream_risk_rejected_total{reason="rate_limit"} 0\n' in m1["prometheus"]
+
+            # Bar 2 (within SAME 10s window, fresh BTC close2, weight=0.2, clean spread=1.0)
+            clock_sec["t"] += 0.025
+            d2_ms = int(clock_sec["t"] * 1000)
+            current_rows[:] = [
+                _signal("1m", symbol="BTCUSDT", close_sec=close2, weight=0.2, pred_bps=20.0),
+            ]
+            await d._on_bar({"type": "bar_closed", "horizon": "1m", "close_sec": close2})
+
+            btc2_dec = None
+            for _ in range(16):
+                ev = await asyncio.wait_for(bridge.recv(), timeout=5)
+                assert ev is not None
+                await d._on_message(ev)
+                if ev.get("type") == "risk_decision":
+                    btc2_dec = ev
+                    break
+            assert btc2_dec is not None
+            assert (btc2_dec["symbol"], btc2_dec["allowed"], btc2_dec["approved_units"]) == ("BTCUSDT", True, 2.0)
+
+            # Deliver fresh USDM depth frame -> real 2.0-unit SIM fill!
+            clock_sec["t"] += 0.025
+            await orig_send({
+                "op": "ws",
+                "venue": "usdm",
+                "recv_ms": d2_ms + 20,
+                "msg": {
+                    "stream": "btcusdt@depth20@100ms",
+                    "data": {
+                        "e": "depthUpdate",
+                        "E": d2_ms + 15,
+                        "s": "BTCUSDT",
+                        "u": 401,
+                        "b": [["999", "10"]],
+                        "a": [["1001", "10"]],
+                    },
+                },
+            })
+            fill_ev = None
+            for _ in range(16):
+                ev = await asyncio.wait_for(bridge.recv(), timeout=5)
+                assert ev is not None
+                await d._on_message(ev)
+                if ev.get("type") == "sim_execution":
+                    fill_ev = ev
+                    break
+            assert fill_ev is not None
+            assert fill_ev["status"] == "filled"
+            assert fill_ev["new_units"] == pytest.approx(2.0)
+
+            # Wait for background mirror reconcile to flush, then compare final Python & Rust metrics!
+            if d._rust_risk_mirror_task is not None and not d._rust_risk_mirror_task.done():
+                await asyncio.wait_for(d._rust_risk_mirror_task, timeout=5)
+            await orig_send({"op": "risk_metrics"})
+            m2 = await asyncio.wait_for(bridge.recv(), timeout=5)
+            while m2 is not None and m2.get("type") != "risk_metrics":
+                await d._on_message(m2)
+                m2 = await asyncio.wait_for(bridge.recv(), timeout=5)
+            assert m2 is not None
+            assert d.journal._pending == {}
+            assert d.journal.positions_units() == {("BTCUSDT", "1m"): pytest.approx(2.0)}
+            assert d.risk._positions == {("BTCUSDT", "1m"): pytest.approx(2.0)}
+            assert len(d.risk._orders) == 1
+            assert m2["prometheus"] == d.risk.format_risk_metrics()
+            assert "neucast_stream_risk_approved_total 1\n" in m2["prometheus"]
+            assert "neucast_stream_risk_gross_notional_usd 2000.0\n" in m2["prometheus"]
+
+            if d._rust_risk_mirror_task is not None and not d._rust_risk_mirror_task.done():
+                d._rust_risk_mirror_task.cancel()
+                await asyncio.gather(d._rust_risk_mirror_task, return_exceptions=True)
 
     try:
         asyncio.run(_run())
