@@ -7,8 +7,7 @@ News are fetched from Yahoo Finance RSS / Google News RSS.
 
 import re
 import logging
-from datetime import datetime, timedelta
-from typing import Optional
+from datetime import datetime
 from dataclasses import dataclass, field
 
 import numpy as np

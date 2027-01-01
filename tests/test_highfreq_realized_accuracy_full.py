@@ -9,7 +9,6 @@ quote in a defence presentation.
 """
 from __future__ import annotations
 
-import pytest
 
 from app.highfreq.telegram_bot_worker import _format_accuracy_response
 

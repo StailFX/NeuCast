@@ -16,7 +16,6 @@ from __future__ import annotations
 
 import numpy as np
 import pandas as pd
-import pytest
 
 from app.highfreq.feature_pipeline_microstructure_v2 import (
     MICROSTRUCTURE_V2_FEATURE_COLUMNS,

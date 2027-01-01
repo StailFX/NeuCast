@@ -12,7 +12,7 @@ The HTTP / DB sides are exercised by the production smoke test
 from __future__ import annotations
 
 from datetime import datetime, timezone
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 from app.highfreq.telegram_bot_worker import (
     HELP_TEXT,

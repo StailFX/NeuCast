@@ -7,7 +7,6 @@ a regression here is caught at CI time.
 """
 from __future__ import annotations
 
-import asyncio
 
 import pytest
 

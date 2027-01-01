@@ -173,6 +173,52 @@
         { "expr": "neucast_arena_active_positions", "legendFormat": "{{horizon}} pos", "refId": "A" },
         { "expr": "neucast_arena_bars_processed_total", "legendFormat": "{{horizon}} bars", "refId": "B" }
       ]
+    },
+    {
+      "type": "row",
+      "id": 300,
+      "title": "High-Leverage Perpetual Futures League (SIM-ONLY · 10x Cross V5 · 20x Sniper · 50x Ultra-Sniper)",
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 31 }
+    },
+    {
+      "id": 301,
+      "type": "stat",
+      "title": "10x Cross V5 (SIM-ONLY)",
+      "gridPos": { "h": 4, "w": 8, "x": 0, "y": 32 },
+      "datasource": { "type": "prometheus", "uid": "prom-tokyo" },
+      "fieldConfig": { "defaults": { "unit": "currencyUSD", "decimals": 2 } },
+      "targets": [{ "expr": "neucast_hl_equity_usd{bot=\"v5_cross_10x\"}", "refId": "A" }]
+    },
+    {
+      "id": 302,
+      "type": "stat",
+      "title": "20x Isolated Sniper (SIM-ONLY)",
+      "gridPos": { "h": 4, "w": 8, "x": 8, "y": 32 },
+      "datasource": { "type": "prometheus", "uid": "prom-tokyo" },
+      "fieldConfig": { "defaults": { "unit": "currencyUSD", "decimals": 2 } },
+      "targets": [{ "expr": "neucast_hl_equity_usd{bot=\"sniper_20x\"}", "refId": "A" }]
+    },
+    {
+      "id": 303,
+      "type": "stat",
+      "title": "50x Ultra-Sniper (SIM-ONLY)",
+      "gridPos": { "h": 4, "w": 8, "x": 16, "y": 32 },
+      "datasource": { "type": "prometheus", "uid": "prom-tokyo" },
+      "fieldConfig": { "defaults": { "unit": "currencyUSD", "decimals": 2 } },
+      "targets": [{ "expr": "neucast_hl_equity_usd{bot=\"sniper_50x\"}", "refId": "A" }]
+    },
+    {
+      "id": 304,
+      "type": "timeseries",
+      "title": "High-Leverage League Return, Drawdown & Liquidations (SIM-ONLY)",
+      "gridPos": { "h": 8, "w": 24, "x": 0, "y": 36 },
+      "datasource": { "type": "prometheus", "uid": "prom-tokyo" },
+      "fieldConfig": { "defaults": { "decimals": 2 } },
+      "targets": [
+        { "expr": "neucast_hl_return_pct", "legendFormat": "{{bot}} return %", "refId": "A" },
+        { "expr": "neucast_hl_max_dd_pct", "legendFormat": "{{bot}} max DD %", "refId": "B" },
+        { "expr": "neucast_hl_liquidations_total", "legendFormat": "{{bot}} liquidations", "refId": "C" }
+      ]
     }
   ]
 }

@@ -422,7 +422,7 @@ def cmd_search(args) -> int:
     # Top-10 print.
     print()
     print("=" * 80)
-    print(f"Top-10 completed trials (lower obj = better)")
+    print("Top-10 completed trials (lower obj = better)")
     print("=" * 80)
     completed.sort(key=lambda t: t.value if t.value is not None else 1e9)
     for i, t in enumerate(completed[:10], 1):

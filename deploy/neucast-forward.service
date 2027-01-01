@@ -1,0 +1,23 @@
+[Unit]
+Description=NeuCast forward HFT and Sniper V2 (SIM-ONLY)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=stailfx
+Group=stailfx
+WorkingDirectory=/opt/neucast
+EnvironmentFile=/etc/neucast/forward.env
+Environment=OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1
+ExecStart=/opt/neucast/venv/bin/python -B -m app.highfreq.forward_runner --prom-out /var/lib/node_exporter/textfile_collector/neucast_forward.prom
+StateDirectory=neucast-forward
+StateDirectoryMode=0750
+TimeoutStartSec=50
+MemoryMax=600M
+Nice=10
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/node_exporter/textfile_collector

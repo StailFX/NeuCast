@@ -30,15 +30,14 @@ import os
 import re
 import time
 
-import numpy as np
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 
 import pandas as pd
-from fastapi import APIRouter, Depends, HTTPException, Request
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi import APIRouter, Depends, HTTPException
+from fastapi.responses import JSONResponse
 from fastapi.templating import Jinja2Templates
 from sqlalchemy import text
 from sqlalchemy.exc import ProgrammingError, OperationalError
@@ -96,7 +95,7 @@ def _validate_symbol(symbol: str | None) -> str:
     if not _SYMBOL_RE.match(s):
         raise HTTPException(
             status_code=400,
-            detail=f"invalid symbol; expected uppercase ALPHA{{2,12}}USDT",
+            detail="invalid symbol; expected uppercase ALPHA{2,12}USDT",
         )
     return s
 
@@ -2649,12 +2648,9 @@ def get_conditional_accuracy(
     except ImportError:
         _binomtest = None
 
-    # Confidence thresholds → "abs(prob_up - 0.5) >= threshold". Each
-    # bucket is the FULL set of bars at-or-above that confidence
-    # (nested, not exclusive).
-    THRESHOLDS = [0.05, 0.10, 0.15]   # = prob ≥ 0.55 / 0.60 / 0.65
-    LABELS = ["conf_55", "conf_60", "conf_65"]
-
+    # Confidence thresholds → "abs(prob_up - 0.5) >= threshold" (0.05 / 0.10 / 0.15
+    # corresponding to prob ≥ 0.55 / 0.60 / 0.65). Each bucket is the FULL set of bars
+    # at-or-above that confidence (nested, not exclusive).
     # Code-review H-4perf (2026-05-04): single SQL pass with three
     # parallel COUNT(...) FILTER aggregates instead of three separate
     # full-table scans (was: for label, t in zip(LABELS, THRESHOLDS):
@@ -2982,7 +2978,6 @@ def get_reliability_diagram(
 
     Returns 200 always; DB error degrades to ``ok=False``.
     """
-    import math
 
     if not (3 <= n_bins <= 30):
         n_bins = 10

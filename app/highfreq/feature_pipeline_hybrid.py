@@ -62,10 +62,65 @@ def _peer_columns(peer_symbol: str) -> list[str]:
     ]
 
 
+def _bar_grid(
+    idx: pd.DatetimeIndex, step: pd.Timedelta | None
+) -> tuple[pd.DatetimeIndex, pd.Timedelta | None]:
+    """Return the working grid and, only if gaps were compressed, its true step."""
+    if len(idx) < 2 or idx.hasnans:
+        return idx, None
+    deltas = idx[1:] - idx[:-1]
+    if step is None:
+        step = deltas.min()  # sorted, unique UTC timestamps
+    if (deltas == step).all():
+        return idx, None
+    if (deltas % step != pd.Timedelta(0)).any():
+        # Off-grid observations must not disappear during reindexing.
+        return idx, None
+
+    # Keep the last 65 missing slots before each restart. This covers the
+    # longest rolling window (60 one-bar returns) and every fixed lag.
+    widths = (deltas // step).to_numpy()
+    if widths.max() <= 66:
+        return pd.date_range(idx[0], idx[-1], freq=step, name=idx.name), None
+    widths = np.minimum(widths, 66)
+    ends = widths.cumsum()
+    offsets = np.repeat(ends, widths) - np.arange(1, ends[-1] + 1)
+    grid = idx[:1].append(idx[1:].repeat(widths) - offsets * step)
+    return grid, step
+
+
+def _ema(
+    close: pd.Series, span: int, compressed_step: pd.Timedelta | None
+) -> pd.Series:
+    if compressed_step is None:
+        return close.ewm(span=span, adjust=False).mean()
+
+    # pandas adjust=False, ignore_na=False decays the previous observation's
+    # weight on every slot, then normalizes it when a new close arrives.
+    alpha = 2.0 / (span + 1)
+    elapsed = (close.index[1:] - close.index[:-1]) // compressed_step
+    values = close.to_numpy()
+    result = np.empty(len(close))
+    mean = np.nan
+    weight = 1.0
+    for i, value in enumerate(values):
+        if i:
+            weight *= (1.0 - alpha) ** int(elapsed[i - 1])
+        if np.isfinite(value):
+            if np.isnan(mean):
+                mean = value
+            elif mean != value:
+                mean = (weight * mean + alpha * value) / (weight + alpha)
+            weight = 1.0
+        result[i] = mean
+    return pd.Series(result, index=close.index)
+
+
 def build_hybrid_microstructure_features(
     df_bars: pd.DataFrame,
     *,
     peer_bars: dict[str, pd.DataFrame] | None = None,
+    bar_seconds: int | None = None,
 ) -> pd.DataFrame:
     """Build strictly causal hybrid microstructure + TA + cross-asset features.
 
@@ -79,7 +134,16 @@ def build_hybrid_microstructure_features(
     peer_bars:
         Optional mapping ``{peer_symbol: peer_bar_df}`` for causal cross-asset
         lead-lag features. Aligned strictly on exact bar timestamp ``minute``.
+    bar_seconds:
+        Positive bar duration. Supply it when a prefix may contain no adjacent
+        bars, otherwise the smallest positive UTC delta determines the grid.
     """
+    step = None
+    if bar_seconds is not None:
+        if int(bar_seconds) <= 0:
+            raise ValueError("bar_seconds must be positive")
+        step = pd.Timedelta(seconds=int(bar_seconds))
+
     if df_bars.empty:
         cols = list(HYBRID_BASE_COLUMNS)
         if peer_bars:
@@ -87,9 +151,18 @@ def build_hybrid_microstructure_features(
                 cols.extend(_peer_columns(psym))
         return pd.DataFrame(columns=cols)
 
-    df = df_bars.copy().sort_values("minute").reset_index(drop=True)
-    idx = pd.DatetimeIndex(pd.to_datetime(df["minute"], utc=True))
-    df.index = idx
+    df = df_bars.copy().sort_values("minute", kind="stable").reset_index(drop=True)
+    orig_idx = pd.DatetimeIndex(pd.to_datetime(df["minute"], utc=True))
+    df.index = orig_idx
+    # Strings with different UTC offsets may sort out of chronological order.
+    if not orig_idx.is_monotonic_increasing:
+        df = df.sort_index(kind="stable")
+    if orig_idx.has_duplicates:
+        df = df[~df.index.duplicated(keep="last")]
+    idx, compressed_step = _bar_grid(df.index, step)
+    expanded = len(idx) > len(df)
+    if expanded:
+        df = df.reindex(idx)
 
     c = df["microprice_close"].astype(float)
     o = df["microprice_open"].astype(float)
@@ -128,8 +201,8 @@ def build_hybrid_microstructure_features(
     f["ret_3"] = (c / c.shift(3) - 1.0) * 1e4
     f["ret_10"] = (c / c.shift(10) - 1.0) * 1e4
     f["ret_30"] = (c / c.shift(30) - 1.0) * 1e4
-    f["ema5_dist"] = (c / c.ewm(span=5, adjust=False).mean() - 1.0) * 1e4
-    f["ema20_dist"] = (c / c.ewm(span=20, adjust=False).mean() - 1.0) * 1e4
+    f["ema5_dist"] = (c / _ema(c, 5, compressed_step) - 1.0) * 1e4
+    f["ema20_dist"] = (c / _ema(c, 20, compressed_step) - 1.0) * 1e4
     f["rv_10"] = r1.rolling(10, min_periods=3).std()
     f["rv_60"] = r1.rolling(60, min_periods=10).std()
     f["vol_ratio"] = f["rv_10"] / f["rv_60"].clip(lower=1e-6)
@@ -147,8 +220,11 @@ def build_hybrid_microstructure_features(
                 for col in _peer_columns(psym):
                     f[col] = 0.0
                 continue
-            p_copy = pdf.copy().sort_values("minute")
+            p_copy = pdf.copy().sort_values("minute", kind="stable")
             p_copy.index = pd.DatetimeIndex(pd.to_datetime(p_copy["minute"], utc=True))
+            if p_copy.index.has_duplicates:
+                p_copy = p_copy[~p_copy.index.duplicated(keep="last")]
+            # Include peer observations even in missing target slots.
             p_aligned = p_copy.reindex(idx)
             pc = p_aligned["microprice_close"].astype(float)
             pr1 = (pc / pc.shift(1) - 1.0) * 1e4
@@ -160,5 +236,7 @@ def build_hybrid_microstructure_features(
             f[f"{pref}_depth"] = p_aligned["depth_imb_last"].astype(float)
             f[f"{pref}_ofi"] = p_aligned["ofi_sum"].astype(float)
 
+    if expanded or orig_idx.has_duplicates or not orig_idx.is_monotonic_increasing:
+        f = f.reindex(orig_idx)
     f = f.reset_index(drop=True)
     return f.replace([np.inf, -np.inf], np.nan).fillna(0.0)

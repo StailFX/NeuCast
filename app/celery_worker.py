@@ -2,9 +2,7 @@
 Celery worker for NeuCast — runs heavy prediction tasks in background.
 """
 import os
-import json
 import hashlib
-import pickle
 import logging
 import numpy as np
 import pandas as pd

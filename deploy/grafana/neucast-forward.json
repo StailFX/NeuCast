@@ -1,0 +1,742 @@
+{
+  "uid": "neucast-forward",
+  "title": "NeuCast · USDM HFT V2 & Streaming V3 Native · SIM-ONLY",
+  "tags": [
+    "neucast",
+    "paper-trading",
+    "streaming-v3"
+  ],
+  "timezone": "utc",
+  "schemaVersion": 39,
+  "version": 3,
+  "refresh": "30s",
+  "time": {
+    "from": "now-24h",
+    "to": "now"
+  },
+  "panels": [
+    {
+      "type": "timeseries",
+      "id": 1,
+      "title": "Sniper V2 · equity incl. estimated closing costs",
+      "gridPos": {
+        "x": 0,
+        "y": 0,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "currencyUSD",
+          "decimals": 2
+        }
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prom-tokyo"
+      },
+      "targets": [
+        {
+          "expr": "neucast_forward_equity_usd{bot=~\"sniper_v2_.*\"}",
+          "legendFormat": "{{bot}}",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "id": 2,
+      "title": "Sniper V2 · open positions and exits",
+      "gridPos": {
+        "x": 12,
+        "y": 0,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "decimals": 2
+        }
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prom-tokyo"
+      },
+      "targets": [
+        {
+          "expr": "neucast_forward_open",
+          "legendFormat": "{{bot}} open",
+          "refId": "A"
+        },
+        {
+          "expr": "neucast_forward_n_trades",
+          "legendFormat": "{{bot}} closed",
+          "refId": "B"
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "id": 3,
+      "title": "1m · simulated fees on identical USDM fills · PnL",
+      "gridPos": {
+        "x": 0,
+        "y": 8,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "currencyUSD",
+          "decimals": 2
+        }
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prom-tokyo"
+      },
+      "targets": [
+        {
+          "expr": "neucast_forward_equity_usd{bot=\"books_1m\"} - 10000",
+          "legendFormat": "{{tier}}",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "id": 4,
+      "title": "5m · simulated fees on identical USDM fills · PnL",
+      "gridPos": {
+        "x": 12,
+        "y": 8,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "currencyUSD",
+          "decimals": 2
+        }
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prom-tokyo"
+      },
+      "targets": [
+        {
+          "expr": "neucast_forward_equity_usd{bot=\"books_5m\"} - 10000",
+          "legendFormat": "{{tier}}",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "id": 5,
+      "title": "15m · simulated fees on identical USDM fills · PnL",
+      "gridPos": {
+        "x": 0,
+        "y": 16,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "currencyUSD",
+          "decimals": 2
+        }
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prom-tokyo"
+      },
+      "targets": [
+        {
+          "expr": "neucast_forward_equity_usd{bot=\"books_15m\"} - 10000",
+          "legendFormat": "{{tier}}",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "id": 6,
+      "title": "HFT cost gate · simulated 2 bp per side · PnL",
+      "gridPos": {
+        "x": 12,
+        "y": 16,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "currencyUSD",
+          "decimals": 2
+        }
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prom-tokyo"
+      },
+      "targets": [
+        {
+          "expr": "neucast_forward_equity_usd{bot=~\"gated_.*\",tier=\"maker\"} - 10000",
+          "legendFormat": "{{bot}}",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "id": 7,
+      "title": "HFT · before costs, spread and slippage",
+      "gridPos": {
+        "x": 0,
+        "y": 24,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "currencyUSD",
+          "decimals": 2
+        }
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prom-tokyo"
+      },
+      "targets": [
+        {
+          "expr": "neucast_forward_gross_pnl_usd{bot=~\"books_.*\"}",
+          "legendFormat": "{{bot}} gross_pnl",
+          "refId": "A"
+        },
+        {
+          "expr": "neucast_forward_spread_usd{bot=~\"books_.*\"}",
+          "legendFormat": "{{bot}} spread",
+          "refId": "B"
+        },
+        {
+          "expr": "neucast_forward_slippage_usd{bot=~\"books_.*\"}",
+          "legendFormat": "{{bot}} slippage",
+          "refId": "C"
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "id": 8,
+      "title": "Sniper V2 · cumulative rejection counts",
+      "gridPos": {
+        "x": 12,
+        "y": 24,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "decimals": 2
+        }
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prom-tokyo"
+      },
+      "targets": [
+        {
+          "expr": "neucast_forward_rejected",
+          "legendFormat": "{{bot}} {{reason}}",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "id": 9,
+      "title": "HFT · fills and expired signals",
+      "gridPos": {
+        "x": 0,
+        "y": 32,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "decimals": 2
+        }
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prom-tokyo"
+      },
+      "targets": [
+        {
+          "expr": "neucast_forward_n_fills",
+          "legendFormat": "{{bot}} filled",
+          "refId": "A"
+        },
+        {
+          "expr": "neucast_forward_n_expired",
+          "legendFormat": "{{bot}} expired",
+          "refId": "B"
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "id": 10,
+      "title": "USDM data age and last decision-to-fill latency",
+      "gridPos": {
+        "x": 12,
+        "y": 32,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "decimals": 2
+        }
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prom-tokyo"
+      },
+      "targets": [
+        {
+          "expr": "time() - neucast_forward_quote_seconds",
+          "legendFormat": "{{symbol}} age",
+          "refId": "A"
+        },
+        {
+          "expr": "neucast_forward_last_lag_seconds",
+          "legendFormat": "{{bot}} lag",
+          "refId": "B"
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "id": 11,
+      "title": "Time since decision · each horizon",
+      "gridPos": {
+        "x": 0,
+        "y": 40,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "decimals": 2
+        }
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prom-tokyo"
+      },
+      "targets": [
+        {
+          "expr": "time() - neucast_forward_decision_seconds",
+          "legendFormat": "{{horizon}}",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "id": 12,
+      "title": "V5 ×10 stress · coverage and unknown history",
+      "gridPos": {
+        "x": 12,
+        "y": 40,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "decimals": 2
+        }
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prom-tokyo"
+      },
+      "targets": [
+        {
+          "expr": "neucast_hl_cross_stress_covered_bars",
+          "legendFormat": "covered",
+          "refId": "A"
+        },
+        {
+          "expr": "neucast_hl_cross_stress_unknown_bars",
+          "legendFormat": "unknown",
+          "refId": "B"
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "id": 13,
+      "title": "Streaming V3 · End-to-End Native SIM Execution Latency vs 1s Proxy",
+      "gridPos": {
+        "x": 0,
+        "y": 48,
+        "w": 12,
+        "h": 8
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prom-tokyo"
+      },
+      "targets": [
+        {
+          "expr": "neucast_stream_sim_close_to_quote_seconds{symbol=~\".+\",horizon=~\".+\"}",
+          "legendFormat": "{{symbol}} {{horizon}} close→quote",
+          "refId": "A"
+        },
+        {
+          "expr": "neucast_stream_sim_decision_to_quote_seconds{symbol=~\".+\",horizon=~\".+\"}",
+          "legendFormat": "{{symbol}} {{horizon}} decision→quote",
+          "refId": "B"
+        },
+        {
+          "expr": "neucast_stream_sim_close_to_observed_seconds{symbol=~\".+\",horizon=~\".+\"}",
+          "legendFormat": "{{symbol}} {{horizon}} close→observed",
+          "refId": "C"
+        },
+        {
+          "expr": "neucast_stream_candle_to_fill_lag_seconds",
+          "legendFormat": "1s proxy {{bot}} candle→fill",
+          "refId": "D"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "decimals": 3
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table"
+        }
+      }
+    },
+    {
+      "type": "timeseries",
+      "id": 14,
+      "title": "Streaming V3 · Native SIM Execution Outcomes",
+      "gridPos": {
+        "x": 12,
+        "y": 48,
+        "w": 12,
+        "h": 8
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prom-tokyo"
+      },
+      "targets": [
+        {
+          "expr": "neucast_stream_sim_filled_total",
+          "legendFormat": "filled",
+          "refId": "A"
+        },
+        {
+          "expr": "neucast_stream_sim_expired_total",
+          "legendFormat": "expired",
+          "refId": "B"
+        },
+        {
+          "expr": "neucast_stream_sim_insufficient_depth_total",
+          "legendFormat": "insufficient_depth",
+          "refId": "C"
+        },
+        {
+          "expr": "neucast_stream_sim_noop_total",
+          "legendFormat": "noop",
+          "refId": "D"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "decimals": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table"
+        }
+      }
+    },
+    {
+      "type": "timeseries",
+      "id": 15,
+      "title": "Streaming V3 · Hot-Path Decision, Inference & Rust Feature Latency",
+      "gridPos": {
+        "x": 0,
+        "y": 56,
+        "w": 12,
+        "h": 8
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prom-tokyo"
+      },
+      "targets": [
+        {
+          "expr": "neucast_stream_decision_lag_p50_seconds",
+          "legendFormat": "{{horizon}} decision lag p50",
+          "refId": "A"
+        },
+        {
+          "expr": "neucast_stream_decision_lag_p95_seconds",
+          "legendFormat": "{{horizon}} decision lag p95",
+          "refId": "B"
+        },
+        {
+          "expr": "neucast_stream_infer_latency_seconds",
+          "legendFormat": "{{horizon}} model infer",
+          "refId": "C"
+        },
+        {
+          "expr": "neucast_stream_feature_seconds",
+          "legendFormat": "{{horizon}} Rust feature build",
+          "refId": "D"
+        },
+        {
+          "expr": "neucast_stream_evaluation_seconds{path=\"rust\"}",
+          "legendFormat": "{{horizon}} Rust evaluation",
+          "refId": "E"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "decimals": 4
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table"
+        }
+      }
+    },
+    {
+      "type": "timeseries",
+      "id": 16,
+      "title": "V2 Stage Latency & V2/V3 Rust Shadow Latency",
+      "gridPos": {
+        "x": 12,
+        "y": 56,
+        "w": 12,
+        "h": 8
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prom-tokyo"
+      },
+      "targets": [
+        {
+          "expr": "neucast_forward_latency_seconds{stage=~\".+\"}",
+          "legendFormat": "V2 {{stage}}",
+          "refId": "A"
+        },
+        {
+          "expr": "neucast_forward_rust_shadow_latency_seconds",
+          "legendFormat": "V2 Rust shadow",
+          "refId": "B"
+        },
+        {
+          "expr": "neucast_stream_rust_shadow_latency_seconds",
+          "legendFormat": "V3 Rust shadow",
+          "refId": "C"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "decimals": 4
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table"
+        }
+      }
+    },
+    {
+      "type": "timeseries",
+      "id": 17,
+      "title": "V2 & V3 · Rust Shadow Mismatches",
+      "gridPos": {
+        "x": 0,
+        "y": 64,
+        "w": 12,
+        "h": 8
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prom-tokyo"
+      },
+      "targets": [
+        {
+          "expr": "neucast_forward_n_shadow_mismatches",
+          "legendFormat": "V2 cumulative mismatches",
+          "refId": "A"
+        },
+        {
+          "expr": "neucast_stream_n_shadow_mismatches",
+          "legendFormat": "V3 cumulative mismatches",
+          "refId": "B"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "decimals": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table"
+        }
+      }
+    },
+    {
+      "type": "timeseries",
+      "id": 18,
+      "title": "Streaming V3 · 1s Proxy HFT & Sniper PnL",
+      "gridPos": {
+        "x": 12,
+        "y": 64,
+        "w": 12,
+        "h": 8
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prom-tokyo"
+      },
+      "targets": [
+        {
+          "expr": "neucast_stream_equity_usd{bot=~\"books_.*\",tier=\"maker\"} - 10000",
+          "legendFormat": "{{bot}} maker",
+          "refId": "A"
+        },
+        {
+          "expr": "neucast_stream_equity_usd{bot=~\"gated_.*\",tier=\"maker\"} - 10000",
+          "legendFormat": "{{bot}} maker",
+          "refId": "B"
+        },
+        {
+          "expr": "neucast_stream_equity_usd{bot=~\"sniper_v2_.*\",tier=\"taker\"} - 10000",
+          "legendFormat": "{{bot}} taker",
+          "refId": "C"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "currencyUSD",
+          "decimals": 2
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table"
+        }
+      }
+    },
+    {
+      "type": "timeseries",
+      "id": 19,
+      "title": "Streaming V3 · 1s Proxy Quote & Decision Age",
+      "gridPos": {
+        "x": 0,
+        "y": 72,
+        "w": 12,
+        "h": 8
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prom-tokyo"
+      },
+      "targets": [
+        {
+          "expr": "time() - neucast_stream_quote_seconds",
+          "legendFormat": "{{symbol}} quote age",
+          "refId": "A"
+        },
+        {
+          "expr": "time() - neucast_stream_decision_seconds",
+          "legendFormat": "{{horizon}} decision age",
+          "refId": "B"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "decimals": 2
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table"
+        }
+      }
+    },
+    {
+      "type": "timeseries",
+      "id": 20,
+      "title": "Streaming V3 · 1s Proxy Fills & Expired Signals",
+      "gridPos": {
+        "x": 12,
+        "y": 72,
+        "w": 12,
+        "h": 8
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prom-tokyo"
+      },
+      "targets": [
+        {
+          "expr": "neucast_stream_n_fills",
+          "legendFormat": "{{bot}} filled",
+          "refId": "A"
+        },
+        {
+          "expr": "neucast_stream_n_expired",
+          "legendFormat": "{{bot}} expired",
+          "refId": "B"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "decimals": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table"
+        }
+      }
+    }
+  ]
+}

@@ -3,14 +3,14 @@
 Eliminates Python/numpy/scikit-learn pickle incompatibilities and pickle RCE
 risks by serializing ONLY:
   1. ``model.cbm``    — Native CatBoost binary format (portable arm64 <-> x86_64)
-  2. ``bundle.json``  — Exact z-score scaler, L2 LogReg weights, isotonic
-                        calibration knots (evaluated via ``np.interp``),
+  2. ``bundle.json``  — Exact z-score scaler, L2 LogReg weights, calibration
+                        parameters (isotonic knots, Platt or temperature),
                         split-conformal return-bps bounds, hysteresis thresholds,
                         and 101-quantile reference feature ECDFs for ``median_ks``
                         drift monitoring.
-  3. ``manifest.json``— Cryptographic SHA-256 digests of ``model.cbm`` and
-                        ``bundle.json`` verified prior to model load, plus
-                        out-of-sample evaluation metrics.
+  3. ``trees.json``   — Compact float splits and leaves for native SIM inference.
+  4. ``manifest.json``— SHA-256 digests verified before loading (trees optional
+                        for legacy bundles), plus out-of-sample metrics.
 """
 from __future__ import annotations
 
@@ -19,6 +19,7 @@ import json
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
 import numpy as np
@@ -32,6 +33,36 @@ QUANTILE_GRID: np.ndarray = np.linspace(0.0, 1.0, 101)
 
 def _sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
+
+
+def export_catboost_trees_json(cb_model: CatBoostClassifier, out_path: Path) -> str:
+    """Atomically publish only the binary float-tree data needed by stream-core."""
+    with TemporaryDirectory(dir=out_path.parent) as temp:
+        raw = Path(temp) / "catboost.json"
+        cb_model.save_model(str(raw), format="json")
+        doc = json.loads(raw.read_bytes())
+        trees = []
+        for tree in doc.get("oblivious_trees", []):
+            splits = []
+            # CatBoost can serialize a constant tree with null splits.
+            for split in tree.get("splits") or []:
+                if split.get("split_type") != "FloatFeature":
+                    raise ValueError("Only FloatFeature splits are supported")
+                splits.append({
+                    "float_feature_index": int(split["float_feature_index"]),
+                    "border": float(split["border"]),
+                })
+            trees.append({"splits": splits, "leaf_values": [float(v) for v in tree["leaf_values"]]})
+        compact = {
+            "schema": "neucast.catboost_oblivious.v1",
+            "scale_and_bias": doc.get("scale_and_bias", [1.0, [0.0]]),
+            "oblivious_trees": trees,
+        }
+        data = json.dumps(compact, allow_nan=False, separators=(",", ":")).encode("utf-8")
+        staged = Path(temp) / "trees.json"
+        staged.write_bytes(data)
+        staged.replace(out_path)
+        return _sha256_bytes(data)
 
 
 def _expected_calibration_error(y_true: np.ndarray, prob: np.ndarray, n_bins: int = 10) -> float:
@@ -159,6 +190,80 @@ def build_symbol_features_and_targets(
     return X_all, meta
 
 
+def _logit(raw: np.ndarray) -> np.ndarray:
+    p = np.clip(np.asarray(raw, dtype=float), 1e-4, 1 - 1e-4)
+    return np.log(p / (1 - p))
+
+
+def fit_platt_calibration(p_raw: np.ndarray, y: np.ndarray) -> tuple[float, float]:
+    """Fit on validation probabilities only."""
+    from sklearn.linear_model import LogisticRegression
+
+    p_raw = np.asarray(p_raw, dtype=float).reshape(-1)
+    y = np.asarray(y, dtype=float).reshape(-1)
+    if p_raw.size != y.size:
+        raise ValueError("Platt probabilities and labels must have the same length")
+    valid = np.isfinite(p_raw) & np.isfinite(y) & ((y == 0) | (y == 1))
+    y_valid = y[valid]
+    if not y_valid.size:
+        return 1.0, 0.0
+    if np.unique(y_valid).size < 2:
+        # _logit clips the constant class probability away from zero and one.
+        return 0.0, float(_logit(np.array([y_valid.mean()]))[0])
+
+    fit = LogisticRegression(C=5.0).fit(_logit(p_raw[valid]).reshape(-1, 1), y_valid)
+    return float(fit.coef_[0, 0]), float(fit.intercept_[0])
+
+
+def _real_scale_element(value: Any) -> bool:
+    # NumPy otherwise promotes mixed booleans and numbers to a numeric dtype.
+    if isinstance(value, (list, tuple)):
+        return all(_real_scale_element(item) for item in value)
+    return (isinstance(value, (int, float, np.number))
+            and not isinstance(value, (bool, np.bool_, np.complexfloating)))
+
+
+def _realized_scale_array(value: Any) -> np.ndarray:
+    if isinstance(value, (bool, np.bool_, str, bytes)) or (
+        isinstance(value, (list, tuple)) and not _real_scale_element(value)
+    ):
+        raise ValueError("realized_abs_bps must contain real numbers")
+    raw = np.asarray(value)
+    if (raw.dtype == bool or not np.issubdtype(raw.dtype, np.number)
+            or np.issubdtype(raw.dtype, np.complexfloating)):
+        raise ValueError("realized_abs_bps must contain real numbers")
+    scale = raw.astype(float, copy=False)
+    if not np.all(np.isfinite(scale) & (scale > 0)):
+        raise ValueError("realized_abs_bps must be finite and positive")
+    return scale
+
+
+def _calibration_type(spec: dict[str, Any]) -> str:
+    mode = spec.get("calibration_type", "isotonic")
+    if mode == "isotonic":
+        return mode
+    if mode not in ("platt", "temperature"):
+        raise ValueError(f"Unknown calibration_type: {mode!r}")
+    for key in (("platt_a", "platt_b") if mode == "platt" else ("temp_T",)):
+        value = spec.get(key)
+        if type(value) not in (int, float) or not np.isfinite(value) or (key == "temp_T" and value <= 0):
+            raise ValueError(f"Invalid {key}")
+    return mode
+
+
+def _calibrate(raw: np.ndarray, spec: dict[str, Any]) -> np.ndarray:
+    mode = _calibration_type(spec)
+    if mode == "isotonic":
+        return np.clip(np.interp(raw, spec["isotonic_x"], spec["isotonic_y"]), 0.01, 0.99)
+    logit = _logit(raw)
+    with np.errstate(over="ignore"):
+        if mode == "platt":
+            z = spec["platt_a"] * logit + spec["platt_b"]
+        else:
+            z = logit / spec["temp_T"]
+    return np.clip(1 / (1 + np.exp(-np.clip(z, -30, 30))), 1e-4, 1 - 1e-4)
+
+
 @dataclass
 class PortableHFTBundle:
     """Loaded portable HFT model bundle ready for fast pickle-free inference."""
@@ -181,21 +286,47 @@ class PortableHFTBundle:
             raise ValueError(f"SHA-256 mismatch on {bdir / 'model.cbm'}")
         if _sha256_bytes(spec_bytes) != manifest["files"]["bundle_json_sha256"]:
             raise ValueError(f"SHA-256 mismatch on {bdir / 'bundle.json'}")
+        if "trees_json_sha256" in manifest["files"]:
+            trees = bdir / "trees.json"
+            if _sha256_bytes(trees.read_bytes()) != manifest["files"]["trees_json_sha256"]:
+                raise ValueError(f"SHA-256 mismatch on {trees}")
 
         spec = json.loads(spec_bytes.decode("utf-8"))
+        _calibration_type(spec)
         cb = CatBoostClassifier()
         cb.load_model(str(bdir / "model.cbm"))
         return cls(bundle_dir=bdir, manifest=manifest, spec=spec, cb_model=cb)
+
+    @classmethod
+    def ensure_trees_json(cls, bundle_dir: str | Path) -> Path:
+        """Backfill a verified legacy bundle without changing its manifest."""
+        bundle = cls.load(bundle_dir)
+        path = bundle.bundle_dir / "trees.json"
+        if not path.exists():
+            export_catboost_trees_json(bundle.cb_model, path)
+        return path
 
     @property
     def feature_columns(self) -> list[str]:
         return list(self.spec["feature_columns"])
 
     def predict_proba_up(self, X_df: pd.DataFrame) -> np.ndarray:
-        """Return calibrated P(up) in [0, 1] using CatBoost + L2 LogReg + Isotonic knots."""
-        cols = self.feature_columns
-        X = X_df[cols].to_numpy(dtype=float)
-        X = np.nan_to_num(X, nan=0.0, posinf=0.0, neginf=0.0)
+        """Return calibrated P(up) in [0, 1] using the calibrated CatBoost + L2 LogReg blend."""
+        return self.predict_proba_up_array(X_df[self.feature_columns].to_numpy(dtype=float))
+
+    def predict_proba_up_array(self, values: np.ndarray) -> np.ndarray:
+        """Score one row or a batch in the exact order of feature_columns."""
+        X = np.asarray(values, dtype=float)
+        # Only V3 supplies a 1D vector. Preserve CatBoost defaults for
+        # DataFrame callers and 2D batches, even those containing one row.
+        single_vector = X.ndim == 1
+        if single_vector:
+            X = X[None, :]
+        width = len(self.spec["feature_columns"])
+        if X.ndim != 2 or X.shape[1] != width:
+            raise ValueError(f"Expected shape (n, {width}), got {X.shape}")
+        if not np.isfinite(X).all():
+            X = np.nan_to_num(X, nan=0.0, posinf=0.0, neginf=0.0)
 
         mean = np.asarray(self.spec["scaler_mean"], dtype=float)
         std = np.asarray(self.spec["scaler_std"], dtype=float)
@@ -206,17 +337,22 @@ class PortableHFTBundle:
         logits = np.clip(X_z @ coef + intercept, -30.0, 30.0)
         p_lr = 1.0 / (1.0 + np.exp(-logits))
 
-        p_cb = np.asarray(self.cb_model.predict_proba(X)[:, 1], dtype=float)
+        p_cb = np.asarray(self.cb_model.predict_proba(X, thread_count=1 if single_vector else -1)[:, 1], dtype=float)
         w_cb = float(self.spec["blend_w_cb"])
         p_raw = w_cb * p_cb + (1.0 - w_cb) * p_lr
 
-        iso_x = np.asarray(self.spec["isotonic_x"], dtype=float)
-        iso_y = np.asarray(self.spec["isotonic_y"], dtype=float)
-        return np.clip(np.interp(p_raw, iso_x, iso_y), 0.01, 0.99)
+        return _calibrate(p_raw, self.spec)
 
-    def predict_expected_return_bps(self, p_up: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    def predict_expected_return_bps(
+        self, p_up: np.ndarray, realized_abs_bps: float | np.ndarray | None = None,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Map calibrated P(up) to expected move in bps and 90% split-conformal bounds."""
-        mean_abs = float(self.spec["mean_abs_move_bps"])
+        if realized_abs_bps is None:
+            mean_abs = float(self.spec["mean_abs_move_bps"])
+        else:
+            mean_abs = _realized_scale_array(realized_abs_bps)
+            if self.spec.get("bar_minutes") == 1:
+                mean_abs = np.clip(mean_abs, 1.5, 35.0)
         exp_bps = (2.0 * p_up - 1.0) * mean_abs
         q05 = float(self.spec["conformal_q05_bps"])
         q95 = float(self.spec["conformal_q95_bps"])
@@ -269,6 +405,7 @@ def train_portable_hft_bundle(
     bar_minutes: int,
     output_root: Path,
     bundle_version: str = "20261225_23d_v1",
+    calibration_mode: str = "isotonic",
     deadband_bps: float = 0.25,
 ) -> dict[str, Any]:
     """Train, calibrate, audit, and serialize one portable HFT bundle on MacBook."""
@@ -277,6 +414,8 @@ def train_portable_hft_bundle(
     from sklearn.metrics import roc_auc_score
     from app.highfreq.execution_simulator import simulate_hysteresis_positions
 
+    if calibration_mode not in ("isotonic", "platt"):
+        raise ValueError("calibration_mode must be isotonic or platt")
     X_all, meta = build_symbol_features_and_targets(
         bars_by_symbol, symbol, bar_minutes=bar_minutes, deadband_bps=deadband_bps,
     )
@@ -342,17 +481,22 @@ def train_portable_hft_bundle(
     p_raw_val = best_w * p_cb_val + (1.0 - best_w) * p_lr_val
     p_raw_ho = best_w * p_cb_ho + (1.0 - best_w) * p_lr_ho
 
-    # Fit monotone Isotonic calibration strictly on validation fold
-    iso = IsotonicRegression(y_min=0.02, y_max=0.98, out_of_bounds="clip")
-    iso.fit(p_raw_val, y_val.astype(float))
-    iso_x = [float(x) for x in iso.X_thresholds_]
-    iso_y = [float(y) for y in iso.y_thresholds_]
-    if len(iso_x) < 2:
-        iso_x = [0.0, 1.0]
-        iso_y = [0.45, 0.55]
+    # Fit strictly on the validation fold. Keep the legacy serialized keys unchanged.
+    if calibration_mode == "platt":
+        a, b = fit_platt_calibration(p_raw_val, y_val)
+        calibration = dict(calibration_type="platt", platt_a=a, platt_b=b)
+    else:
+        iso = IsotonicRegression(y_min=0.02, y_max=0.98, out_of_bounds="clip")
+        iso.fit(p_raw_val, y_val.astype(float))
+        iso_x = [float(x) for x in iso.X_thresholds_]
+        iso_y = [float(y) for y in iso.y_thresholds_]
+        if len(iso_x) < 2:
+            iso_x = [0.0, 1.0]
+            iso_y = [0.45, 0.55]
+        calibration = dict(isotonic_x=iso_x, isotonic_y=iso_y)
 
-    p_cal_val = np.clip(np.interp(p_raw_val, iso_x, iso_y), 0.01, 0.99)
-    p_cal_ho = np.clip(np.interp(p_raw_ho, iso_x, iso_y), 0.01, 0.99)
+    p_cal_val = _calibrate(p_raw_val, calibration)
+    p_cal_ho = _calibrate(p_raw_ho, calibration)
 
     # Split-conformal 90% return-bps interval on validation fold
     mean_abs_bps = float(np.mean(np.abs(r_tr)))
@@ -389,15 +533,10 @@ def train_portable_hft_bundle(
 
     # Evaluate hysteresis on contiguous holdout window (including neutral bars!)
     ho_bar_start = int(ho_rows[0])
-    p_full_ho = np.clip(
-        np.interp(
-            best_w * cb.predict_proba(X_np[ho_bar_start:])[:, 1]
-            + (1.0 - best_w) * lr.predict_proba(np.clip((X_np[ho_bar_start:] - mean) / std, -8.0, 8.0))[:, 1],
-            iso_x,
-            iso_y,
-        ),
-        0.01,
-        0.99,
+    p_full_ho = _calibrate(
+        best_w * cb.predict_proba(X_np[ho_bar_start:])[:, 1]
+        + (1.0 - best_w) * lr.predict_proba(np.clip((X_np[ho_bar_start:] - mean) / std, -8.0, 8.0))[:, 1],
+        calibration,
     )
     r_full_ho = np.nan_to_num(meta["return_bps"].to_numpy(dtype=float)[ho_bar_start:], nan=0.0)
     sim_0bp = simulate_hysteresis_positions(
@@ -426,6 +565,7 @@ def train_portable_hft_bundle(
     bdir.mkdir(parents=True, exist_ok=True)
     cbm_path = bdir / "model.cbm"
     cb.save_model(str(cbm_path))
+    trees_sha = export_catboost_trees_json(cb, bdir / "trees.json")
 
     bundle_spec = {
         "schema": "neucast.portable_hft_bundle.v1",
@@ -438,8 +578,7 @@ def train_portable_hft_bundle(
         "logreg_coef": [float(v) for v in lr.coef_[0]],
         "logreg_intercept": float(lr.intercept_[0]),
         "blend_w_cb": float(best_w),
-        "isotonic_x": iso_x,
-        "isotonic_y": iso_y,
+        **calibration,
         "mean_abs_move_bps": mean_abs_bps,
         "conformal_q05_bps": q05_bps,
         "conformal_q95_bps": q95_bps,
@@ -482,6 +621,7 @@ def train_portable_hft_bundle(
         "files": {
             "model_cbm_sha256": cbm_sha,
             "bundle_json_sha256": spec_sha,
+            "trees_json_sha256": trees_sha,
         },
         "metrics": metrics,
     }

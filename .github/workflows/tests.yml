@@ -52,3 +52,35 @@ jobs:
         with:
           name: coverage-xml
           path: coverage.xml
+
+  rust-stream-core:
+    name: Rust stream-core (test + clippy)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: rust/stream_core
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.75.0
+        with:
+          components: clippy
+      - name: Cargo test
+        run: cargo test --locked
+      - name: Cargo clippy
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+  rust-replay-engine:
+    name: Rust replay-engine (test + clippy)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: rust/replay_engine
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.75.0
+        with:
+          components: clippy
+      - name: Cargo test
+        run: cargo test --locked
+      - name: Cargo clippy
+        run: cargo clippy --all-targets --locked -- -D warnings

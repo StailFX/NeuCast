@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -39,6 +40,26 @@ PERP_INTRADAY_FEATURES: list[str] = [
     "cs_disp_1", "cs_zret_1", "cs_rank_ret_1", "cs_rank_taker_1",
     "hr_sin", "hr_cos", "dow_sin", "dow_cos",
 ]
+_PERP_FEATURE_INDEX: dict[str, int] = {name: i for i, name in enumerate(PERP_INTRADAY_FEATURES)}
+_N_PERP_FEATURES: int = len(PERP_INTRADAY_FEATURES)
+
+
+@dataclass(slots=True)
+class _PerpBarArrays:
+    """Contiguous NumPy representation of a single symbol's perpetual bars."""
+
+    open_sec: np.ndarray
+    open: np.ndarray
+    high: np.ndarray
+    low: np.ndarray
+    close: np.ndarray
+    vol: np.ndarray
+    qvol: np.ndarray
+    n_trades: np.ndarray
+    taker_buy: np.ndarray
+    funding_obs: np.ndarray | None
+    spot_close: np.ndarray | None
+    unique_sorted: bool = False
 
 
 def _sha256_bytes(data: bytes) -> str:
@@ -59,6 +80,203 @@ def _expected_calibration_error(y_true: np.ndarray, prob: np.ndarray, n_bins: in
     return float(ece)
 
 
+def _is_strictly_increasing_i64(arr: np.ndarray) -> bool:
+    return arr.size <= 1 or bool(np.all(arr[1:] > arr[:-1]))
+
+
+def _is_nondecreasing_i64(arr: np.ndarray) -> bool:
+    return arr.size <= 1 or bool(np.all(arr[1:] >= arr[:-1]))
+
+
+def _dedup_sort_int64_first(keys: np.ndarray, vals: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Match ``drop_duplicates(key, keep='first').sort_values(key)`` in pure NumPy."""
+    if _is_strictly_increasing_i64(keys):
+        return keys, vals
+    order = np.argsort(keys, kind="mergesort")
+    k_s = keys[order]
+    v_s = vals[order]
+    keep = np.empty(k_s.size, dtype=bool)
+    keep[0] = True
+    keep[1:] = k_s[1:] != k_s[:-1]
+    return k_s[keep], v_s[keep]
+
+
+def _dedup_sort_indices_first(keys: np.ndarray) -> np.ndarray | None:
+    """Return index permutation for ``drop_duplicates(keep='first').sort_values()``, or None if already sorted & unique."""
+    if _is_strictly_increasing_i64(keys):
+        return None
+    order = np.argsort(keys, kind="mergesort")
+    k_s = keys[order]
+    keep = np.empty(k_s.size, dtype=bool)
+    keep[0] = True
+    keep[1:] = k_s[1:] != k_s[:-1]
+    return order[keep]
+
+
+def _asof_backward_funding(close_ms: np.ndarray, funding_rows: Sequence[Any]) -> np.ndarray:
+    """Fast exact equivalent of backward ``pd.merge_asof`` for funding rates."""
+    n_f = len(funding_rows)
+    if n_f == 0:
+        return np.zeros(close_ms.size, dtype=np.float64)
+    f_ms = np.fromiter((int(r[0]) for r in funding_rows), dtype=np.int64, count=n_f)
+    rates = np.fromiter((float(r[1]) for r in funding_rows), dtype=np.float64, count=n_f)
+    f_ms, rates = _dedup_sort_int64_first(f_ms, rates)
+    idx = np.searchsorted(f_ms, close_ms, side="right") - 1
+    out = np.zeros(close_ms.size, dtype=np.float64)
+    valid = idx >= 0
+    if np.any(valid):
+        matched = rates[idx[valid]]
+        out[valid] = np.where(np.isnan(matched), 0.0, matched)
+    return out
+
+
+def _asof_backward_spot(close_sec: np.ndarray, bar_seconds: int, spot_rows: Sequence[Any]) -> np.ndarray:
+    """Fast exact equivalent of backward ``pd.merge_asof(..., tolerance=bar_seconds)`` for spot close."""
+    n_s = len(spot_rows)
+    out = np.full(close_sec.size, np.nan, dtype=np.float64)
+    if n_s == 0:
+        return out
+    bar_s = int(bar_seconds)
+    s_close = np.fromiter((int(r[0]) + bar_s for r in spot_rows), dtype=np.int64, count=n_s)
+    s_vals = np.fromiter((float(r[1]) for r in spot_rows), dtype=np.float64, count=n_s)
+    s_close, s_vals = _dedup_sort_int64_first(s_close, s_vals)
+    idx = np.searchsorted(s_close, close_sec, side="right") - 1
+    valid = idx >= 0
+    if np.any(valid):
+        pos = np.flatnonzero(valid)
+        matched_idx = idx[pos]
+        within = (close_sec[pos] - s_close[matched_idx]) <= bar_s
+        if np.any(within):
+            out[pos[within]] = s_vals[matched_idx[within]]
+    return out
+
+
+def _build_perp_bar_arrays_from_rows(
+    rows: Sequence[Sequence[float]],
+    *,
+    bar_seconds: int,
+    funding_rows: Sequence[Any] | None = None,
+    spot_rows: Sequence[Any] | None = None,
+) -> _PerpBarArrays:
+    """Construct deduplicated, sorted ``_PerpBarArrays`` directly from raw kline rows without pandas."""
+    n = len(rows)
+    if n == 0:
+        empty_i = np.empty(0, dtype=np.int64)
+        empty_f = np.empty(0, dtype=np.float64)
+        return _PerpBarArrays(
+            open_sec=empty_i,
+            open=empty_f,
+            high=empty_f,
+            low=empty_f,
+            close=empty_f,
+            vol=empty_f,
+            qvol=empty_f,
+            n_trades=empty_f,
+            taker_buy=empty_f,
+            funding_obs=empty_f,
+            spot_close=empty_f if spot_rows is not None else None,
+            unique_sorted=True,
+        )
+
+    mat = np.asarray(rows, dtype=np.float64)
+    open_sec = np.fromiter((int(r[0]) for r in rows), dtype=np.int64, count=n)
+    perm = _dedup_sort_indices_first(open_sec)
+    if perm is not None:
+        open_sec = open_sec[perm]
+        mat = mat[perm]
+
+    close_sec = open_sec + int(bar_seconds)
+    if funding_rows:
+        funding_obs = _asof_backward_funding(close_sec * 1000, funding_rows)
+    else:
+        funding_obs = np.zeros(open_sec.size, dtype=np.float64)
+
+    spot_close = _asof_backward_spot(close_sec, bar_seconds, spot_rows) if spot_rows else None
+
+    return _PerpBarArrays(
+        open_sec=open_sec,
+        open=np.ascontiguousarray(mat[:, 1]),
+        high=np.ascontiguousarray(mat[:, 2]),
+        low=np.ascontiguousarray(mat[:, 3]),
+        close=np.ascontiguousarray(mat[:, 4]),
+        vol=np.ascontiguousarray(mat[:, 5]),
+        qvol=np.ascontiguousarray(mat[:, 6]),
+        n_trades=np.ascontiguousarray(mat[:, 7]),
+        taker_buy=np.ascontiguousarray(mat[:, 8]),
+        funding_obs=funding_obs,
+        spot_close=spot_close,
+        unique_sorted=True,
+    )
+
+
+def _extract_bar_arrays_from_df(df: pd.DataFrame, *, peer_only: bool = False) -> _PerpBarArrays:
+    """Zero-copy where possible extraction from a DataFrame into ``_PerpBarArrays``."""
+    n = len(df)
+    if n == 0:
+        empty_i = np.empty(0, dtype=np.int64)
+        empty_f = np.empty(0, dtype=np.float64)
+        return _PerpBarArrays(
+            open_sec=empty_i,
+            open=empty_f,
+            high=empty_f,
+            low=empty_f,
+            close=empty_f,
+            vol=empty_f,
+            qvol=empty_f,
+            n_trades=empty_f,
+            taker_buy=empty_f,
+            funding_obs=None,
+            spot_close=None,
+            unique_sorted=True,
+        )
+
+    cols = df.columns
+    osec = df["open_sec"].to_numpy(dtype=np.int64, copy=False)
+    unique_sorted = _is_strictly_increasing_i64(osec)
+    c = df["close"].to_numpy(dtype=np.float64, copy=False)
+    vol = df["vol"].to_numpy(dtype=np.float64, copy=False)
+    tb = df["taker_buy"].to_numpy(dtype=np.float64, copy=False) if "taker_buy" in cols else (0.5 * np.maximum(vol, 1e-9))
+
+    if peer_only:
+        empty_f = np.empty(0, dtype=np.float64)
+        return _PerpBarArrays(
+            open_sec=osec,
+            open=empty_f,
+            high=empty_f,
+            low=empty_f,
+            close=c,
+            vol=vol,
+            qvol=empty_f,
+            n_trades=empty_f,
+            taker_buy=tb,
+            funding_obs=None,
+            spot_close=None,
+            unique_sorted=unique_sorted,
+        )
+
+    o = df["open"].to_numpy(dtype=np.float64, copy=False)
+    h = df["high"].to_numpy(dtype=np.float64, copy=False)
+    lo = df["low"].to_numpy(dtype=np.float64, copy=False)
+    qvol = df["qvol"].to_numpy(dtype=np.float64, copy=False) if "qvol" in cols else (np.maximum(vol, 1e-9) * np.maximum(c, 1e-9))
+    ntrades = df["n_trades"].to_numpy(dtype=np.float64, copy=False) if "n_trades" in cols else np.full(n, 100.0, dtype=np.float64)
+    funding_obs = df["funding_obs"].to_numpy(dtype=np.float64, copy=False) if "funding_obs" in cols else None
+    spot_close = df["spot_close"].to_numpy(dtype=np.float64, copy=False) if "spot_close" in cols else None
+    return _PerpBarArrays(
+        open_sec=osec,
+        open=o,
+        high=h,
+        low=lo,
+        close=c,
+        vol=vol,
+        qvol=qvol,
+        n_trades=ntrades,
+        taker_buy=tb,
+        funding_obs=funding_obs,
+        spot_close=spot_close,
+        unique_sorted=unique_sorted,
+    )
+
+
 def attach_funding_and_spot_to_perp_bars(
     perp_df: pd.DataFrame,
     *,
@@ -66,45 +284,649 @@ def attach_funding_and_spot_to_perp_bars(
     funding_rows: list[tuple[int, float]] | list[list[Any]] | None = None,
     spot_rows: list[tuple[int, float]] | list[list[Any]] | None = None,
 ) -> pd.DataFrame:
-    """Causally align funding prints (settled ``<= bar_close``) and Spot closes."""
-    df = perp_df.drop_duplicates("open_sec").sort_values("open_sec").reset_index(drop=True).copy()
-    if df.empty:
+    """Use funding through the exact close millisecond and spot at most one bar old."""
+    if perp_df.empty:
+        df = perp_df.drop_duplicates("open_sec").sort_values("open_sec").reset_index(drop=True).copy()
         df["funding_obs"] = pd.Series(dtype=float)
         df["spot_close"] = pd.Series(dtype=float)
         return df
 
-    close_sec = df["open_sec"].astype("int64") + int(bar_seconds)
+    osec_raw = perp_df["open_sec"].to_numpy(dtype=np.int64, copy=False)
+    perm = _dedup_sort_indices_first(osec_raw)
+    if perm is None:
+        df = perp_df.reset_index(drop=True).copy() if not isinstance(perp_df.index, pd.RangeIndex) or perp_df.index.start != 0 or perp_df.index.step != 1 else perp_df.copy()
+        osec = osec_raw
+    else:
+        df = perp_df.iloc[perm].reset_index(drop=True).copy()
+        osec = osec_raw[perm]
+
+    close_sec = osec + int(bar_seconds)
     if funding_rows:
-        fdf = pd.DataFrame(funding_rows, columns=["f_ms", "rate"])
-        # Allow minor millisecond jitter (+5s) around exact funding settlement boundary
-        fdf["f_sec"] = (fdf["f_ms"].astype("int64") + 5_000) // 1000
-        fdf = fdf.drop_duplicates("f_sec").sort_values("f_sec").reset_index(drop=True)
-        left = pd.DataFrame({"close_sec": close_sec})
-        merged = pd.merge_asof(
-            left,
-            fdf[["f_sec", "rate"]],
-            left_on="close_sec",
-            right_on="f_sec",
-            direction="backward",
-        )
-        df["funding_obs"] = merged["rate"].astype(float).fillna(0.0).to_numpy(dtype=float)
+        df["funding_obs"] = _asof_backward_funding(close_sec * 1000, funding_rows)
     elif "funding_obs" not in df.columns:
         df["funding_obs"] = 0.0
 
     if spot_rows:
-        sdf = pd.DataFrame(spot_rows, columns=["s_open_sec", "spot_close"])
-        sdf["s_close_sec"] = sdf["s_open_sec"].astype("int64") + int(bar_seconds)
-        sdf = sdf.drop_duplicates("s_close_sec").sort_values("s_close_sec").reset_index(drop=True)
-        left_s = pd.DataFrame({"close_sec": close_sec})
-        merged_s = pd.merge_asof(
-            left_s,
-            sdf[["s_close_sec", "spot_close"]],
-            left_on="close_sec",
-            right_on="s_close_sec",
-            direction="backward",
-        )
-        df["spot_close"] = merged_s["spot_close"].astype(float).to_numpy(dtype=float)
+        df["spot_close"] = _asof_backward_spot(close_sec, bar_seconds, spot_rows)
     return df
+
+
+def _shift1d(arr: np.ndarray, k: int, fill: float = np.nan) -> np.ndarray:
+    n = arr.size
+    out = np.full(n, fill, dtype=np.float64)
+    if k < n:
+        out[k:] = arr[:-k]
+    return out
+
+
+def _ewm_mean_np(x: np.ndarray, span: int) -> np.ndarray:
+    return pd.Series(x, copy=False).ewm(span=span, adjust=False).mean().to_numpy()
+
+
+def _ewm_last(x: np.ndarray, span: int) -> float:
+    """Final adjust=False mean for a nonempty live window."""
+    if not np.isfinite(x).all():
+        # Pandas decays the old weight across gaps, including infinities.
+        return float(_ewm_mean_np(x, span)[-1])
+
+    # With no gaps pandas resets the weight after each observation. The
+    # denominator is (1 - alpha) + alpha == 1. Keep the equality guard
+    # because a one-ULP change on flat prices is amplified by 1 / rv24.
+    alpha = 2.0 / (span + 1.0)
+    decay = 1.0 - alpha
+    values = iter(x.tolist())
+    weighted = next(values)
+    for cur in values:
+        if weighted != cur:
+            weighted = decay * weighted + alpha * cur
+    return weighted
+
+
+def _clip_scalar(value: float, lower: float, upper: float) -> float:
+    """Scalar clip that leaves NaN unchanged, like np.clip."""
+    if value < lower:
+        return lower
+    if value > upper:
+        return upper
+    return value
+
+
+def _finite_window(seg: np.ndarray) -> np.ndarray:
+    """Pandas rolling reductions exclude both infinities as well as NaNs."""
+    valid = np.isfinite(seg)
+    return seg if valid.all() else seg[valid]
+
+
+def _window_mean_scalar(seg: np.ndarray, min_periods: int) -> float:
+    valid = _finite_window(seg)
+    return float(valid.mean()) if valid.size >= min_periods else np.nan
+
+
+def _window_std_scalar(seg: np.ndarray, min_periods: int) -> float:
+    return _window_mean_std_scalar(seg, min_periods)[1]
+
+
+def _window_mean_std_scalar(seg: np.ndarray, min_periods: int) -> tuple[float, float]:
+    valid = _finite_window(seg)
+    if valid.size < min_periods:
+        return np.nan, np.nan
+    mean = float(valid.mean())
+    if valid.size <= 1:
+        return mean, np.nan
+    d = valid - mean
+    return mean, float(np.sqrt(np.dot(d, d) / (valid.size - 1)))
+
+
+def _window_cov_var_scalar(x_seg: np.ndarray, y_seg: np.ndarray, min_periods: int) -> tuple[float, float]:
+    """Covariance uses pairwise observations, variance uses all finite y."""
+    y_valid = np.isfinite(y_seg)
+    yv = y_seg if y_valid.all() else y_seg[y_valid]
+    if yv.size < min_periods or yv.size <= 1:
+        return np.nan, np.nan
+    dy = yv - yv.mean()
+    var_y = float(np.dot(dy, dy) / (yv.size - 1))
+
+    mask = np.isfinite(x_seg) & y_valid
+    if mask.all():
+        dx = x_seg - x_seg.mean()
+    else:
+        xv = x_seg[mask]
+        if xv.size < min_periods or xv.size <= 1:
+            return np.nan, var_y
+        yv = y_seg[mask]
+        dx = xv - xv.mean()
+        dy = yv - yv.mean()
+    return float(np.dot(dx, dy) / (dx.size - 1)), var_y
+
+
+def _rolling_sum_np(x: np.ndarray, window: int, min_periods: int) -> np.ndarray:
+    return pd.Series(x, copy=False).rolling(window, min_periods=min_periods).sum().to_numpy()
+
+
+def _rolling_mean_np(x: np.ndarray, window: int, min_periods: int) -> np.ndarray:
+    return pd.Series(x, copy=False).rolling(window, min_periods=min_periods).mean().to_numpy()
+
+
+def _rolling_mean_std_np(
+    x: np.ndarray,
+    window: int,
+    min_periods: int,
+    *,
+    return_mean: bool = False,
+) -> tuple[np.ndarray, np.ndarray] | np.ndarray:
+    # Keep pandas' running variance state. A close clipped to 1e-9 can
+    # affect rounding long after the large return has left the window.
+    rolling = pd.Series(x, copy=False).rolling(window, min_periods=min_periods)
+    std = rolling.std().to_numpy()
+    return (rolling.mean().to_numpy(), std) if return_mean else std
+
+
+def _rolling_cov_var_np(x: np.ndarray, y: np.ndarray, window: int, min_periods: int) -> tuple[np.ndarray, np.ndarray]:
+    """Use the same full-history variance and pairwise covariance as pandas."""
+    xs = pd.Series(x, copy=False)
+    ys = pd.Series(y, copy=False)
+    cov = xs.rolling(window, min_periods=min_periods).cov(ys)
+    var = ys.rolling(window, min_periods=min_periods).var()
+    return cov.to_numpy(), var.to_numpy()
+
+
+def _reindex_int64_fill0(
+    src_keys: np.ndarray,
+    src_vals: np.ndarray,
+    target_keys: np.ndarray,
+) -> np.ndarray:
+    """Exact NumPy equivalent of ``pd.Series(src_vals, index=src_keys).reindex(target_keys).fillna(0.0)``."""
+    out = np.zeros(target_keys.size, dtype=np.float64)
+    if src_keys.size == 0 or target_keys.size == 0:
+        return out
+    if src_keys.size == target_keys.size and np.array_equal(src_keys, target_keys):
+        return np.where(np.isnan(src_vals), 0.0, src_vals)
+    pos = np.searchsorted(src_keys, target_keys)
+    in_bounds = pos < src_keys.size
+    safe_pos = np.where(in_bounds, pos, 0)
+    matched = in_bounds & (src_keys[safe_pos] == target_keys)
+    if np.any(matched):
+        vals = src_vals[safe_pos[matched]]
+        out[matched] = np.where(np.isnan(vals), 0.0, vals)
+    return out
+
+
+def _lookup_sorted_i64(keys: np.ndarray, target: int) -> int:
+    """Return index of ``target`` in unique sorted int64 ``keys``, or -1 if absent."""
+    n = keys.size
+    if n == 0:
+        return -1
+    if int(keys[-1]) == target:
+        return n - 1
+    pos = int(np.searchsorted(keys, target))
+    if pos < n and int(keys[pos]) == target:
+        return pos
+    return -1
+
+
+def _peer_dedup_sorted(arr: _PerpBarArrays) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Return ``(open_sec, close_clipped, vol_clipped, taker_buy)`` deduplicated (keep='first') & sorted."""
+    if arr.unique_sorted:
+        return arr.open_sec, np.maximum(arr.close, 1e-9), np.maximum(arr.vol, 1e-9), arr.taker_buy
+    perm = _dedup_sort_indices_first(arr.open_sec)
+    if perm is None:
+        return arr.open_sec, np.maximum(arr.close, 1e-9), np.maximum(arr.vol, 1e-9), arr.taker_buy
+    return (
+        arr.open_sec[perm],
+        np.maximum(arr.close[perm], 1e-9),
+        np.maximum(arr.vol[perm], 1e-9),
+        arr.taker_buy[perm],
+    )
+
+
+def _target_sorted_arrays(arr: _PerpBarArrays) -> _PerpBarArrays:
+    """Match ``d = bars_by_symbol[symbol].sort_values('open_sec').reset_index(drop=True)`` (preserving duplicates)."""
+    if arr.unique_sorted or _is_nondecreasing_i64(arr.open_sec):
+        return arr
+    order = np.argsort(arr.open_sec, kind="mergesort")
+    return _PerpBarArrays(
+        open_sec=arr.open_sec[order],
+        open=arr.open[order],
+        high=arr.high[order],
+        low=arr.low[order],
+        close=arr.close[order],
+        vol=arr.vol[order],
+        qvol=arr.qvol[order],
+        n_trades=arr.n_trades[order],
+        taker_buy=arr.taker_buy[order],
+        funding_obs=arr.funding_obs[order] if arr.funding_obs is not None else None,
+        spot_close=arr.spot_close[order] if arr.spot_close is not None else None,
+        unique_sorted=False,
+    )
+
+
+def _build_perp_intraday_features_latest_arrays(
+    arrays_by_symbol: dict[str, _PerpBarArrays],
+    target_symbols: Sequence[str],
+    *,
+    bar_seconds: int = 3600,
+) -> dict[str, np.ndarray]:
+    """Compute the final-row 56-feature vector for each target symbol, sharing peer & cross-sectional work once."""
+    for sym in target_symbols:
+        if sym not in arrays_by_symbol:
+            raise KeyError(f"Symbol {sym!r} not in bars_by_symbol")
+    if not target_symbols:
+        return {}
+
+    # A floored close (including -inf) produces an extreme log return.
+    # Replay the full rolling history for targets and their BTC/ETH factors
+    # in this rare case, since a tail-only variance loses pandas' rounding.
+    price_symbols = set(target_symbols) | {"BTCUSDT", "ETHUSDT"}
+    if any((arrays_by_symbol[s].close <= 1e-9).any() for s in price_symbols if s in arrays_by_symbol):
+        return {
+            sym: _full_feature_matrix(arrays_by_symbol, sym, bar_seconds)[-1].copy()
+            if arrays_by_symbol[sym].close.size else np.empty(0, dtype=np.float64)
+            for sym in target_symbols
+        }
+
+    sorted_syms = sorted(arrays_by_symbol.keys())
+    sym_to_peer_idx = {s: i for i, s in enumerate(sorted_syms)}
+    n_peers = len(sorted_syms)
+    bars_per_8h = max(1, int(round(28_800 / max(60, int(bar_seconds)))))
+    f_span = 3 * bars_per_8h
+    f_win = 9 * bars_per_8h
+    f_mp = max(6, bars_per_8h)
+
+    # Deduplicate & sort peer arrays ONCE across all targets
+    peer_data: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = [
+        _peer_dedup_sorted(arrays_by_symbol[psym]) for psym in sorted_syms
+    ]
+
+    # Lazily cached BTC / ETH return series (computed at most once)
+    btc_peer_idx = sym_to_peer_idx.get("BTCUSDT")
+    eth_peer_idx = sym_to_peer_idx.get("ETHUSDT")
+    btc_r1_full: np.ndarray | None = None
+    eth_r1_full: np.ndarray | None = None
+
+    def _get_peer_r1_full(pidx: int) -> np.ndarray:
+        _, pc, _, _ = peer_data[pidx]
+        r1p = np.full(pc.size, np.nan, dtype=np.float64)
+        if pc.size > 1:
+            r1p[1:] = np.log(pc[1:] / pc[:-1])
+        return r1p
+
+    # Cache cross-sectional panel per unique target last timestamp (in live serving, just 1 timestamp!)
+    cs_cache: dict[
+        int,
+        tuple[np.ndarray, np.ndarray, float, float, float, float, float, float, float, float],
+    ] = {}
+
+    def _get_cs_snapshot(
+        t_last: int,
+    ) -> tuple[np.ndarray, np.ndarray, float, float, float, float, float, float, float, float]:
+        cached = cs_cache.get(t_last)
+        if cached is not None:
+            return cached
+        r_row = np.zeros(n_peers, dtype=np.float64)
+        t_row = np.zeros(n_peers, dtype=np.float64)
+        btc_zr1 = 0.0
+        btc_zr4 = 0.0
+        btc_ti1 = 0.0
+        eth_zr1 = 0.0
+        eth_ti1 = 0.0
+
+        for j, psym in enumerate(sorted_syms):
+            p_osec, pc, pvol, ptb = peer_data[j]
+            pos = _lookup_sorted_i64(p_osec, t_last)
+            if pos < 0:
+                continue
+            pr1_val = float(np.log(pc[pos] / pc[pos - 1])) if pos >= 1 else np.nan
+            if np.isnan(pr1_val):
+                pr1_val = 0.0
+            r_row[j] = pr1_val
+
+            pti_val = float((2.0 * ptb[pos] - pvol[pos]) / pvol[pos])
+            if np.isnan(pti_val):
+                pti_val = 0.0
+            else:
+                pti_val = _clip_scalar(pti_val, -1.0, 1.0)
+            t_row[j] = pti_val
+
+            if psym == "BTCUSDT" or psym == "ETHUSDT":
+                # Only BTC and ETH need rv24 at pos
+                if pos >= 1:
+                    a = max(1, pos - 23)
+                    r1_win = np.log(pc[a : pos + 1] / pc[a - 1 : pos])
+                    prv24 = _window_std_scalar(r1_win, 6)
+                else:
+                    prv24 = np.nan
+                if np.isnan(prv24):
+                    pzr1 = 0.0
+                    pzr4 = 0.0
+                else:
+                    prv24_safe = max(prv24, 1e-4)
+                    raw_r1 = float(np.log(pc[pos] / pc[pos - 1])) if pos >= 1 else np.nan
+                    pzr1 = 0.0 if np.isnan(raw_r1) else _clip_scalar(raw_r1 / prv24_safe, -6.0, 6.0)
+                    if psym == "BTCUSDT":
+                        raw_r4 = float(np.log(pc[pos] / pc[pos - 4])) if pos >= 4 else np.nan
+                        pzr4 = 0.0 if np.isnan(raw_r4) else _clip_scalar(raw_r4 / (2.0 * prv24_safe), -6.0, 6.0)
+                    else:
+                        pzr4 = 0.0
+                if psym == "BTCUSDT":
+                    btc_zr1, btc_zr4, btc_ti1 = pzr1, pzr4, pti_val
+                else:
+                    eth_zr1, eth_ti1 = pzr1, pti_val
+
+        mkt_mean = float(np.mean(r_row))
+        disp = float(np.std(r_row))
+        mkt_ti = float(np.mean(t_row))
+        snap = (r_row, t_row, mkt_mean, disp, mkt_ti, btc_zr1, btc_zr4, btc_ti1, eth_zr1, eth_ti1)
+        cs_cache[t_last] = snap
+        return snap
+
+    results: dict[str, np.ndarray] = {}
+    sqrt2 = float(np.sqrt(2.0))
+    sqrt6 = float(np.sqrt(6.0))
+    sqrt12 = float(np.sqrt(12.0))
+    sqrt24 = float(np.sqrt(24.0))
+
+    # Prepare sorted target arrays and batch pandas rolling(20) for bb_z20 once across equal-length targets
+    # (preserves exact pandas Welford parity on high-magnitude prices like BTC in a single DataFrame call).
+    target_sorted: dict[str, _PerpBarArrays] = {
+        sym: _target_sorted_arrays(arrays_by_symbol[sym]) for sym in target_symbols
+    }
+    target_c: dict[str, np.ndarray] = {
+        sym: np.maximum(target_sorted[sym].close, 1e-9) for sym in target_symbols
+    }
+    bb_stats: dict[str, tuple[float, float]] = {}
+    non_empty_targets = [sym for sym in target_symbols if target_c[sym].size > 0]
+    if non_empty_targets:
+        by_len: dict[int, list[str]] = {}
+        for sym in non_empty_targets:
+            by_len.setdefault(target_c[sym].size, []).append(sym)
+        for length, group in by_len.items():
+            c_mat = np.column_stack([target_c[s] for s in group]) if len(group) > 1 else target_c[group[0]].reshape(-1, 1)
+            roll20 = pd.DataFrame(c_mat, copy=False).rolling(20, min_periods=5)
+            means = roll20.mean().to_numpy(dtype=np.float64, copy=False)[length - 1]
+            stds = roll20.std().to_numpy(dtype=np.float64, copy=False)[length - 1]
+            for j_g, sym in enumerate(group):
+                bb_stats[sym] = (float(means[j_g]), float(stds[j_g]))
+
+    for sym in target_symbols:
+        arr = target_sorted[sym]
+        n = arr.open_sec.size
+        if n == 0:
+            results[sym] = np.empty(0, dtype=np.float64)
+            continue
+
+        last = n - 1
+        t_last = int(arr.open_sec[last])
+        o = np.maximum(arr.open, 1e-9)
+        h = np.maximum(arr.high, 1e-9)
+        lo = np.maximum(arr.low, 1e-9)
+        c = target_c[sym]
+        vol = np.maximum(arr.vol, 1e-9)
+        qvol = np.maximum(arr.qvol, 1.0)
+        ntrades = np.maximum(arr.n_trades, 1.0)
+        tb = np.maximum(arr.taker_buy, 0.0)
+
+        out = np.zeros(_N_PERP_FEATURES, dtype=np.float64)
+
+        # Returns
+        c_last = float(c[last])
+        ret_1 = float(np.log(c_last / c[last - 1])) if last >= 1 else np.nan
+        ret_2 = float(np.log(c_last / c[last - 2])) if last >= 2 else np.nan
+        ret_3 = float(np.log(c_last / c[last - 3])) if last >= 3 else np.nan
+        ret_4 = float(np.log(c_last / c[last - 4])) if last >= 4 else np.nan
+        ret_6 = float(np.log(c_last / c[last - 6])) if last >= 6 else np.nan
+        ret_12 = float(np.log(c_last / c[last - 12])) if last >= 12 else np.nan
+        ret_24 = float(np.log(c_last / c[last - 24])) if last >= 24 else np.nan
+        ret_48 = float(np.log(c_last / c[last - 48])) if last >= 48 else np.nan
+
+        out[0] = ret_1
+        out[1] = ret_2
+        out[2] = ret_3
+        out[3] = ret_6
+        out[4] = ret_12
+        out[5] = ret_24
+        out[6] = ret_48
+
+        # r1 tail (up to last 73 elements covers rv_72, rv_48, rv_24, rv_24_lag1, resid cov/var 48+6=54)
+        r1 = np.full(n, np.nan, dtype=np.float64)
+        if n > 1:
+            r1[1:] = np.log(c[1:] / c[:-1])
+
+        rv_6 = _window_std_scalar(r1[max(0, n - 6) : n], 2)
+        rv_24 = _window_std_scalar(r1[max(0, n - 24) : n], 6)
+        rv_48 = _window_std_scalar(r1[max(0, n - 48) : n], 12)
+        rv_72 = _window_std_scalar(r1[max(0, n - 72) : n], 18)
+        rv24_safe = np.nan if np.isnan(rv_24) else max(rv_24, 1e-4)
+        rv48_safe = np.nan if np.isnan(rv_48) else max(rv_48, 1e-5)
+
+        out[13] = rv_6
+        out[14] = rv_24
+        out[15] = rv_72
+        out[16] = _clip_scalar(rv_6 / rv48_safe, 0.0, 5.0)
+
+        zret_1 = _clip_scalar(ret_1 / rv24_safe, -6.0, 6.0)
+        if last >= 1:
+            rv24_prev = _window_std_scalar(r1[max(0, last - 24) : last], 6)
+            if np.isnan(rv24_prev) or np.isnan(r1[last - 1]):
+                zret_lag1 = 0.0
+            else:
+                zret_lag1 = _clip_scalar(float(r1[last - 1]) / max(rv24_prev, 1e-4), -6.0, 6.0)
+        else:
+            zret_lag1 = 0.0
+
+        zret_4 = _clip_scalar(ret_4 / (rv24_safe * 2.0), -6.0, 6.0)
+        out[7] = zret_1
+        out[8] = zret_lag1
+        out[9] = _clip_scalar(ret_2 / (rv24_safe * sqrt2), -6.0, 6.0)
+        out[10] = zret_4
+        out[11] = _clip_scalar(ret_12 / (rv24_safe * sqrt12), -6.0, 6.0)
+        out[12] = _clip_scalar(ret_24 / (rv24_safe * sqrt24), -6.0, 6.0)
+
+        # Bollinger z20 (precomputed in batched DataFrame rolling above)
+        ma20, sd20 = bb_stats[sym]
+        sd20_safe = np.nan if np.isnan(sd20) else max(sd20, 1e-9)
+        out[17] = _clip_scalar((c_last - ma20) / sd20_safe, -5.0, 5.0)
+
+        # RSI 14
+        if n > 1:
+            d_start = max(1, n - 14)
+            delta_w = c[d_start:n] - c[d_start - 1 : n - 1]
+            gain = _window_mean_scalar(np.maximum(delta_w, 0.0), 4)
+            loss = _window_mean_scalar(-np.minimum(delta_w, 0.0), 4)
+            loss_safe = np.nan if np.isnan(loss) else max(loss, 1e-9)
+            out[18] = (100.0 - 100.0 / (1.0 + gain / loss_safe)) / 100.0 - 0.5
+        else:
+            out[18] = np.nan
+
+        # EMAs
+        e8_last = _ewm_last(c, 8)
+        e24_last = _ewm_last(c, 24)
+        e72_last = _ewm_last(c, 72)
+        out[19] = _clip_scalar((e8_last / e24_last - 1.0) / rv24_safe, -6.0, 6.0)
+        out[20] = _clip_scalar((e24_last / e72_last - 1.0) / rv24_safe, -6.0, 6.0)
+
+        # Candle geometry
+        o_last = float(o[last])
+        h_last = float(h[last])
+        lo_last = float(lo[last])
+        hl_diff = h_last - lo_last
+        span_floor = c_last * 1e-6
+        bar_span = hl_diff if np.isnan(span_floor) else max(hl_diff, span_floor)
+        out[21] = (hl_diff / c_last) / rv24_safe
+        out[22] = ((c_last - lo_last) / bar_span) * 2.0 - 1.0
+        out[23] = (h_last - float(np.maximum(o_last, c_last))) / bar_span
+        out[24] = (float(np.minimum(o_last, c_last)) - lo_last) / bar_span
+
+        # Taker order flow & volume
+        ti1 = np.clip((2.0 * tb - vol) / vol, -1.0, 1.0)
+        ti1_last = float(ti1[last])
+        ti_ema4_last = _ewm_last(ti1, 4)
+        ti_ema12_last = _ewm_last(ti1, 12)
+        out[25] = ti1_last
+        out[26] = ti_ema4_last
+        out[27] = ti_ema12_last
+        out[28] = ti_ema4_last - ti_ema12_last
+
+        qv_ma = _window_mean_scalar(qvol[max(0, n - 24) : n], 6)
+        qv_ma_safe = np.nan if np.isnan(qv_ma) else max(qv_ma, 1.0)
+        qvol_rel = _clip_scalar(float(qvol[last]) / qv_ma_safe, 0.05, 15.0)
+        out[29] = _clip_scalar(ti1_last * np.sqrt(qvol_rel), -4.0, 4.0)
+        out[31] = _clip_scalar(np.log(qvol_rel), -4.0, 4.0)
+
+        tr_ma = _window_mean_scalar(ntrades[max(0, n - 24) : n], 6)
+        tr_ma_safe = np.nan if np.isnan(tr_ma) else max(tr_ma, 1.0)
+        out[32] = _clip_scalar(np.log(_clip_scalar(float(ntrades[last]) / tr_ma_safe, 0.05, 15.0)), -4.0, 4.0)
+
+        ti4_mean = _window_mean_scalar(ti1[max(0, n - 4) : n], 2)
+        ti24_std = _window_std_scalar(ti1[max(0, n - 24) : n], 6)
+        ti24_std_safe = np.nan if np.isnan(ti24_std) else max(ti24_std, 1e-3)
+        ti4_z = _clip_scalar(ti4_mean / ti24_std_safe, -4.0, 4.0)
+        out[30] = _clip_scalar(zret_4 - ti4_z, -6.0, 6.0)
+
+        # Funding
+        if arr.funding_obs is not None:
+            fnd = np.where(np.isnan(arr.funding_obs), 0.0, arr.funding_obs) * 1e4
+        else:
+            fnd = np.zeros(n, dtype=np.float64)
+        f_ema24 = _ewm_mean_np(fnd, f_span)
+        f_ema_last = float(f_ema24[last])
+        out[33] = _clip_scalar(float(fnd[last]), -50.0, 50.0)
+        out[34] = _clip_scalar(f_ema_last, -50.0, 50.0)
+        f_mn, f_sd = _window_mean_std_scalar(f_ema24[max(0, n - f_win) : n], f_mp)
+        f_sd_safe = np.nan if np.isnan(f_sd) else max(f_sd, 0.05)
+        out[35] = _clip_scalar((f_ema_last - f_mn) / f_sd_safe, -5.0, 5.0)
+
+        # Basis (use pandas rolling when spot_close is present for exact Welford parity on near-constant basis)
+        if arr.spot_close is not None:
+            sc = arr.spot_close
+            valid_s = np.isfinite(sc) & (sc > 0.0)
+            basis = np.where(valid_s, (c / np.where(valid_s, sc, 1.0) - 1.0) * 1e4, np.nan)
+            b_last = float(basis[last])
+            b_lag4 = float(basis[last - 4]) if last >= 4 else np.nan
+            b_roll24 = pd.Series(basis, copy=False).rolling(24, min_periods=6)
+            b_mn = float(b_roll24.mean().to_numpy(dtype=np.float64, copy=False)[last])
+            b_sd = float(b_roll24.std().to_numpy(dtype=np.float64, copy=False)[last])
+            b_sd_safe = np.nan if np.isnan(b_sd) else max(b_sd, 0.2)
+            out[36] = _clip_scalar(b_last, -150.0, 150.0)
+            out[37] = _clip_scalar(b_last - b_lag4, -80.0, 80.0)
+            out[38] = _clip_scalar((b_last - b_mn) / b_sd_safe, -5.0, 5.0)
+        else:
+            out[36] = 0.0
+            out[37] = 0.0
+            out[38] = 0.0
+
+        # Shared cross-sectional snapshot at t_last
+        r_row, t_row, mkt_mean, disp, mkt_ti, btc_zr1, btc_zr4, btc_ti1, eth_zr1, eth_ti1 = _get_cs_snapshot(t_last)
+        out[39] = btc_zr1
+        out[40] = btc_zr4
+        out[41] = eth_zr1
+        out[43] = btc_ti1
+        out[44] = eth_ti1
+
+        # Residual returns (only last 6 bars of res1, needing last 54 bars of btc_r1 for non-BTC)
+        res_start = max(0, n - 6)
+        if sym == "BTCUSDT":
+            if eth_peer_idx is not None:
+                if eth_r1_full is None:
+                    eth_r1_full = _get_peer_r1_full(eth_peer_idx)
+                eth_tail = _reindex_int64_fill0(peer_data[eth_peer_idx][0], eth_r1_full, arr.open_sec[res_start:n])
+            else:
+                eth_tail = np.zeros(n - res_start, dtype=np.float64)
+            res_tail = r1[res_start:n] - eth_tail * 0.7
+        else:
+            win_start = max(0, res_start - 48)
+            if btc_peer_idx is not None:
+                if btc_r1_full is None:
+                    btc_r1_full = _get_peer_r1_full(btc_peer_idx)
+                btc_win = _reindex_int64_fill0(peer_data[btc_peer_idx][0], btc_r1_full, arr.open_sec[win_start:n])
+            else:
+                btc_win = np.zeros(n - win_start, dtype=np.float64)
+            r1_win = r1[win_start:n]
+            m_res = n - res_start
+            res_tail = np.empty(m_res, dtype=np.float64)
+            for k_i in range(m_res):
+                j_abs = res_start + k_i
+                if j_abs == 0:
+                    beta = 1.0
+                else:
+                    j_rel = j_abs - win_start
+                    a_rel = max(0, j_rel - 48)
+                    cov_v, var_v = _window_cov_var_scalar(r1_win[a_rel:j_rel], btc_win[a_rel:j_rel], 12)
+                    if np.isnan(cov_v) or np.isnan(var_v):
+                        beta = 1.0
+                    else:
+                        beta = _clip_scalar(cov_v / max(var_v, 1e-8), 0.1, 3.0)
+                res_tail[k_i] = r1[j_abs] - beta * btc_win[j_abs - win_start]
+
+        out[46] = _clip_scalar(float(res_tail[-1]) / rv24_safe, -6.0, 6.0)
+        valid_res = res_tail[np.isfinite(res_tail)]
+        if valid_res.size >= 2:
+            out[47] = _clip_scalar(float(valid_res.sum()) / (rv24_safe * sqrt6), -6.0, 6.0)
+        else:
+            out[47] = np.nan
+
+        # Cross-sectional features
+        if n_peers >= 2:
+            sym_j = sym_to_peer_idx[sym]
+            out[42] = _clip_scalar(mkt_mean / rv24_safe, -6.0, 6.0)
+            out[45] = mkt_ti
+            out[48] = disp
+            out[49] = _clip_scalar((float(r_row[sym_j]) - mkt_mean) / np.maximum(disp, 1e-4), -5.0, 5.0)
+            if n_peers >= 3:
+                denom_p = max(1.0, float(n_peers - 1))
+                out[50] = (float(np.sum(r_row <= r_row[sym_j])) - 1.0) / denom_p - 0.5
+                out[51] = (float(np.sum(t_row <= t_row[sym_j])) - 1.0) / denom_p - 0.5
+            else:
+                out[50] = 0.0
+                out[51] = 0.0
+        else:
+            out[42] = zret_1
+            out[45] = ti1_last
+            out[48] = 0.0
+            out[49] = 0.0
+            out[50] = 0.0
+            out[51] = 0.0
+
+        # Cyclical UTC time features (1970-01-01 was Thursday -> dow=3)
+        sec_of_day = t_last % 86_400
+        hr = float(sec_of_day // 3600) + float((sec_of_day % 3600) // 60) / 60.0
+        dow = float((t_last // 86_400 + 3) % 7)
+        out[52] = float(np.sin(2.0 * np.pi * hr / 24.0))
+        out[53] = float(np.cos(2.0 * np.pi * hr / 24.0))
+        out[54] = float(np.sin(2.0 * np.pi * dow / 7.0))
+        out[55] = float(np.cos(2.0 * np.pi * dow / 7.0))
+
+        # Match .replace([np.inf, -np.inf], np.nan).fillna(0.0)
+        results[sym] = np.where(np.isfinite(out), out, 0.0)
+
+    return results
+
+
+def build_perp_intraday_features_latest(
+    bars_by_symbol: dict[str, pd.DataFrame],
+    target_symbols: Sequence[str],
+    *,
+    bar_seconds: int = 3600,
+) -> dict[str, np.ndarray]:
+    """Fast batched panel entry point returning the latest feature vector per target symbol.
+
+    Computes shared cross-sectional & market panels across ``bars_by_symbol`` once
+    instead of repeating them per target symbol, matching
+    ``build_perp_intraday_features(bars_by_symbol, sym, bar_seconds=bar_seconds).iloc[-1]``
+    aligned to ``PERP_INTRADAY_FEATURES`` to ``< 1e-12``.
+    """
+    target_set = set(target_symbols)
+    for sym in target_symbols:
+        if sym not in bars_by_symbol:
+            raise KeyError(f"Symbol {sym!r} not in bars_by_symbol")
+    arrays_by_symbol = {
+        sym: _extract_bar_arrays_from_df(df, peer_only=(sym not in target_set))
+        for sym, df in bars_by_symbol.items()
+    }
+    return _build_perp_intraday_features_latest_arrays(
+        arrays_by_symbol,
+        target_symbols,
+        bar_seconds=bar_seconds,
+    )
 
 
 def build_perp_intraday_features(
@@ -122,193 +944,244 @@ def build_perp_intraday_features(
     if symbol not in bars_by_symbol:
         raise KeyError(f"Symbol {symbol!r} not in bars_by_symbol")
 
-    d = bars_by_symbol[symbol].sort_values("open_sec").reset_index(drop=True)
-    if d.empty:
+    raw_df = bars_by_symbol[symbol]
+    if raw_df.empty:
         return pd.DataFrame(columns=PERP_INTRADAY_FEATURES)
 
-    osec = d["open_sec"].to_numpy(dtype="int64")
-    idx_sec = pd.Index(osec)
+    arrays = {
+        sym: _extract_bar_arrays_from_df(df, peer_only=(sym != symbol))
+        for sym, df in bars_by_symbol.items()
+    }
+    return pd.DataFrame(_full_feature_matrix(arrays, symbol, bar_seconds), columns=PERP_INTRADAY_FEATURES)
+
+
+def _full_feature_matrix(
+    arrays_by_symbol: dict[str, _PerpBarArrays], symbol: str, bar_seconds: int
+) -> np.ndarray:
+    arr = _target_sorted_arrays(arrays_by_symbol[symbol])
+    osec = arr.open_sec
+    n = osec.size
     bars_per_8h = max(1, int(round(28_800 / max(60, int(bar_seconds)))))
 
-    o = d["open"].astype(float).clip(lower=1e-9)
-    h = d["high"].astype(float).clip(lower=1e-9)
-    lo = d["low"].astype(float).clip(lower=1e-9)
-    c = d["close"].astype(float).clip(lower=1e-9)
-    vol = d["vol"].astype(float).clip(lower=1e-9)
-    qvol = (d["qvol"].astype(float) if "qvol" in d.columns else (vol * c)).clip(lower=1.0)
-    ntrades = (d["n_trades"].astype(float) if "n_trades" in d.columns else pd.Series(100.0, index=d.index)).clip(lower=1.0)
-    tb = (d["taker_buy"].astype(float) if "taker_buy" in d.columns else 0.5 * vol).clip(lower=0.0)
+    o = np.maximum(arr.open, 1e-9)
+    h = np.maximum(arr.high, 1e-9)
+    lo = np.maximum(arr.low, 1e-9)
+    c = np.maximum(arr.close, 1e-9)
+    vol = np.maximum(arr.vol, 1e-9)
+    qvol = np.maximum(arr.qvol, 1.0)
+    ntrades = np.maximum(arr.n_trades, 1.0)
+    tb = np.maximum(arr.taker_buy, 0.0)
 
-    f = pd.DataFrame(index=d.index)
-    r1 = np.log(c / c.shift(1))
-    for k in (1, 2, 3, 6, 12, 24, 48):
-        f[f"ret_{k}"] = np.log(c / c.shift(k))
+    mat = np.empty((n, _N_PERP_FEATURES), dtype=np.float64)
 
-    f["rv_6"] = r1.rolling(6, min_periods=2).std()
-    f["rv_24"] = r1.rolling(24, min_periods=6).std()
-    f["rv_72"] = r1.rolling(72, min_periods=18).std()
-    rv24_safe = f["rv_24"].clip(lower=1e-4)
-    f["vol_ratio_6_48"] = (f["rv_6"] / r1.rolling(48, min_periods=12).std().clip(lower=1e-5)).clip(0.0, 5.0)
+    r1 = np.full(n, np.nan, dtype=np.float64)
+    if n > 1:
+        r1[1:] = np.log(c[1:] / c[:-1])
+    mat[:, 0] = r1
+    for col_i, k in ((1, 2), (2, 3), (3, 6), (4, 12), (5, 24), (6, 48)):
+        rk = np.full(n, np.nan, dtype=np.float64)
+        if n > k:
+            rk[k:] = np.log(c[k:] / c[:-k])
+        mat[:, col_i] = rk
+    ret_4 = np.full(n, np.nan, dtype=np.float64)
+    if n > 4:
+        ret_4[4:] = np.log(c[4:] / c[:-4])
+
+    rv_6 = _rolling_mean_std_np(r1, 6, 2)
+    rv_24 = _rolling_mean_std_np(r1, 24, 6)
+    rv_48 = _rolling_mean_std_np(r1, 48, 12)
+    rv_72 = _rolling_mean_std_np(r1, 72, 18)
+    rv24_safe = np.maximum(rv_24, 1e-4)
+    rv48_safe = np.maximum(rv_48, 1e-5)
+
+    mat[:, 13] = rv_6
+    mat[:, 14] = rv_24
+    mat[:, 15] = rv_72
+    mat[:, 16] = np.clip(rv_6 / rv48_safe, 0.0, 5.0)
 
     # Volatility-standardized returns for cross-sectional scale invariance
-    f["zret_1"] = (r1 / rv24_safe).clip(-6.0, 6.0)
-    f["zret_lag1"] = f["zret_1"].shift(1).fillna(0.0)
-    f["zret_2"] = (f["ret_2"] / (rv24_safe * np.sqrt(2.0))).clip(-6.0, 6.0)
-    f["zret_4"] = (np.log(c / c.shift(4)) / (rv24_safe * 2.0)).clip(-6.0, 6.0)
-    f["zret_12"] = (f["ret_12"] / (rv24_safe * np.sqrt(12.0))).clip(-6.0, 6.0)
-    f["zret_24"] = (f["ret_24"] / (rv24_safe * np.sqrt(24.0))).clip(-6.0, 6.0)
+    zret_1 = np.clip(r1 / rv24_safe, -6.0, 6.0)
+    zret_lag1 = _shift1d(zret_1, 1, fill=0.0)
+    zret_lag1 = np.where(np.isnan(zret_lag1), 0.0, zret_lag1)
+    zret_4 = np.clip(ret_4 / (rv24_safe * 2.0), -6.0, 6.0)
 
-    ma20 = c.rolling(20, min_periods=5).mean()
-    sd20 = c.rolling(20, min_periods=5).std().clip(lower=1e-9)
-    f["bb_z20"] = ((c - ma20) / sd20).clip(-5.0, 5.0)
+    mat[:, 7] = zret_1
+    mat[:, 8] = zret_lag1
+    mat[:, 9] = np.clip(mat[:, 1] / (rv24_safe * np.sqrt(2.0)), -6.0, 6.0)
+    mat[:, 10] = zret_4
+    mat[:, 11] = np.clip(mat[:, 4] / (rv24_safe * np.sqrt(12.0)), -6.0, 6.0)
+    mat[:, 12] = np.clip(mat[:, 5] / (rv24_safe * np.sqrt(24.0)), -6.0, 6.0)
 
-    delta = c.diff()
-    gain = delta.clip(lower=0.0).rolling(14, min_periods=4).mean()
-    loss = (-delta.clip(upper=0.0)).rolling(14, min_periods=4).mean().clip(lower=1e-9)
-    f["rsi_14"] = (100.0 - 100.0 / (1.0 + gain / loss)) / 100.0 - 0.5
+    c_roll20 = pd.Series(c, copy=False).rolling(20, min_periods=5)
+    ma20 = c_roll20.mean().to_numpy(dtype=np.float64, copy=False)
+    sd20 = c_roll20.std().to_numpy(dtype=np.float64, copy=False)
+    sd20_safe = np.maximum(sd20, 1e-9)
+    mat[:, 17] = np.clip((c - ma20) / sd20_safe, -5.0, 5.0)
 
-    e8 = c.ewm(span=8, adjust=False).mean()
-    e24 = c.ewm(span=24, adjust=False).mean()
-    e72 = c.ewm(span=72, adjust=False).mean()
-    f["ema8_24_diff"] = ((e8 / e24 - 1.0) / rv24_safe).clip(-6.0, 6.0)
-    f["ema24_72_diff"] = ((e24 / e72 - 1.0) / rv24_safe).clip(-6.0, 6.0)
+    delta = np.full(n, np.nan, dtype=np.float64)
+    if n > 1:
+        delta[1:] = c[1:] - c[:-1]
+    gain = _rolling_mean_np(np.maximum(delta, 0.0), 14, 4)
+    loss = np.maximum(_rolling_mean_np(-np.minimum(delta, 0.0), 14, 4), 1e-9)
+    mat[:, 18] = (100.0 - 100.0 / (1.0 + gain / loss)) / 100.0 - 0.5
 
-    bar_span = (h - lo).clip(lower=c * 1e-6)
-    f["hl_range"] = ((h - lo) / c) / rv24_safe
-    f["close_loc_in_bar"] = ((c - lo) / bar_span) * 2.0 - 1.0
-    f["upper_wick_frac"] = (h - np.maximum(o, c)) / bar_span
-    f["lower_wick_frac"] = (np.minimum(o, c) - lo) / bar_span
+    e8 = _ewm_mean_np(c, 8)
+    e24 = _ewm_mean_np(c, 24)
+    e72 = _ewm_mean_np(c, 72)
+    mat[:, 19] = np.clip((e8 / e24 - 1.0) / rv24_safe, -6.0, 6.0)
+    mat[:, 20] = np.clip((e24 / e72 - 1.0) / rv24_safe, -6.0, 6.0)
+
+    hl_diff = h - lo
+    span_floor = c * 1e-6
+    bar_span = np.where(np.isnan(span_floor), hl_diff, np.maximum(hl_diff, span_floor))
+    mat[:, 21] = (hl_diff / c) / rv24_safe
+    mat[:, 22] = ((c - lo) / bar_span) * 2.0 - 1.0
+    mat[:, 23] = (h - np.maximum(o, c)) / bar_span
+    mat[:, 24] = (np.minimum(o, c) - lo) / bar_span
 
     # Perpetual Taker Order-Flow, Signed Volume & Exhaustion Divergence
-    ti1 = ((2.0 * tb - vol) / vol).clip(-1.0, 1.0)
-    f["taker_imb_1"] = ti1
-    f["taker_imb_ema4"] = ti1.ewm(span=4, adjust=False).mean()
-    f["taker_imb_ema12"] = ti1.ewm(span=12, adjust=False).mean()
-    f["taker_accel"] = f["taker_imb_ema4"] - f["taker_imb_ema12"]
+    ti1 = np.clip((2.0 * tb - vol) / vol, -1.0, 1.0)
+    ti_ema4 = _ewm_mean_np(ti1, 4)
+    ti_ema12 = _ewm_mean_np(ti1, 12)
+    mat[:, 25] = ti1
+    mat[:, 26] = ti_ema4
+    mat[:, 27] = ti_ema12
+    mat[:, 28] = ti_ema4 - ti_ema12
 
-    qv_ma = qvol.rolling(24, min_periods=6).mean().clip(lower=1.0)
-    qvol_rel = (qvol / qv_ma).clip(0.05, 15.0)
-    f["qvol_z24"] = np.log(qvol_rel).clip(-4.0, 4.0)
-    f["signed_qvol_z24"] = (ti1 * np.sqrt(qvol_rel)).clip(-4.0, 4.0)
+    qv_ma = np.maximum(_rolling_mean_np(qvol, 24, 6), 1.0)
+    qvol_rel = np.clip(qvol / qv_ma, 0.05, 15.0)
+    mat[:, 29] = np.clip(ti1 * np.sqrt(qvol_rel), -4.0, 4.0)
+    mat[:, 31] = np.clip(np.log(qvol_rel), -4.0, 4.0)
 
-    tr_ma = ntrades.rolling(24, min_periods=6).mean().clip(lower=1.0)
-    f["trades_z24"] = np.log((ntrades / tr_ma).clip(0.05, 15.0)).clip(-4.0, 4.0)
+    tr_ma = np.maximum(_rolling_mean_np(ntrades, 24, 6), 1.0)
+    mat[:, 32] = np.clip(np.log(np.clip(ntrades / tr_ma, 0.05, 15.0)), -4.0, 4.0)
 
-    ti4_z = (ti1.rolling(4, min_periods=2).mean() / ti1.rolling(24, min_periods=6).std().clip(lower=1e-3)).clip(-4.0, 4.0)
-    f["px_vs_taker_div4"] = (f["zret_4"] - ti4_z).clip(-6.0, 6.0)
+    ti4_z = np.clip(_rolling_mean_np(ti1, 4, 2) / np.maximum(_rolling_mean_std_np(ti1, 24, 6), 1e-3), -4.0, 4.0)
+    mat[:, 30] = np.clip(zret_4 - ti4_z, -6.0, 6.0)
 
     # Funding & Spot-Perp Basis (strictly causal <= bar close)
-    if "funding_obs" in d.columns:
-        fnd = d["funding_obs"].astype(float).fillna(0.0) * 1e4
+    if arr.funding_obs is not None:
+        fnd = np.where(np.isnan(arr.funding_obs), 0.0, arr.funding_obs) * 1e4
     else:
-        fnd = pd.Series(0.0, index=d.index)
-    f["funding_last"] = fnd.clip(-50.0, 50.0)
-    f_ema24 = fnd.ewm(span=3 * bars_per_8h, adjust=False).mean()
-    f["funding_ema24h"] = f_ema24.clip(-50.0, 50.0)
+        fnd = np.zeros(n, dtype=np.float64)
+    mat[:, 33] = np.clip(fnd, -50.0, 50.0)
+    f_ema24 = _ewm_mean_np(fnd, 3 * bars_per_8h)
+    mat[:, 34] = np.clip(f_ema24, -50.0, 50.0)
     f_win = 9 * bars_per_8h
-    f_sd = f_ema24.rolling(f_win, min_periods=max(6, bars_per_8h)).std().clip(lower=0.05)
-    f["funding_z3d"] = ((f_ema24 - f_ema24.rolling(f_win, min_periods=max(6, bars_per_8h)).mean()) / f_sd).clip(-5.0, 5.0)
+    f_mp = max(6, bars_per_8h)
+    f_mn, f_sd = _rolling_mean_std_np(f_ema24, f_win, f_mp, return_mean=True)
+    mat[:, 35] = np.clip((f_ema24 - f_mn) / np.maximum(f_sd, 0.05), -5.0, 5.0)
 
-    if "spot_close" in d.columns:
-        sc = d["spot_close"].astype(float)
+    if arr.spot_close is not None:
+        sc = arr.spot_close
         valid_s = np.isfinite(sc) & (sc > 0.0)
-        basis = pd.Series(np.where(valid_s, ((c / sc.clip(lower=1e-9)) - 1.0) * 1e4, 0.0), index=d.index)
+        # Preserve gaps through lag and rolling features. A fabricated zero
+        # basis would create false changes both now and four bars later.
+        basis = np.where(valid_s, (c / np.where(valid_s, sc, 1.0) - 1.0) * 1e4, np.nan)
+        mat[:, 36] = np.clip(basis, -150.0, 150.0)
+        mat[:, 37] = np.clip(basis - _shift1d(basis, 4), -80.0, 80.0)
+        b_roll24 = pd.Series(basis, copy=False).rolling(24, min_periods=6)
+        b_mn = b_roll24.mean().to_numpy(dtype=np.float64, copy=False)
+        b_sd = b_roll24.std().to_numpy(dtype=np.float64, copy=False)
+        mat[:, 38] = np.clip((basis - b_mn) / np.maximum(b_sd, 0.2), -5.0, 5.0)
     else:
-        basis = pd.Series(0.0, index=d.index)
-    f["basis_bps"] = basis.clip(-150.0, 150.0)
-    f["basis_chg4"] = (basis - basis.shift(4)).clip(-80.0, 80.0)
-    b_sd = basis.rolling(24, min_periods=6).std().clip(lower=0.2)
-    f["basis_z24"] = ((basis - basis.rolling(24, min_periods=6).mean()) / b_sd).clip(-5.0, 5.0)
+        mat[:, 36] = 0.0
+        mat[:, 37] = 0.0
+        mat[:, 38] = 0.0
 
     # Cross-Asset Peer Alignment strictly on matching open_sec timestamps (zero lookahead!)
-    peer_r1_cols = []
-    peer_ti1_cols = []
-    btc_zr1 = pd.Series(0.0, index=idx_sec)
-    btc_zr4 = pd.Series(0.0, index=idx_sec)
-    btc_r1 = pd.Series(0.0, index=idx_sec)
-    btc_ti1 = pd.Series(0.0, index=idx_sec)
-    eth_zr1 = pd.Series(0.0, index=idx_sec)
-    eth_r1 = pd.Series(0.0, index=idx_sec)
-    eth_ti1 = pd.Series(0.0, index=idx_sec)
+    sorted_syms = sorted(arrays_by_symbol.keys())
+    n_peers = len(sorted_syms)
+    r_mat = np.empty((n, n_peers), dtype=np.float64)
+    t_mat = np.empty((n, n_peers), dtype=np.float64)
+    btc_zr1 = np.zeros(n, dtype=np.float64)
+    btc_zr4 = np.zeros(n, dtype=np.float64)
+    btc_r1 = np.zeros(n, dtype=np.float64)
+    btc_ti1 = np.zeros(n, dtype=np.float64)
+    eth_zr1 = np.zeros(n, dtype=np.float64)
+    eth_r1 = np.zeros(n, dtype=np.float64)
+    eth_ti1 = np.zeros(n, dtype=np.float64)
 
-    sorted_syms = sorted(bars_by_symbol.keys())
-    for psym in sorted_syms:
-        pdf = bars_by_symbol[psym]
-        p_sorted = pdf.drop_duplicates("open_sec").sort_values("open_sec").set_index("open_sec")
-        pc = p_sorted["close"].astype(float).clip(lower=1e-9)
-        pr1_raw = np.log(pc / pc.shift(1))
-        prv24 = pr1_raw.rolling(24, min_periods=6).std().clip(lower=1e-4)
-        pr1 = pr1_raw.reindex(idx_sec).fillna(0.0)
-        pzr1 = (pr1_raw / prv24).clip(-6.0, 6.0).reindex(idx_sec).fillna(0.0)
-        peer_r1_cols.append(pr1.to_numpy(dtype=float))
+    for j, psym in enumerate(sorted_syms):
+        p_arr = arrays_by_symbol[psym]
+        p_osec, pc, pvol, ptb = _peer_dedup_sorted(p_arr)
+        pn = p_osec.size
+        pr1_raw = np.full(pn, np.nan, dtype=np.float64)
+        if pn > 1:
+            pr1_raw[1:] = np.log(pc[1:] / pc[:-1])
+        pr1 = _reindex_int64_fill0(p_osec, pr1_raw, osec)
+        r_mat[:, j] = pr1
 
-        pvol = p_sorted["vol"].astype(float).clip(lower=1e-9)
-        ptb = p_sorted["taker_buy"].astype(float) if "taker_buy" in p_sorted.columns else 0.5 * pvol
-        pti = ((2.0 * ptb - pvol) / pvol).clip(-1.0, 1.0).reindex(idx_sec).fillna(0.0)
-        peer_ti1_cols.append(pti.to_numpy(dtype=float))
-        if psym == "BTCUSDT":
-            btc_r1 = pr1
-            btc_zr1 = pzr1
-            btc_zr4 = (np.log(pc / pc.shift(4)) / (2.0 * prv24)).clip(-6.0, 6.0).reindex(idx_sec).fillna(0.0)
-            btc_ti1 = pti
-        elif psym == "ETHUSDT":
-            eth_r1 = pr1
-            eth_zr1 = pzr1
-            eth_ti1 = pti
+        pti_raw = np.clip((2.0 * ptb - pvol) / pvol, -1.0, 1.0)
+        pti = _reindex_int64_fill0(p_osec, pti_raw, osec)
+        t_mat[:, j] = pti
 
-    f["btc_zret_1"] = btc_zr1.to_numpy(dtype=float)
-    f["btc_zret_4"] = btc_zr4.to_numpy(dtype=float)
-    f["eth_zret_1"] = eth_zr1.to_numpy(dtype=float)
-    f["btc_taker_imb_1"] = btc_ti1.to_numpy(dtype=float)
-    f["eth_taker_imb_1"] = eth_ti1.to_numpy(dtype=float)
+        if psym == "BTCUSDT" or psym == "ETHUSDT":
+            prv24 = np.maximum(_rolling_mean_std_np(pr1_raw, 24, 6), 1e-4)
+            pzr1 = _reindex_int64_fill0(p_osec, np.clip(pr1_raw / prv24, -6.0, 6.0), osec)
+            if psym == "BTCUSDT":
+                btc_r1 = pr1
+                btc_zr1 = pzr1
+                pr4_raw = np.full(pn, np.nan, dtype=np.float64)
+                if pn > 4:
+                    pr4_raw[4:] = np.log(pc[4:] / pc[:-4])
+                btc_zr4 = _reindex_int64_fill0(p_osec, np.clip(pr4_raw / (2.0 * prv24), -6.0, 6.0), osec)
+                btc_ti1 = pti
+            else:
+                eth_r1 = pr1
+                eth_zr1 = pzr1
+                eth_ti1 = pti
 
-    btc_s = pd.Series(btc_r1.to_numpy(dtype=float), index=d.index)
-    cov_b = r1.rolling(48, min_periods=12).cov(btc_s)
-    var_b = btc_s.rolling(48, min_periods=12).var().clip(lower=1e-8)
-    beta_lag = (cov_b / var_b).shift(1).fillna(1.0).clip(0.1, 3.0)
+    mat[:, 39] = btc_zr1
+    mat[:, 40] = btc_zr4
+    mat[:, 41] = eth_zr1
+    mat[:, 43] = btc_ti1
+    mat[:, 44] = eth_ti1
+
     if symbol == "BTCUSDT":
-        res1 = r1 - eth_r1.to_numpy(dtype=float) * 0.7
-        f["resid_ret_1"] = (res1 / rv24_safe).clip(-6.0, 6.0)
-        f["resid_ret_6"] = (res1.rolling(6, min_periods=2).sum() / (rv24_safe * np.sqrt(6.0))).clip(-6.0, 6.0)
+        res1 = r1 - eth_r1 * 0.7
     else:
-        res1 = r1 - beta_lag * btc_s
-        f["resid_ret_1"] = (res1 / rv24_safe).clip(-6.0, 6.0)
-        f["resid_ret_6"] = (res1.rolling(6, min_periods=2).sum() / (rv24_safe * np.sqrt(6.0))).clip(-6.0, 6.0)
+        cov_b, var_b = _rolling_cov_var_np(r1, btc_r1, 48, 12)
+        ratio = cov_b / np.maximum(var_b, 1e-8)
+        beta_lag = _shift1d(ratio, 1, fill=1.0)
+        beta_lag = np.clip(np.where(np.isnan(beta_lag), 1.0, beta_lag), 0.1, 3.0)
+        res1 = r1 - beta_lag * btc_r1
 
-    if len(peer_r1_cols) >= 2:
-        r_mat = np.column_stack(peer_r1_cols)
-        t_mat = np.column_stack(peer_ti1_cols)
+    mat[:, 46] = np.clip(res1 / rv24_safe, -6.0, 6.0)
+    mat[:, 47] = np.clip(_rolling_sum_np(res1, 6, 2) / (rv24_safe * np.sqrt(6.0)), -6.0, 6.0)
+
+    if n_peers >= 2:
         sym_j = sorted_syms.index(symbol)
         mkt_mean = np.mean(r_mat, axis=1)
         disp = np.std(r_mat, axis=1)
-        f["mkt_ret_1"] = (mkt_mean / rv24_safe.to_numpy(dtype=float)).clip(-6.0, 6.0)
-        f["mkt_taker_imb_1"] = np.mean(t_mat, axis=1)
-        f["cs_disp_1"] = disp
-        f["cs_zret_1"] = np.clip((r_mat[:, sym_j] - mkt_mean) / np.maximum(disp, 1e-4), -5.0, 5.0)
-        n_p = r_mat.shape[1]
-        if n_p >= 3:
-            f["cs_rank_ret_1"] = (np.sum(r_mat <= r_mat[:, [sym_j]], axis=1) - 1.0) / max(1.0, float(n_p - 1)) - 0.5
-            f["cs_rank_taker_1"] = (np.sum(t_mat <= t_mat[:, [sym_j]], axis=1) - 1.0) / max(1.0, float(n_p - 1)) - 0.5
+        mat[:, 42] = np.clip(mkt_mean / rv24_safe, -6.0, 6.0)
+        mat[:, 45] = np.mean(t_mat, axis=1)
+        mat[:, 48] = disp
+        mat[:, 49] = np.clip((r_mat[:, sym_j] - mkt_mean) / np.maximum(disp, 1e-4), -5.0, 5.0)
+        if n_peers >= 3:
+            denom_p = max(1.0, float(n_peers - 1))
+            mat[:, 50] = (np.sum(r_mat <= r_mat[:, [sym_j]], axis=1) - 1.0) / denom_p - 0.5
+            mat[:, 51] = (np.sum(t_mat <= t_mat[:, [sym_j]], axis=1) - 1.0) / denom_p - 0.5
         else:
-            f["cs_rank_ret_1"] = 0.0
-            f["cs_rank_taker_1"] = 0.0
+            mat[:, 50] = 0.0
+            mat[:, 51] = 0.0
     else:
-        f["mkt_ret_1"] = f["zret_1"]
-        f["mkt_taker_imb_1"] = f["taker_imb_1"]
-        f["cs_disp_1"] = 0.0
-        f["cs_zret_1"] = 0.0
-        f["cs_rank_ret_1"] = 0.0
-        f["cs_rank_taker_1"] = 0.0
+        mat[:, 42] = zret_1
+        mat[:, 45] = ti1
+        mat[:, 48] = 0.0
+        mat[:, 49] = 0.0
+        mat[:, 50] = 0.0
+        mat[:, 51] = 0.0
 
-    dt = pd.to_datetime(osec, unit="s", utc=True)
-    hr = dt.hour.to_numpy(dtype=float) + dt.minute.to_numpy(dtype=float) / 60.0
-    dow = dt.dayofweek.to_numpy(dtype=float)
-    f["hr_sin"] = np.sin(2.0 * np.pi * hr / 24.0)
-    f["hr_cos"] = np.cos(2.0 * np.pi * hr / 24.0)
-    f["dow_sin"] = np.sin(2.0 * np.pi * dow / 7.0)
-    f["dow_cos"] = np.cos(2.0 * np.pi * dow / 7.0)
+    sec_of_day = osec % 86_400
+    hr = (sec_of_day // 3600).astype(np.float64) + ((sec_of_day % 3600) // 60).astype(np.float64) / 60.0
+    dow = ((osec // 86_400 + 3) % 7).astype(np.float64)
+    mat[:, 52] = np.sin(2.0 * np.pi * hr / 24.0)
+    mat[:, 53] = np.cos(2.0 * np.pi * hr / 24.0)
+    mat[:, 54] = np.sin(2.0 * np.pi * dow / 7.0)
+    mat[:, 55] = np.cos(2.0 * np.pi * dow / 7.0)
 
-    return f[PERP_INTRADAY_FEATURES].replace([np.inf, -np.inf], np.nan).fillna(0.0)
+    return np.where(np.isfinite(mat), mat, 0.0)
 
 
 @dataclass
@@ -339,26 +1212,51 @@ class PortablePerpMLBundle:
             cb_model=cb,
         )
 
-    def predict_proba_and_expected_pct(self, X_df: pd.DataFrame) -> tuple[np.ndarray, np.ndarray]:
-        """Return ``(prob_up, expected_return_pct)``."""
-        cols = list(self.spec["feature_columns"])
-        X = np.nan_to_num(X_df[cols].to_numpy(dtype=float), nan=0.0, posinf=0.0, neginf=0.0)
-        mean = np.asarray(self.spec["scaler_mean"], dtype=float)
-        std = np.asarray(self.spec["scaler_std"], dtype=float)
+    @property
+    def feature_columns(self) -> list[str]:
+        return list(self.spec["feature_columns"])
+
+    def predict_proba_and_expected_pct(self, X_df: pd.DataFrame | np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Return ``(prob_up, expected_return_pct)`` from a DataFrame or aligned NumPy array."""
+        cols = self.spec["feature_columns"]
+        if isinstance(X_df, np.ndarray):
+            X = np.asarray(X_df, dtype=np.float64)
+            if X.ndim == 1:
+                X = X.reshape(1, -1)
+            if X.ndim != 2 or X.shape[1] != len(cols):
+                raise ValueError(f"Expected shape (n, {len(cols)}), got {X.shape}")
+            if not np.isfinite(X).all():
+                X = np.nan_to_num(X, nan=0.0, posinf=0.0, neginf=0.0)
+            X = np.ascontiguousarray(X, dtype=np.float64)
+        else:
+            X = np.ascontiguousarray(
+                np.nan_to_num(X_df[list(cols)].to_numpy(dtype=np.float64), nan=0.0, posinf=0.0, neginf=0.0),
+                dtype=np.float64,
+            )
+
+        mean = np.asarray(self.spec["scaler_mean"], dtype=np.float64)
+        std = np.asarray(self.spec["scaler_std"], dtype=np.float64)
         Xz = np.clip((X - mean) / np.maximum(std, 1e-9), -8.0, 8.0)
 
         logits = np.clip(
-            Xz @ np.asarray(self.spec["logreg_coef"], dtype=float) + float(self.spec["logreg_intercept"]),
+            Xz @ np.asarray(self.spec["logreg_coef"], dtype=np.float64) + float(self.spec["logreg_intercept"]),
             -30.0,
             30.0,
         )
         p_lr = 1.0 / (1.0 + np.exp(-logits))
-        p_cb = np.asarray(self.cb_model.predict_proba(X)[:, 1], dtype=float)
+        p_cb = np.asarray(
+            self.cb_model.predict_proba(X, thread_count=1 if X.shape[0] <= 16 else -1)[:, 1],
+            dtype=np.float64,
+        )
         w_cb = float(self.spec["blend_w_cb"])
         p_raw = w_cb * p_cb + (1.0 - w_cb) * p_lr
 
         p_cal = np.clip(
-            np.interp(p_raw, np.asarray(self.spec["isotonic_x"], dtype=float), np.asarray(self.spec["isotonic_y"], dtype=float)),
+            np.interp(
+                p_raw,
+                np.asarray(self.spec["isotonic_x"], dtype=np.float64),
+                np.asarray(self.spec["isotonic_y"], dtype=np.float64),
+            ),
             0.02,
             0.98,
         )

@@ -15,7 +15,6 @@ Three things to pin:
 """
 from __future__ import annotations
 
-import os
 from datetime import datetime, timezone
 
 import pytest

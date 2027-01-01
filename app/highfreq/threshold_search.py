@@ -62,7 +62,6 @@ import sys
 from dataclasses import dataclass
 from typing import Iterable
 
-import numpy as np
 import pandas as pd
 
 # psycopg2 is a CLI-only runtime dep — pure-function tests don't need it

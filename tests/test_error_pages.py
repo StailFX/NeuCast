@@ -26,6 +26,12 @@ import os
 import sys
 from types import ModuleType
 
+import pytest
+from fastapi import FastAPI, Form, HTTPException, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.testclient import TestClient
+from starlette.exceptions import HTTPException as StarletteHTTPException
+
 # `app.db` читает DATABASE_URL на import — sqlite:///:memory: безопасен,
 # create_engine не коннектится сразу. Делаем это ДО импорта app.main.
 os.environ.setdefault("DATABASE_URL", "sqlite:///:memory:")
@@ -50,10 +56,6 @@ _portfolio = ModuleType("app.portfolio")
 _portfolio.optimize_portfolio = lambda *args, **kwargs: None
 sys.modules["app.portfolio"] = _portfolio
 
-import pytest
-from fastapi import FastAPI, Form, HTTPException, Request
-from fastapi.testclient import TestClient
-
 from app.main import (  # noqa: E402  (env-setup must come first)
     _ERROR_MESSAGES,
     _generic_exception_handler,
@@ -62,7 +64,7 @@ from app.main import (  # noqa: E402  (env-setup must come first)
     _validation_exception_handler,
     _wants_json_response,
 )
-import app as _app_package
+import app as _app_package  # noqa: E402  (env-setup must come first)
 
 # Do not leak the lightweight stubs into the rest of the test session: several
 # other modules exercise the real prediction implementation.
@@ -74,9 +76,6 @@ for _module_name, _attribute, _stub in (
     sys.modules.pop(_module_name, None)
     if getattr(_app_package, _attribute, None) is _stub:
         delattr(_app_package, _attribute)
-
-from fastapi.exceptions import RequestValidationError
-from starlette.exceptions import HTTPException as StarletteHTTPException
 
 
 # ─────────────────────────── test app ───────────────────────────

@@ -34,14 +34,12 @@ PIDs, then on each subsequent tick checks which still live.
 from __future__ import annotations
 
 import argparse
-import json
 import logging
 import os
 import re
 import subprocess
 import sys
 import time
-from datetime import datetime, timedelta
 from pathlib import Path
 from urllib.parse import urlencode
 from urllib.request import urlopen, Request

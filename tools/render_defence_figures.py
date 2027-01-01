@@ -103,7 +103,7 @@ def render_dir_acc_comparison(json_dir: Path, out: Path) -> None:
         holdout_hi - holdout_cv,
     ])
 
-    bars1 = ax.bar(
+    ax.bar(
         x - bar_w / 2, solo_cv, bar_w, yerr=cv_err, capsize=4,
         color=[COLOR_BTC, COLOR_ETH, COLOR_BNB, COLOR_JOINT],
         label="walk-forward CV", alpha=0.95,
@@ -295,7 +295,6 @@ def render_fee_tier_pnl(json_dir: Path, out: Path) -> None:
     for i, tier in enumerate(tiers):
         vals = [m[1].get("pnl_per_trade_bps", {}).get(tier) or 0 for m in matched]
         offset = (i - 1.5) * bar_w
-        colors = [COLOR_NEG if v < 0 else COLOR_JOINT for v in vals]
         ax.bar(
             x + offset, vals, bar_w, label=tier_labels[i],
             edgecolor="black", linewidth=0.5,

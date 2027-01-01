@@ -20,8 +20,10 @@ import asyncio
 import logging
 import math
 import statistics
+from array import array
 from collections import deque
 from dataclasses import dataclass, field
+from itertools import repeat
 from typing import Iterable
 
 import asyncpg
@@ -30,6 +32,158 @@ from app.highfreq.l2_consumer import L2Snapshot, Trade
 from app.highfreq.ofi_features import FrameFeatures, features_from_snapshot
 
 logger = logging.getLogger(__name__)
+
+
+def _positive(x: float) -> bool:
+    return isinstance(x, (int, float)) and not isinstance(x, bool) and 0 < x < math.inf
+
+
+def signed_notional(qty: float, price: float, is_buy: bool) -> float:
+    """Return signed taker quote volume, or zero for an invalid trade."""
+    if not (isinstance(is_buy, bool) and _positive(qty) and _positive(price)):
+        return 0.0
+    volume = qty * price
+    if not math.isfinite(volume):
+        return 0.0
+    return volume if is_buy else -volume
+
+
+class RollingVPIN:
+    """Mean absolute taker imbalance of the last completed quote-volume buckets.
+
+    With no completed buckets, return zero. Until min_buckets are available,
+    count missing buckets as neutral. Partial buckets never affect the score.
+    Pass bucket_volume for fixed sizing (price=1 for base-volume inputs).
+    Otherwise target 15 seconds of flow, using only previous event seconds.
+    """
+
+    _MIN_TARGET = 10_000.0
+    _MAX_TARGET = 5_000_000.0
+    _MAX_SECOND_VOLUME = _MAX_TARGET / 15
+
+    def __init__(
+        self, bucket_volume: float | None = None, window_buckets: int = 50,
+        min_buckets: int = 5,
+    ) -> None:
+        if bucket_volume is not None and not _positive(bucket_volume):
+            raise ValueError("bucket_volume must be positive and finite")
+        for size in (window_buckets, min_buckets):
+            if isinstance(size, bool) or not isinstance(size, int) or size < 1:
+                raise ValueError("window_buckets and min_buckets must be positive integers")
+        self._window = window_buckets
+        self._minimum = min(min_buckets, window_buckets)
+        self._completed: deque[float] = deque(maxlen=window_buckets)
+        self._total = 0.0
+        self._adaptive = bucket_volume is None
+        self._target = bucket_volume or 250_000.0
+        self._second_ms: int | None = None
+        self._second_volume = 0.0
+        self._capacity = self._target
+        self._filled = self._net = 0.0
+
+    def value(self) -> float:
+        mean = self._total / max(self._minimum, len(self._completed))
+        return min(1.0, max(0.0, mean))
+
+    def _complete(self, imbalance: float) -> None:
+        if len(self._completed) == self._window:
+            self._total -= self._completed[0]
+        self._completed.append(imbalance)
+        self._total += imbalance
+
+    def _adapt(self, second_ms: int, volume: float) -> bool:
+        """Accept only valid, non-regressing event seconds for adaptive flow."""
+        if isinstance(second_ms, bool) or not isinstance(second_ms, int):
+            return False
+        second_ms = (second_ms // 1000) * 1000
+        if self._second_ms is not None and second_ms < self._second_ms:
+            return False
+        if self._second_ms is not None and second_ms > self._second_ms:
+            elapsed = (second_ms - self._second_ms) // 1000
+            if elapsed > 1000:
+                # Even the ceiling decays below the floor after this gap.
+                self._target = self._MIN_TARGET
+            else:
+                # 15 * EMA(USD/s, alpha=1/60), followed by empty seconds.
+                decay = 59 / 60
+                target = self._target * decay + self._second_volume / 4
+                target = max(self._MIN_TARGET, min(self._MAX_TARGET, target))
+                self._target = max(self._MIN_TARGET, target * decay ** (elapsed - 1))
+            self._second_volume = 0.0
+        self._second_ms = second_ms
+        # Bound only the sizing signal. The imbalance uses the full trade.
+        cap = self._MAX_SECOND_VOLUME
+        self._second_volume = min(cap, self._second_volume + min(volume, cap))
+        return True
+
+    def add_trade(
+        self, qty: float, is_buy: bool, price: float = 1.0, *, second_ms: int = 0,
+    ) -> None:
+        signed = signed_notional(qty, price, is_buy)
+        if signed:
+            self._add_volume(signed, second_ms)
+
+    def _add_volume(self, signed: float, second_ms: int) -> None:
+        volume = abs(signed)
+        if self._adaptive and not self._adapt(second_ms, volume):
+            return
+        # Finish the open bucket at its original size, even if the EMA moved.
+        room = self._capacity - self._filled if self._filled else 0.0
+        if volume < room:
+            filled = self._filled + volume
+            if not math.isclose(filled, self._capacity, rel_tol=1e-12):
+                self._filled = filled
+                self._net += signed
+                return
+            volume = room  # Decimal trade sizes can leave a rounding gap.
+        if room:
+            net = self._net + math.copysign(room, signed)
+            self._complete(min(1.0, abs(net) / self._capacity))
+
+        # Split before subtracting room: 1e18 - 5 can round back to 1e18.
+        # Every interior bucket is one-sided. At most one window can survive.
+        self._capacity = self._target
+        full, tail = divmod(volume, self._capacity)
+        if room:
+            used, offset = divmod(room, self._capacity)
+            full -= used
+            tail -= offset
+            if tail < 0:
+                tail += self._capacity
+                full -= 1
+        if math.isclose(tail, self._capacity, rel_tol=1e-12):
+            full += 1
+            tail = 0.0
+        if full >= self._window:
+            self._completed.extend(repeat(1.0, self._window))
+            self._total = float(self._window)
+        else:
+            for _ in range(int(full)):
+                self._complete(1.0)
+        self._filled = tail
+        self._net = math.copysign(tail, signed)
+
+    def record(
+        self, signed: float, second_ms: int, pending: array, *, ready: bool,
+    ) -> None:
+        """Only advance immediately once older seconds have closed."""
+        if not ready:
+            pending.append(signed)
+            return
+        if pending:
+            self.drain(pending, second_ms)
+        self._add_volume(signed, second_ms)
+
+    def drain(self, pending: array, second_ms: int) -> None:
+        """Apply trades that preceded the first snapshot of this second."""
+        for signed in pending:
+            self._add_volume(signed, second_ms)
+        del pending[:]
+
+
+def vpin_for_symbol(states: dict[str, RollingVPIN], symbol: str) -> RollingVPIN:
+    # Avoid constructing a throwaway calculator on every registered trade.
+    return states.get(symbol) or states.setdefault(symbol, RollingVPIN())
 
 
 @dataclass
@@ -44,6 +198,7 @@ class _SecondBucket:
     spread_bps_values: list[float] = field(default_factory=list)
     trade_imb: float = 0.0                         # signed sum of trade volume
     n_updates: int = 0
+    pending_volume: array = field(default_factory=lambda: array("d"))
 
     def add_frame(self, feat: FrameFeatures) -> None:
         self.ofi_values.append(feat.ofi)
@@ -144,6 +299,7 @@ class Aggregator:
         self._pool: asyncpg.Pool | None = None
         self._prev_snap: dict[str, L2Snapshot | None] = {s: None for s in self.symbols}
         self._buckets: dict[tuple[str, int], _SecondBucket] = {}
+        self._vpin = {s: RollingVPIN() for s in self.symbols}
         self._jitter: dict[tuple[str, int], tuple[int, int]] = {}  # (min_ms, max_ms)
         self._last_emitted_second_ms: dict[str, int] = {}
         self._pending_writes: deque[AggregatedRow] = deque()
@@ -228,12 +384,20 @@ class Aggregator:
         if watermark is not None and second_ms <= watermark:
             self.late_events_dropped += 1
             return
+        if not isinstance(t.is_buyer_maker, bool):
+            return
+        signed = signed_notional(t.qty, t.price, not t.is_buyer_maker)
+        if not signed:
+            return
         key = (t.symbol, second_ms)
         bucket = self._buckets.get(key)
         if bucket is None:
             bucket = _SecondBucket(symbol=t.symbol, second_ms=second_ms)
             self._buckets[key] = bucket
         bucket.add_trade(t)
+        vpin_for_symbol(self._vpin, t.symbol).record(
+            signed, second_ms, bucket.pending_volume, ready=bucket.n_updates > 0,
+        )
 
     # ──────────────────────────────────────────────────────────────────
     # Internals
@@ -260,11 +424,14 @@ class Aggregator:
         if prev_wm is None or bucket.second_ms > prev_wm:
             self._last_emitted_second_ms[bucket.symbol] = bucket.second_ms
 
+        vpin = vpin_for_symbol(self._vpin, bucket.symbol)
+        if bucket.pending_volume:
+            vpin.drain(bucket.pending_volume, bucket.second_ms)
         if bucket.n_updates <= 0 or not bucket.microprice_values:
             self.trade_only_buckets_dropped += 1
             return
 
-        row = self._finalize(bucket, jitter)
+        row = self._finalize(bucket, jitter, vpin=vpin.value())
         if not math.isfinite(row.microprice) or row.microprice <= 0.0:
             self.trade_only_buckets_dropped += 1
             return
@@ -317,7 +484,9 @@ class Aggregator:
                 await self._flush_locked()
 
     @staticmethod
-    def _finalize(bucket: _SecondBucket, jitter: tuple[int, int]) -> AggregatedRow:
+    def _finalize(
+        bucket: _SecondBucket, jitter: tuple[int, int], *, vpin: float = 0.0,
+    ) -> AggregatedRow:
         ofi = sum(bucket.ofi_values) if bucket.ofi_values else 0.0
         microprice = (
             statistics.fmean(bucket.microprice_values)
@@ -331,8 +500,6 @@ class Aggregator:
             statistics.fmean(bucket.spread_bps_values)
             if bucket.spread_bps_values else 0.0
         )
-        # VPIN computation requires multi-bucket volume buckets — Phase B.
-        vpin = 0.0
         return AggregatedRow(
             second_ms=bucket.second_ms,
             symbol=bucket.symbol,
@@ -341,7 +508,7 @@ class Aggregator:
             depth_imb=_safe(depth_imb),
             spread_bps=_safe(spread_bps),
             trade_imb=_safe(bucket.trade_imb),
-            vpin=vpin,
+            vpin=min(1.0, max(0.0, _safe(vpin))),
             n_updates=bucket.n_updates,
             local_recv_ms_jitter=max(0, jitter[1] - jitter[0]),
         )

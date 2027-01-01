@@ -18,7 +18,6 @@ from __future__ import annotations
 from datetime import date
 
 import pandas as pd
-import pytest
 
 from tools.dr_drill_l2 import (
     EXPECTED_COLUMNS,

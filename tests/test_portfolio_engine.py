@@ -193,9 +193,9 @@ def test_load_universe_from_json_gz_roundtrip(tmp_path: Path) -> None:
     assert len(sha) == 64
     assert len(idx) == 20
     assert set(aligned.keys()) == {"BTCUSDT", "ETHUSDT"}
-    # Funding at bar 0 (00:00) is observed at bar 0; bar 1 (04:00->08:00) settles funding_next from 08:00
-    assert aligned["BTCUSDT"]["funding_obs"].iloc[0] == pytest.approx(0.0001)
-    assert aligned["BTCUSDT"]["funding_next"].iloc[1] == pytest.approx(0.0001)
+    # The 08:00 settlement is earned from 04:00 and observed at the 08:00 close.
+    assert aligned["BTCUSDT"]["funding_obs"].iloc[1] == pytest.approx(0.0001)
+    assert aligned["BTCUSDT"]["funding_next"].iloc[0] == pytest.approx(0.0001)
 
 
 def _synthetic_bars(n: int = 120, sym: str = "ETHUSDT", seed: int = 11) -> pd.DataFrame:

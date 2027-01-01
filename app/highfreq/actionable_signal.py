@@ -29,7 +29,7 @@ clean "no data yet" rather than 503.
 """
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 from typing import Any
 
 from app.highfreq.paper_trader import (

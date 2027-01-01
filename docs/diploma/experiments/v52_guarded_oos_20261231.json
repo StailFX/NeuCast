@@ -1,0 +1,208 @@
+{
+  "commit_parent": "28a0082",
+  "generated_at_utc": "2026-12-31T02:52:34.877605+00:00",
+  "report_sha256": "39f376ac376aed47729da20f0d1d9dbfb23df79fe0abe30f07ef87efc75003ba",
+  "sim_only": true,
+  "v52_guarded_oos": {
+    "v52_cross_3x_fund": {
+      "bear_12m_holdout": {
+        "accounts": {
+          "fund": {
+            "cagr_pct": 93.7657213262125,
+            "carry_leverage": 1.0,
+            "effective_leverage": 3.0,
+            "equity_usd": 19370.720410200684,
+            "kill_switch_active": false,
+            "max_dd_pct": -10.86433498107895,
+            "n_liquidations": 0,
+            "real_stress_dd": -11.47575924584352,
+            "sharpe": 2.1620088365444348,
+            "sync_stress_dd": -11.22377024704454
+          },
+          "fund_plus_5bp": {
+            "cagr_pct": 79.15740921291778,
+            "carry_leverage": 1.0,
+            "effective_leverage": 3.0,
+            "equity_usd": 17910.971432044036,
+            "kill_switch_active": false,
+            "max_dd_pct": -11.24287369638639,
+            "n_liquidations": 0,
+            "real_stress_dd": -11.90341816166718,
+            "sharpe": 1.9253736530537506,
+            "sync_stress_dd": -11.89859709153136
+          },
+          "maker": {
+            "cagr_pct": 85.9614147478023,
+            "carry_leverage": 1.0,
+            "effective_leverage": 3.0,
+            "equity_usd": 18590.874426285845,
+            "kill_switch_active": false,
+            "max_dd_pct": -11.067060912562122,
+            "n_liquidations": 0,
+            "real_stress_dd": -11.676069565091328,
+            "sharpe": 2.0378539368556665,
+            "sync_stress_dd": -11.511864289715012
+          },
+          "maker_plus_5bp": {
+            "cagr_pct": 71.79251337042555,
+            "carry_leverage": 1.0,
+            "effective_leverage": 3.0,
+            "equity_usd": 17175.00711750027,
+            "kill_switch_active": false,
+            "max_dd_pct": -11.663025025473194,
+            "n_liquidations": 0,
+            "real_stress_dd": -12.321694179312015,
+            "sharpe": 1.7987411887653475,
+            "sync_stress_dd": -12.321694179312015
+          }
+        },
+        "n_bars": 2189
+      },
+      "deployment_eligible": true,
+      "full_3y_oos": {
+        "accounts": {
+          "fund": {
+            "cagr_pct": 94.98120096505941,
+            "carry_leverage": 1.0,
+            "effective_leverage": 3.0,
+            "equity_usd": 65896.95505708044,
+            "kill_switch_active": false,
+            "max_dd_pct": -17.130706181674494,
+            "n_liquidations": 0,
+            "real_stress_dd": -24.853627309079084,
+            "sharpe": 2.2081600415244096,
+            "sync_stress_dd": -17.323595030586368
+          },
+          "fund_plus_5bp": {
+            "cagr_pct": 79.31352373571127,
+            "carry_leverage": 1.0,
+            "effective_leverage": 3.0,
+            "equity_usd": 52016.172027453445,
+            "kill_switch_active": false,
+            "max_dd_pct": -18.437985722169582,
+            "n_liquidations": 0,
+            "real_stress_dd": -24.334480177469487,
+            "sharpe": 1.9659030598604859,
+            "sync_stress_dd": -18.627251750812512
+          },
+          "maker": {
+            "cagr_pct": 86.74871151421881,
+            "carry_leverage": 1.0,
+            "effective_leverage": 3.0,
+            "equity_usd": 58339.42433587521,
+            "kill_switch_active": false,
+            "max_dd_pct": -17.795981592704447,
+            "n_liquidations": 0,
+            "real_stress_dd": -24.553795788177702,
+            "sharpe": 2.082586310225577,
+            "sync_stress_dd": -17.9874988255321
+          },
+          "maker_plus_5bp": {
+            "cagr_pct": 72.02534907946469,
+            "carry_leverage": 1.0,
+            "effective_leverage": 3.0,
+            "equity_usd": 46265.02804667054,
+            "kill_switch_active": false,
+            "max_dd_pct": -19.021784535328955,
+            "n_liquidations": 0,
+            "real_stress_dd": -24.1593981746113,
+            "sharpe": 1.847117447216057,
+            "sync_stress_dd": -19.210770013910206
+          }
+        },
+        "n_bars": 6184
+      },
+      "gates": {
+        "fund": {
+          "bear_holdout_sharpe": 2.1620088365444348,
+          "deployment_eligible": true,
+          "n_liquidations": 0,
+          "plus_5bp_slip_cagr": 79.15740921291778,
+          "reasons": [],
+          "sync_stress_dd": -17.323595030586368
+        },
+        "maker": {
+          "bear_holdout_sharpe": 2.0378539368556665,
+          "deployment_eligible": true,
+          "n_liquidations": 0,
+          "plus_5bp_slip_cagr": 71.79251337042555,
+          "reasons": [],
+          "sync_stress_dd": -17.9874988255321
+        }
+      },
+      "universe_sha256": "2ce5698bb0d18d01162bd0c9467072679a6fa5ba6a8d9ef2e23544355079748e"
+    },
+    "v52_perp_2x_retail": {
+      "bear_12m_holdout": {
+        "accounts": {
+          "retail": {
+            "cagr_pct": 60.0945302135306,
+            "carry_leverage": 0.0,
+            "effective_leverage": 2.0,
+            "equity_usd": 16006.01322800463,
+            "kill_switch_active": false,
+            "max_dd_pct": -8.008744524132316,
+            "n_liquidations": 0,
+            "real_stress_dd": -8.435969954709554,
+            "sharpe": 2.1401153774477017,
+            "sync_stress_dd": -8.431150653552633
+          },
+          "retail_plus_5bp": {
+            "cagr_pct": 53.461375328814455,
+            "carry_leverage": 0.0,
+            "effective_leverage": 2.0,
+            "equity_usd": 15343.136719379123,
+            "kill_switch_active": false,
+            "max_dd_pct": -8.526617808201886,
+            "n_liquidations": 0,
+            "real_stress_dd": -8.955684743452142,
+            "sharpe": 1.9582016352746978,
+            "sync_stress_dd": -8.946670003714042
+          }
+        },
+        "n_bars": 2189
+      },
+      "deployment_eligible": true,
+      "full_3y_oos": {
+        "accounts": {
+          "retail": {
+            "cagr_pct": 60.92577153344547,
+            "carry_leverage": 0.0,
+            "effective_leverage": 2.0,
+            "equity_usd": 38322.855226969674,
+            "kill_switch_active": false,
+            "max_dd_pct": -13.196408187173315,
+            "n_liquidations": 0,
+            "real_stress_dd": -20.32157452557003,
+            "sharpe": 2.1209377529001148,
+            "sync_stress_dd": -13.324785099722892
+          },
+          "retail_plus_5bp": {
+            "cagr_pct": 54.03328869999085,
+            "carry_leverage": 0.0,
+            "effective_leverage": 2.0,
+            "equity_usd": 33866.91376193173,
+            "kill_switch_active": false,
+            "max_dd_pct": -13.92851932142305,
+            "n_liquidations": 0,
+            "real_stress_dd": -19.959025851325674,
+            "sharpe": 1.943405699835729,
+            "sync_stress_dd": -13.931375184934481
+          }
+        },
+        "n_bars": 6184
+      },
+      "gates": {
+        "retail": {
+          "bear_holdout_sharpe": 2.1401153774477017,
+          "deployment_eligible": true,
+          "n_liquidations": 0,
+          "plus_5bp_slip_cagr": 53.461375328814455,
+          "reasons": [],
+          "sync_stress_dd": -13.324785099722892
+        }
+      },
+      "universe_sha256": "2ce5698bb0d18d01162bd0c9467072679a6fa5ba6a8d9ef2e23544355079748e"
+    }
+  }
+}

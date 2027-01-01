@@ -13,11 +13,13 @@ Supported commands:
   /oi                — Top Open Interest & Long/Short / Taker crowding across 47 pairs
   /squeezes          — 7-day OI Z-Score & Long/Short Squeeze Risk alerts
   /forecast [TICKER] — Live 30-day Split-Conformal + Meta-Labeled forecast (27 global assets)
+  /futures, /leverage — High-Leverage Perpetual Futures League (SIM-ONLY)
   /status            — VPS services health, HFT ingestor frame/reconnect metrics & freshness
 """
 from __future__ import annotations
 
 import argparse
+import html as html_lib
 import json
 import logging
 import os
@@ -31,8 +33,14 @@ from typing import Any, Callable
 
 from app.highfreq.portable_daily_bundle import DAILY_27_ASSETS, forecast_daily_live
 from app.highfreq.portfolio_live_runner import (
+    _fmt_signed_pct,
+    _fmt_signed_usd,
+    _format_msk_4h_window,
+    _format_msk_ts,
     format_telegram_report,
+    load_arena_horizons_summary,
     load_paper_state,
+    load_v52_live_summary,
 )
 
 logger = logging.getLogger("neucast.portfolio_bot")
@@ -109,19 +117,20 @@ def build_command_reply(
 
     if cmd in ("/start", "/help"):
         return (
-            "<b>NeuCast Quant Control Bot (SIM-ONLY)</b>\n\n"
-            "/arena — Multi-Horizon Arena + 4h 3.5x Turbo + HFT MM Rebate\n"
-            "/portfolio — V5 47-pair equity, PnL, leverage & beta\n"
-            "/positions — top Longs, Shorts & Carry coins\n"
-            "/ledger — last 6 closed 4h bars (24h)\n"
-            "/ml — live L2 orderbook ML + P(Y|X) live accuracy\n"
-            "/drift — live median-KS covariate-shift monitor\n"
-            "/oi — 47-pair Open Interest & Long/Short crowding\n"
-            "/squeezes — 7d OI Z-Score & Squeeze Risk alerts\n"
-            "/forecast AAPL — 30d Conformal forecast (27 global assets)\n"
-            "/status — VPS services & HFT ingestor health\n\n"
-            f"Quant Terminal: {DASHBOARD_URL}\n"
-            f"Grafana: {GRAFANA_URL}"
+            "🤖 <b>Бот управления NeuCast (симуляция)</b>\n\n"
+            "/portfolio — баланс, прибыль и риск главного 4ч портфеля\n"
+            "/positions — открытые ставки на рост, падение и фандинг\n"
+            "/ledger — история последних 6 свечей (за 24 часа)\n"
+            "/arena — сводка по всем таймфреймам (1м–1д) и 4ч Турбо\n"
+            "/futures — фьючерсы с плечом и открытые сделки\n"
+            "/forecast AAPL — прогноз на 30 дней (27 акций, крипты и сырья)\n"
+            "/squeezes — риск сквизов по рынку\n"
+            "/oi — где сейчас больше всего открытого интереса\n"
+            "/ml — сигналы и точность моделей стакана\n"
+            "/drift — проверка, не изменился ли характер рынка\n"
+            "/status — здоровье сервера и сервисов в Токио\n\n"
+            f"📊 <a href=\"{html_lib.escape(DASHBOARD_URL)}\">Открыть веб-терминал</a> · "
+            f"<a href=\"{html_lib.escape(GRAFANA_URL)}\">Открыть Grafana</a>"
         )
 
     if cmd == "/arena":
@@ -135,6 +144,15 @@ def build_command_reply(
         snap = build_unified_arena_snapshot(ar_st, paper_root=state_dir)
         return format_arena_telegram_digest(snap)
 
+    if cmd in ("/futures", "/leverage"):
+        from app.highfreq.high_leverage_futures import (
+            build_high_leverage_summary,
+            format_high_leverage_telegram_report,
+        )
+
+        summary = build_high_leverage_summary(state_dir / "arena", state_dir)
+        return format_high_leverage_telegram_report(summary)
+
     state = load_paper_state(state_dir / "portfolio_paper_state.json")
     ledger = _read_ledger_tail(state_dir, limit=6)
     ml_state = _read_ml_state(state_dir)
@@ -147,7 +165,15 @@ def build_command_reply(
             "funding_ret_bps": 0.0,
             "active_carry_coins": sorted(s for s, v in state.w_carry.items() if v > 0.0),
         }
-        return format_telegram_report(state, last_entry) + f"\nTerminal: {DASHBOARD_URL}"
+        return (
+            format_telegram_report(
+                state,
+                last_entry,
+                arena_horizons=load_arena_horizons_summary(state_dir),
+                v52_summary=load_v52_live_summary(state_dir),
+            )
+            + f"\n\n📊 <a href=\"{html_lib.escape(DASHBOARD_URL)}\">Открыть веб-терминал</a>"
+        )
 
     if cmd == "/positions":
         cap = state.equity_retail_usd
@@ -157,81 +183,99 @@ def build_command_reply(
 
         def fmt_side(rows: list[tuple[str, float]]) -> str:
             if not rows:
-                return "  none"
+                return "  • нет открытых"
             return "\n".join(
-                f"  <code>{s[:-4]:5s} {v*100:+6.2f}% (${v*cap:+8.1f})</code>" for s, v in rows
+                f"  • <b>{html_lib.escape(s[:-4])}</b>: {_fmt_signed_pct(v * 100.0, 1)} ({_fmt_signed_usd(v * cap)})"
+                for s, v in rows
             )
 
         return (
-            f"<b>NeuCast V4 Active Positions</b> (<code>{(state.last_bar_ts or '')[:16]}Z</code>)\n\n"
-            f"<b>Top Longs (Perp):</b>\n{fmt_side(longs)}\n\n"
-            f"<b>Top Shorts (Perp):</b>\n{fmt_side(shorts)}\n\n"
-            f"<b>Delta-Neutral Carry (+Spot / -Perp, {len(carries)}):</b>\n{fmt_side(carries)}"
+            f"📋 <b>Активные позиции портфеля NeuCast</b>\n"
+            f"📅 {_format_msk_ts(state.last_bar_ts)}\n\n"
+            f"📈 <b>Ставки на рост (фьючерсы):</b>\n{fmt_side(longs)}\n\n"
+            f"📉 <b>Ставки на падение (фьючерсы):</b>\n{fmt_side(shorts)}\n\n"
+            f"💵 <b>Арбитраж фандинга (+спот / −фьючерс, {len(carries)}):</b>\n{fmt_side(carries)}"
         )
 
     if cmd == "/ledger":
         if not ledger:
-            return "<b>NeuCast Ledger</b>: no closed bars recorded yet."
-        lines = ["<b>Last 6 Closed 4h Bars (Retail 5bp)</b>"]
+            return "📜 <b>История портфеля:</b> закрытых 4ч свечей пока нет."
+        lines = ["📜 <b>Последние 6 свечей портфеля (24ч · обычный тариф)</b>"]
         for r in reversed(ledger):
+            net_bps = float(r.get("net_retail_bps", 0.0))
+            fund_bps = float(r.get("funding_ret_bps", 0.0))
+            eq = float(r.get("equity_retail_usd", 10_000.0))
+            denom = 1.0 + net_bps / 10_000.0
+            prev_eq = eq / denom if denom > 0 else eq
+            bar_usd = eq - prev_eq
+            fund_usd = prev_eq * (fund_bps / 10_000.0)
+            dot = "🟢" if bar_usd > 0.05 else ("🔴" if bar_usd < -0.05 else "⚪️")
             lines.append(
-                f"<code>{str(r['bar_ts'])[5:16]}Z | gr {r['gross_ret_bps']:+5.1f} | "
-                f"fn {r['funding_ret_bps']:+4.1f} | net {r['net_retail_bps']:+5.1f}bp | "
-                f"${r['equity_retail_usd']:,.1f}</code>"
+                f"{dot} <b>{_format_msk_4h_window(r.get('bar_ts'))}</b>: "
+                f"<b>{_fmt_signed_usd(bar_usd)}</b> ({_fmt_signed_pct(net_bps / 100.0)}) · "
+                f"фандинг {_fmt_signed_usd(fund_usd)} → <b>${eq:,.2f}</b>"
             )
         return "\n".join(lines)
 
     if cmd == "/ml":
         sigs = ml_state.get("signals") or []
         if not sigs:
-            return "<b>NeuCast Orderbook ML</b>: waiting for initial live evaluation."
+            return "🧠 <b>Модели стакана NeuCast:</b> идёт первичный сбор данных."
         sb = ml_state.get("live_scoreboard") or {}
-        agg_acc = f"{sb['aggregate_live_acc_pct']:.1f}%" if sb.get("aggregate_live_acc_pct") is not None else "warming up"
+        agg_acc = f"{sb['aggregate_live_acc_pct']:.1f}%" if sb.get("aggregate_live_acc_pct") is not None else "копится статистика"
+        sig_ru = {"LONG": "Рост", "SHORT": "Падение", "FLAT": "Ждём"}
         lines = [
-            f"<b>Live Orderbook ML (MacBook 23d Weights)</b>\n"
-            f"Updated: <code>{str(ml_state.get('updated_at_utc',''))[:19]}Z</code>\n"
-            f"Live P(Y|X) Audit: <code>settled={sb.get('total_settled',0)} | pending={sb.get('total_pending',0)} | hit={agg_acc}</code>"
+            "🧠 <b>Сигналы моделей стакана NeuCast</b>",
+            f"📅 Обновлено: {_format_msk_ts(ml_state.get('updated_at_utc'))}",
+            f"🎯 Живая точность: <b>{agg_acc}</b> (проверено: {sb.get('total_settled', 0)}, в работе: {sb.get('total_pending', 0)})\n",
         ]
         for s in sigs:
             if s.get("bar_minutes") not in (1, 5):
                 continue
-            cf = s.get("conformal_90_bps") or [0.0, 0.0]
             lsb = s.get("live_scoreboard") or {}
-            l_str = f" | live {lsb['live_dir_acc_pct']:.0f}%({lsb['n_directional']})" if lsb.get("live_dir_acc_pct") is not None else ""
+            l_str = f" · точность {lsb['live_dir_acc_pct']:.0f}% ({lsb['n_directional']})" if lsb.get("live_dir_acc_pct") is not None else ""
+            raw_sig = str(s.get("hysteresis_signal", "FLAT"))
+            sym = html_lib.escape(str(s.get("symbol", s.get("slot", ""))).replace("USDT", ""))
+            bm = int(s.get("bar_minutes", 1))
             lines.append(
-                f"<code>{s['slot']:10s} P(up)={s['prob_up']*100:4.1f}% "
-                f"[{cf[0]:+.0f},{cf[1]:+.0f}]bp {s['hysteresis_signal']:5s}{l_str}</code>"
+                f"• <b>{sym} ({bm}м):</b> {sig_ru.get(raw_sig, html_lib.escape(raw_sig))} · "
+                f"шанс роста <b>{float(s['prob_up'])*100:.1f}%</b>{l_str}"
             )
         return "\n".join(lines)
 
     if cmd == "/drift":
         sigs = ml_state.get("signals") or []
         if not sigs:
-            return "<b>NeuCast KS-Drift Monitor</b>: waiting for initial live evaluation."
-        lines = ["<b>Live Covariate-Shift Monitor (median_ks)</b>"]
+            return "🧭 <b>Контроль рынка NeuCast:</b> идёт первичный сбор данных."
+        status_ru = {
+            "OK": "🟢 Рынок в норме",
+            "WARN": "🟡 Умеренный сдвиг",
+            "ALERT": "🔴 Сильный сдвиг режима",
+        }
+        lines = ["🧭 <b>Проверка: не изменился ли характер рынка</b>"]
         for s in sigs:
             if s.get("bar_minutes") != 1:
                 continue
             dr = s.get("drift") or {}
-            tops = ", ".join(f"{t['feature']}={t['ks']:.2f}" for t in (dr.get("top_features") or [])[:2])
+            st_text = status_ru.get(str(dr.get("status", "")), html_lib.escape(str(dr.get("status", "?"))))
+            sym = html_lib.escape(str(s.get("symbol", "")).replace("USDT", ""))
             lines.append(
-                f"<code>{s['symbol']:7s} 1m | {dr.get('status','?'):5s} | "
-                f"med_ks={dr.get('median_ks',0):.3f} | max={dr.get('max_ks',0):.2f}</code>\n"
-                f"  top: <code>{tops or 'n/a'}</code>"
+                f"• <b>{sym}:</b> {st_text} (индекс сдвига {float(dr.get('median_ks', 0.0)):.3f})"
             )
         return "\n".join(lines)
 
     if cmd == "/oi":
         top_oi = ml_state.get("oi_crowding_top") or []
         if not top_oi:
-            return "<b>NeuCast OI & Crowding</b>: waiting for collector snapshot."
-        lines = [f"<b>47-Pair Open Interest & Crowding ({ml_state.get('oi_crowding_count', 0)} pairs)</b>"]
+            return "📦 <b>Открытый интерес (OI):</b> ждём свежий снимок рынка."
+        lines = [f"📦 <b>Крупнейший открытый интерес ({ml_state.get('oi_crowding_count', 0)} пар)</b>"]
         for r in top_oi[:10]:
-            z = r.get("oi_zscore_7d", 0.0)
-            chg = r.get("oi_chg_24h_pct", 0.0)
+            chg = float(r.get("oi_chg_24h_pct", 0.0))
+            ls = float(r.get("top_ls_ratio", 1.0))
+            crowd = "больше лонгов" if ls > 1.25 else ("больше шортов" if ls < 0.85 else "баланс")
             lines.append(
-                f"<code>{r['symbol'][:-4]:5s} ${r['open_interest_usd']/1e6:6.1f}M "
-                f"({chg:+4.1f}%, {z:+.1f}s) LS={r['top_ls_ratio']:.2f}</code>"
+                f"• <b>{html_lib.escape(str(r['symbol'])[:-4])}:</b> "
+                f"${float(r['open_interest_usd'])/1e6:,.1f}M ({_fmt_signed_pct(chg, 1)} за 24ч · {crowd}, L/S {ls:.2f})"
             )
         return "\n".join(lines)
 
@@ -239,40 +283,50 @@ def build_command_reply(
         alerts = ml_state.get("oi_squeeze_alerts") or []
         if not alerts:
             return (
-                f"<b>NeuCast Squeeze Radar ({ml_state.get('oi_crowding_count', 0)} pairs)</b>\n"
-                "No extreme OI + L/S squeeze anomalies active right now (market positioning balanced)."
+                f"🚨 <b>Радар сквизов ({ml_state.get('oi_crowding_count', 0)} пар)</b>\n"
+                "🟢 Перегревов и риска массовых ликвидаций сейчас нет — рынок сбалансирован."
             )
-        lines = [f"<b>Derivatives Squeeze & Flow Alerts ({len(alerts)} active)</b>"]
+        sq_ru = {
+            "LONG_SQUEEZE_RISK": "🔴 Риск сквиза лонгов",
+            "SHORT_SQUEEZE_RISK": "🟢 Риск сквиза шортов",
+            "OI_SURGE": "🟡 Резкий приток позиций",
+            "BULL_FLOW": "📈 Сильный приток покупок",
+            "BEAR_FLOW": "📉 Сильный приток продаж",
+        }
+        lines = [f"🚨 <b>Предупреждения по сквизам ({len(alerts)})</b>"]
         for r in alerts[:10]:
+            raw_sq = str(r.get("squeeze_status", ""))
             lines.append(
-                f"<code>{r['symbol'][:-4]:5s} {r['squeeze_status']:18s} "
-                f"24h={r.get('oi_chg_24h_pct',0):+5.1f}% Z={r.get('oi_zscore_7d',0):+4.1f}s "
-                f"GLS={r.get('global_ls_ratio',1):.2f}</code>"
+                f"• <b>{html_lib.escape(str(r['symbol'])[:-4])}:</b> {sq_ru.get(raw_sq, html_lib.escape(raw_sq))} "
+                f"({_fmt_signed_pct(float(r.get('oi_chg_24h_pct', 0.0)), 1)} за 24ч)"
             )
         return "\n".join(lines)
 
     if cmd == "/forecast":
         tk = arg or "SPY"
         known = ", ".join(t for t, _, _ in DAILY_27_ASSETS)
+        sig_ru = {"LONG": "Покупка", "SHORT": "Продажа", "FLAT": "Ждать", "HOLD": "Держать"}
         try:
             fn = daily_forecaster or (lambda t: forecast_daily_live(t, weights_root=ddir, days_ahead=30))
             fc = fn(tk)
             m = fc.get("oos_metrics") or {}
             b90 = fc["pred_end_90_interval"]
+            raw_sig = str(fc.get("meta_signal", ""))
             return (
-                f"<b>NeuCast Daily Forecast — {fc['ticker']} ({fc['asset']})</b>\n"
-                f"As of: <code>{fc['as_of_date']}</code> | Last Close: <b>${fc['last_close']:,.2f}</b>\n"
-                f"1d Pred: <code>{fc['pred_1d_return_pct']:+.2f}%</code> | "
-                f"30d Median (P50): <b>${fc['pred_end_p50']:,.2f}</b> (<code>{fc['pred_end_return_pct']:+.2f}%</code>)\n"
-                f"30d 90% Conformal: <code>[${b90[0]:,.2f} .. ${b90[1]:,.2f}]</code>\n"
-                f"Meta-Label Signal: <b>{fc['meta_signal']}</b> (conf <code>{fc['meta_confidence_pct']}%</code>, size <code>{fc['recommended_size_pct']}%</code>)\n"
-                f"Holdout Audit: <code>MAPE={m.get('mape_pct')}% | R2={m.get('r2')} | Cov90={m.get('conformal_90_coverage_pct')}%</code>\n"
-                f"<i>Try: /forecast NVDA, /forecast GC=F, /forecast BTC-USD</i>"
+                f"🔮 <b>Прогноз NeuCast на 30 дней — {html_lib.escape(str(fc['ticker']))} ({html_lib.escape(str(fc['asset']))})</b>\n"
+                f"📅 На дату: {html_lib.escape(str(fc['as_of_date']))} · Текущая цена: <b>${float(fc['last_close']):,.2f}</b>\n\n"
+                f"• Завтра (1д): <b>{_fmt_signed_pct(float(fc['pred_1d_return_pct']))}</b>\n"
+                f"• Цель через 30 дней: <b>${float(fc['pred_end_p50']):,.2f}</b> ({_fmt_signed_pct(float(fc['pred_end_return_pct']))})\n"
+                f"• Реалистичный коридор (90%): <b>${float(b90[0]):,.2f} … ${float(b90[1]):,.2f}</b>\n"
+                f"• Рекомендация: <b>{sig_ru.get(raw_sig, html_lib.escape(raw_sig))}</b> "
+                f"(уверенность {fc['meta_confidence_pct']}%, доля {fc['recommended_size_pct']}%)\n"
+                f"<i>Точность на истории: ошибка {m.get('mape_pct')}% · попадание в коридор {m.get('conformal_90_coverage_pct')}%</i>\n\n"
+                f"<i>Пример: /forecast NVDA, /forecast BTC-USD, /forecast GC=F</i>"
             )
         except KeyError:
-            return f"Unknown ticker <code>{tk}</code>.\nSupported 27 assets: <code>{known}</code>"
+            return f"Неизвестный тикер <b>{html_lib.escape(tk)}</b>.\nДоступно 27 активов: <code>{html_lib.escape(known)}</code>"
         except Exception as exc:
-            return f"Forecast temporarily unavailable for <code>{tk}</code>: <code>{exc}</code>"
+            return f"Прогноз по <b>{html_lib.escape(tk)}</b> временно недоступен: <code>{html_lib.escape(str(exc))}</code>"
 
     if cmd in ("/status", "/health"):
         units = (
@@ -287,30 +341,45 @@ def build_command_reply(
             "prometheus.service",
             "nginx.service",
         )
+        unit_labels = {
+            "neucast-highfreq.service": "Приём стакана Binance (спот)",
+            "neucast-futures-ingest.service": "Приём фьючерсов Binance",
+            "neucast-portfolio-web.service": "Веб-терминал портфеля",
+            "neucast-portfolio-bot.service": "Этот Telegram-бот",
+            "neucast-portfolio-paper.timer": "Таймер 4ч портфеля",
+            "neucast-ml-live.timer": "Таймер моделей стакана",
+            "neucast-oi-collector.timer": "Сборщик открытого интереса",
+            "grafana-server.service": "Grafana (дашборды и алерты)",
+            "prometheus.service": "Prometheus (метрики)",
+            "nginx.service": "Веб-сервер Nginx",
+        }
         svc = (service_probe or _probe_services)(units)
         met = (metrics_probe or _probe_hf_metrics)()
+        all_ok = all(st == "active" for st in svc.values())
+        header = "🟢 <b>Сервер NeuCast в Токио: всё работает</b>" if all_ok else "⚠️ <b>Сервер NeuCast в Токио: есть сбои</b>"
         svc_lines = "\n".join(
-            f"  {'OK' if st == 'active' else st.upper():8s} <code>{u}</code>"
+            f"  {'🟢' if st == 'active' else '🔴'} {unit_labels.get(u, html_lib.escape(u))}"
+            + ("" if st == "active" else f" (<b>{html_lib.escape(st)}</b>)")
             for u, st in svc.items()
         )
         frames = met.get("neucast_hf_ws_frames_total")
         reconn = met.get("neucast_hf_ws_reconnects_total") or 0.0
         hf_str = (
-            f"Spot WS frames: <code>{frames:,.0f}</code> | reconnects: <code>{reconn:.0f}</code>"
+            f"📡 Поток Binance: <b>{frames:,.0f}</b> пакетов · переподключений: <b>{reconn:.0f}</b>"
             if frames is not None
-            else "Spot WS metrics: unavailable"
+            else "📡 Поток Binance: метрики временно недоступны"
         )
         sb = ml_state.get("live_scoreboard") or {}
         return (
-            f"<b>NeuCast Infrastructure Status</b>\n"
-            f"Last portfolio bar: <code>{state.last_bar_ts or 'none'}</code> (#{state.n_bars_processed})\n"
-            f"ML bundles: <code>{ml_state.get('n_active_bundles', 0)}</code> (settled: <code>{sb.get('total_settled', 0)}</code>) | "
-            f"OI pairs: <code>{ml_state.get('oi_crowding_count', 0)}</code>\n"
+            f"{header}\n"
+            f"📅 Последняя 4ч свеча: {_format_msk_ts(state.last_bar_ts)} (#{state.n_bars_processed})\n"
+            f"🧠 Активных моделей: {ml_state.get('n_active_bundles', 0)} (проверено: {sb.get('total_settled', 0)}) · "
+            f"OI-пар: {ml_state.get('oi_crowding_count', 0)}\n"
             f"{hf_str}\n\n"
-            f"<b>Services:</b>\n{svc_lines}"
+            f"<b>Сервисы:</b>\n{svc_lines}"
         )
 
-    return "Unknown command. Send /help to see available commands."
+    return "Неизвестная команда. Нажми /help, чтобы увидеть список команд."
 
 
 def handle_update(
@@ -390,18 +459,19 @@ def run_polling_loop(
             "setMyCommands",
             {
                 "commands": json.dumps([
-                    {"command": "arena", "description": "Multi-Horizon Arena + 4h 3.5x Turbo + MM Rebate"},
-                    {"command": "portfolio", "description": "Live V5 47-pair equity, PnL & risk"},
-                    {"command": "positions", "description": "Top Longs, Shorts & Carry coins"},
-                    {"command": "forecast", "description": "30d Conformal forecast (e.g. /forecast NVDA)"},
-                    {"command": "squeezes", "description": "7d OI Z-score & Long/Short Squeeze Radar"},
-                    {"command": "ml", "description": "Live L2 orderbook ML & P(Y|X) accuracy"},
-                    {"command": "drift", "description": "Live median-KS covariate-shift health"},
-                    {"command": "oi", "description": "47-pair Open Interest & L/S crowding"},
-                    {"command": "ledger", "description": "Last 6 closed 4h bars"},
-                    {"command": "status", "description": "VPS services & HFT ingestor health"},
-                    {"command": "help", "description": "Commands & terminal links"},
-                ])
+                    {"command": "portfolio", "description": "Баланс, прибыль и риск 4ч портфеля"},
+                    {"command": "positions", "description": "Открытые ставки на рост, падение и фандинг"},
+                    {"command": "ledger", "description": "История последних 6 свечей (24ч)"},
+                    {"command": "arena", "description": "Сводка по всем таймфреймам и 4ч Турбо"},
+                    {"command": "futures", "description": "Фьючерсы с плечом и открытые сделки"},
+                    {"command": "forecast", "description": "Прогноз на 30 дней (напр. /forecast NVDA)"},
+                    {"command": "squeezes", "description": "Предупреждения по сквизам"},
+                    {"command": "oi", "description": "Крупнейший открытый интерес (OI)"},
+                    {"command": "ml", "description": "Сигналы и точность моделей стакана"},
+                    {"command": "drift", "description": "Проверка стабильности рынка"},
+                    {"command": "status", "description": "Здоровье сервера и сервисов в Токио"},
+                    {"command": "help", "description": "Список команд и ссылки на дашборды"},
+                ], ensure_ascii=False)
             },
             timeout=10.0,
         )

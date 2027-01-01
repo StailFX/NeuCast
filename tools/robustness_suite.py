@@ -60,7 +60,6 @@ import math
 import os
 import sys
 import time
-from collections import defaultdict
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
@@ -397,7 +396,6 @@ def run_robustness(
     seed: int = 42,
 ) -> RobustnessReport:
     from datetime import datetime, timezone
-    import pandas as pd
 
     df = load_predictions(database_url, symbol=symbol)
     n = len(df)

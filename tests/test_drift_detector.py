@@ -21,7 +21,6 @@ import numpy as np
 import pandas as pd
 
 from app.highfreq.drift_detector import (
-    DriftSummary,
     FeatureDrift,
     alert_payload,
     compute_per_feature_drift,

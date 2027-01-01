@@ -45,7 +45,6 @@ import time
 import logging
 import hashlib
 import requests
-import numpy as np
 import pandas as pd
 
 logger = logging.getLogger(__name__)

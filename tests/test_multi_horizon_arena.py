@@ -136,12 +136,12 @@ def test_unified_arena_snapshot_prometheus_web_and_telegram(tmp_path: Path) -> N
     assert 'neucast_arena_live_dir_acc_pct{horizon="15m"} 100.00' in prom
 
     tg = build_command_reply("/arena", state_dir=tmp_path)
-    assert "Multi-Horizon Simulation Arena" in tg
-    assert "15m" in tg
-    assert "4h" in tg
+    assert "Сводка симуляции NeuCast" in tg
+    assert "15 мин" in tg
+    assert "4 часа" in tg
 
     digest = format_arena_telegram_digest(snap)
-    assert "15m L2+OI" in digest
+    assert "Свежий взгляд на 15 мин" in digest
 
     web_app = create_portfolio_web_app(state_dir=tmp_path)
     client = TestClient(web_app)

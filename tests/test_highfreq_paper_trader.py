@@ -27,7 +27,7 @@ runner that drives it is tested separately under ``test_highfreq_paper_trader_ru
 from __future__ import annotations
 
 import json
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from typing import Any, Optional, cast
 
 import pytest

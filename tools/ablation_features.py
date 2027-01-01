@@ -72,7 +72,6 @@ DEFAULT_TICKERS_FOR_ABLATION = [
 def _ablate_df(df, columns, train_split_idx):
     """Return a copy of df where `columns` are flattened to their
     training-fold mean (constant per column)."""
-    import pandas as pd
     df2 = df.copy()
     for col in columns:
         if col in df2.columns:

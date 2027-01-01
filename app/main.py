@@ -1,3 +1,4 @@
+from contextlib import asynccontextmanager
 import io
 import os
 import json
@@ -12,15 +13,14 @@ import pandas as pd
 import yfinance as yf
 import uvicorn
 
-logger = logging.getLogger(__name__)
-
 from fastapi import FastAPI, Request, Form, HTTPException, Depends, WebSocket, WebSocketDisconnect
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import HTMLResponse, StreamingResponse, RedirectResponse, PlainTextResponse, Response, JSONResponse
+from fastapi.responses import HTMLResponse, RedirectResponse, PlainTextResponse, Response, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.middleware.gzip import GZipMiddleware
+from starlette.middleware.trustedhost import TrustedHostMiddleware as _TrustedHostMW
 from starlette.types import ASGIApp, Receive, Scope, Send
 from sqlalchemy.orm import Session
 
@@ -35,10 +35,42 @@ from app import telegram_bot
 from app.user_errors import friendly_error
 from app.highfreq.web import router as highfreq_router
 
+logger = logging.getLogger(__name__)
+
 # ── Paths ──
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
-app = FastAPI()
+
+def startup_event():
+    Base.metadata.create_all(bind=engine)
+    db = SessionLocal()
+    if not db.query(Role).filter_by(name="admin").first():
+        db.add_all([Role(name="admin"), Role(name="user")])
+        db.commit()
+    db.close()
+
+    # ── Прогрев TCN-модели: первый predict больше не ждёт загрузки h5. ──
+    # Делаем в фоновой таске, чтобы startup не блокировался на 3–4 секунды.
+    # Если USE_CELERY=1, основная нагрузка на Celery-воркере — TCN там тоже
+    # прогреется при первом запросе через лениво-ленивую _get_model().
+    def _warmup():
+        try:
+            from app.prediction import _get_model
+            _get_model()
+        except Exception as e:
+            logging.getLogger("neucast").warning("TCN warmup failed: %s", e)
+
+    import threading
+    threading.Thread(target=_warmup, daemon=True, name="tcn-warmup").start()
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    startup_event()
+    yield
+
+
+app = FastAPI(lifespan=lifespan)
 
 # ──────────────────────────────────────────────────────────────────────
 # Code-review H-2sec (2026-05-04): Trusted-host + security-header
@@ -52,7 +84,6 @@ app = FastAPI()
 # config; in real prod nginx terminates TLS and rewrites Host so
 # the FastAPI sees only the canonical names.
 # ──────────────────────────────────────────────────────────────────────
-from starlette.middleware.trustedhost import TrustedHostMiddleware as _TrustedHostMW
 
 _NEUCAST_TRUSTED_HOSTS = [
     h.strip() for h in os.getenv(
@@ -291,9 +322,9 @@ def _render_error_page(
 
     try:
         return templates.TemplateResponse(
+            request,
             "error.html",
             {
-                "request": request,
                 "status_code": status_code,
                 "title": title,
                 "description": description,
@@ -568,34 +599,6 @@ def needs_rehash(stored: str) -> bool:
     return False
 
 
-# ============================================================
-# App startup
-# ============================================================
-@app.on_event("startup")
-def startup_event():
-    Base.metadata.create_all(bind=engine)
-    db = SessionLocal()
-    if not db.query(Role).filter_by(name="admin").first():
-        db.add_all([Role(name="admin"), Role(name="user")])
-        db.commit()
-    db.close()
-
-    # ── Прогрев TCN-модели: первый predict больше не ждёт загрузки h5. ──
-    # Делаем в фоновой таске, чтобы startup не блокировался на 3–4 секунды.
-    # Если USE_CELERY=1, основная нагрузка на Celery-воркере — TCN там тоже
-    # прогреется при первом запросе через лениво-ленивую _get_model().
-    def _warmup():
-        try:
-            from app.prediction import _get_model
-            _get_model()
-        except Exception as e:
-            import logging
-            logging.getLogger("neucast").warning("TCN warmup failed: %s", e)
-
-    import threading
-    threading.Thread(target=_warmup, daemon=True, name="tcn-warmup").start()
-
-
 def get_db():
     db = SessionLocal()
     try:
@@ -621,7 +624,7 @@ async def get_current_role(request: Request, db: Session = Depends(get_db)):
 # ============================================================
 @app.get("/login", response_class=HTMLResponse)
 async def login_get(request: Request):
-    return templates.TemplateResponse("login.html", {"request": request})
+    return templates.TemplateResponse(request, "login.html")
 
 
 @app.post("/login")
@@ -667,12 +670,12 @@ async def login_post(
         verify_password(password, "$argon2id$v=19$m=65536,t=3,p=4$AAAAAAAA"
                                   "AAAAAAAAAAAAAA$"
                                   "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
-    return templates.TemplateResponse("login.html", {"request": request, "error": "Неверный логин или пароль"})
+    return templates.TemplateResponse(request, "login.html", {"error": "Неверный логин или пароль"})
 
 
 @app.get("/register", response_class=HTMLResponse)
 async def register_get(request: Request):
-    return templates.TemplateResponse("register.html", {"request": request})
+    return templates.TemplateResponse(request, "register.html")
 
 
 @app.post("/register")
@@ -685,20 +688,20 @@ async def register_post(
     db: Session = Depends(get_db),
 ):
     if password != password2:
-        return templates.TemplateResponse("register.html", {
-            "request": request, "error": "Пароли не совпадают",
+        return templates.TemplateResponse(request, "register.html", {
+            "error": "Пароли не совпадают",
         })
     # Code-review C-2 (2026-05-04): bumped from 4 → 12 chars. 4 chars
     # was trivially brute-forceable (94⁴ ≈ 78M, < 1 s on a GPU). 12 chars
     # crosses the threshold of "not feasible to crack offline" even with
     # the legacy SHA-256 hashes in the DB.
     if len(password) < 12:
-        return templates.TemplateResponse("register.html", {
-            "request": request, "error": "Пароль должен быть не менее 12 символов",
+        return templates.TemplateResponse(request, "register.html", {
+            "error": "Пароль должен быть не менее 12 символов",
         })
     if db.query(User).filter_by(username=username).first():
-        return templates.TemplateResponse("register.html", {
-            "request": request, "error": "Пользователь с таким логином уже существует",
+        return templates.TemplateResponse(request, "register.html", {
+            "error": "Пользователь с таким логином уже существует",
         })
     user_role = db.query(Role).filter_by(name="user").first()
     new_user = User(
@@ -1023,7 +1026,7 @@ async def sitemap_xml():
 
 @app.get("/", response_class=HTMLResponse)
 async def landing(request: Request, role: str = Depends(get_current_role)):
-    return templates.TemplateResponse("landing.html", {"request": request, "logged_in": role is not None})
+    return templates.TemplateResponse(request, "landing.html", {"logged_in": role is not None})
 
 
 @app.get("/forecast", response_class=HTMLResponse)
@@ -1044,8 +1047,7 @@ async def forecast_page(
     """
     if role is None:
         return RedirectResponse("/login?next=/forecast", status_code=302)
-    return templates.TemplateResponse("forecast.html", {
-        "request": request,
+    return templates.TemplateResponse(request, "forecast.html", {
         "logged_in": True,
         "is_admin": role == "admin",
         "current_page": "forecast",
@@ -1071,8 +1073,7 @@ async def highfreq_admin_page(
         return RedirectResponse("/login?next=/highfreq", status_code=302)
     if role != "admin":
         raise HTTPException(status_code=404)
-    return templates.TemplateResponse("highfreq.html", {
-        "request": request,
+    return templates.TemplateResponse(request, "highfreq.html", {
         "logged_in": True,
         "is_admin": True,
         "current_page": "highfreq",
@@ -1092,8 +1093,8 @@ async def dashboard(request: Request, role: str = Depends(get_current_role), use
     history = []
     if user:
         history = db.query(PredictionHistory).filter_by(user_id=user.id).order_by(PredictionHistory.created_at.desc()).limit(10).all()
-    return templates.TemplateResponse("form.html", {
-        "request": request, "ensemble": True, "username": user.username if user else "", "role": role, "history": history,
+    return templates.TemplateResponse(request, "form.html", {
+        "ensemble": True, "username": user.username if user else "", "role": role, "history": history,
     })
 
 
@@ -1178,13 +1179,14 @@ async def predict(
                     loop = asyncio.get_event_loop()
                     df = await loop.run_in_executor(None, fetch_and_preprocess, ticker, start_date, end_date)
                 except ValueError as e:
-                    return templates.TemplateResponse("form.html", {
-                        "request": request, "error": str(e), "ensemble": True,
+                    return templates.TemplateResponse(request, "form.html", {
+                        "error": str(e), "ensemble": True,
                     })
 
-                # Передаём use_foundation через partial-style lambda (run_in_executor
+                # Передаём use_foundation через локальную функцию (run_in_executor
                 # не принимает kwargs напрямую).
-                _run = lambda: run_prediction(df, days_ahead, use_foundation=use_foundation_bool)
+                def _run():
+                    return run_prediction(df, days_ahead, use_foundation=use_foundation_bool)
                 result = await loop.run_in_executor(None, _run)
                 _prediction_cache[cache_key] = (result, df, time.time())
                 if len(_prediction_cache) > 20:
@@ -1375,8 +1377,7 @@ async def predict(
         db.add(ph)
     db.commit()
 
-    return templates.TemplateResponse("predict.html", {
-        "request": request,
+    return templates.TemplateResponse(request, "predict.html", {
         "ticker": ticker,
         "start_date": start_date,
         "end_date": end_date,
@@ -1408,8 +1409,7 @@ async def predict_status_page(
 ):
     if not role:
         return RedirectResponse("/login")
-    return templates.TemplateResponse("waiting.html", {
-        "request": request,
+    return templates.TemplateResponse(request, "waiting.html", {
         "task_id": task_id,
         "ticker": ticker,
         "start_date": start_date,
@@ -1549,12 +1549,12 @@ async def _render_success_result(async_result, request, db, user, role):
     """
     result = async_result.result
     if isinstance(result, dict) and "error" in result:
-        return templates.TemplateResponse("form.html", {
-            "request": request, "error": result["error"], "ensemble": True,
+        return templates.TemplateResponse(request, "form.html", {
+            "error": result["error"], "ensemble": True,
         })
 
-    # Reconstruct df from JSON
-    df = pd.read_json(io.StringIO(result.pop("_df_json")))
+    # Validate and drop serialized DataFrame payload before downstream processing
+    pd.read_json(io.StringIO(result.pop("_df_json")))
 
     # Reconstruct numpy arrays
     for key in ["y_act", "y_pred"]:
@@ -1698,8 +1698,7 @@ async def _render_success_result(async_result, request, db, user, role):
         db.add(ph)
     db.commit()
 
-    return templates.TemplateResponse("predict.html", {
-        "request": request,
+    return templates.TemplateResponse(request, "predict.html", {
         "ticker": ticker, "start_date": start_date,
         "end_date": end_date, "days_ahead": days_ahead,
         "role": role, "model_name": result["model_name"],
@@ -1775,8 +1774,7 @@ async def predict_by_slug(
             )
         except Exception:
             pass
-        return templates.TemplateResponse("form.html", {
-            "request": request,
+        return templates.TemplateResponse(request, "form.html", {
             "error": friendly_error(async_result.info) if async_result.info else (
                 "Не удалось выполнить расчёт. Попробуйте ещё раз."
             ),
@@ -1784,8 +1782,7 @@ async def predict_by_slug(
         })
 
     # Таска в процессе — показываем waiting.html
-    return templates.TemplateResponse("waiting.html", {
-        "request": request,
+    return templates.TemplateResponse(request, "waiting.html", {
         "task_id": task_id,
         "ticker": meta.get("ticker", ""),
         "start_date": meta.get("start_date", ""),
@@ -1808,8 +1805,7 @@ async def view_prediction(
     if not ph or not ph.result_json:
         return RedirectResponse("/")
     ctx = json.loads(ph.result_json)
-    return templates.TemplateResponse("predict.html", {
-        "request": request,
+    return templates.TemplateResponse(request, "predict.html", {
         "ticker": ctx["ticker"],
         "start_date": ctx["start_date"],
         "end_date": ctx["end_date"],
@@ -1842,9 +1838,9 @@ async def download_csv(ticker: str, start_date: str, end_date: str, days_ahead: 
             pct = 100 * err / a if a != 0 else 0
             rows.append([d, a, p, err, pct])
 
-        for d, p, u, l in zip(result["future_dates"], result["future_preds"],
-                              result["future_upper"], result["future_lower"]):
-            rows.append([d, "", p, "", "", u, l])
+        for d, p, u, lo in zip(result["future_dates"], result["future_preds"],
+                               result["future_upper"], result["future_lower"]):
+            rows.append([d, "", p, "", "", u, lo])
 
         cols = ["date", "actual", "predicted", "abs_error", "pct_error"]
         if result["future_upper"]:
@@ -2198,7 +2194,7 @@ async def portfolio_form(request: Request, role: str = Depends(get_current_role)
         raise HTTPException(status_code=404)
     if not role:
         return RedirectResponse("/login")
-    return templates.TemplateResponse("portfolio.html", {"request": request})
+    return templates.TemplateResponse(request, "portfolio.html")
 
 
 @app.post("/portfolio", response_class=HTMLResponse)
@@ -2222,21 +2218,20 @@ async def portfolio_optimize(
             None, optimize_portfolio, ticker_list, budget, period
         )
     except ValueError as e:
-        return templates.TemplateResponse("portfolio.html", {
-            "request": request, "error": str(e),
+        return templates.TemplateResponse(request, "portfolio.html", {
+            "error": str(e),
             "tickers_str": tickers, "budget": budget, "period": period,
         })
     except Exception as e:
-        return templates.TemplateResponse("portfolio.html", {
-            "request": request, "error": f"Ошибка: {e}",
+        return templates.TemplateResponse(request, "portfolio.html", {
+            "error": f"Ошибка: {e}",
             "tickers_str": tickers, "budget": budget, "period": period,
         })
 
     import dataclasses
     result_dict = dataclasses.asdict(result)
 
-    return templates.TemplateResponse("portfolio.html", {
-        "request": request,
+    return templates.TemplateResponse(request, "portfolio.html", {
         "result": result,
         "result_json": json.dumps(result_dict),
         "tickers_str": tickers,

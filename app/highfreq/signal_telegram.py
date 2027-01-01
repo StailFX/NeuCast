@@ -54,7 +54,6 @@ import logging
 import os
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, Optional
 
 logger = logging.getLogger(__name__)
 

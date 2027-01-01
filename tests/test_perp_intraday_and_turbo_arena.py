@@ -232,5 +232,33 @@ def test_mm_rebate_tier_backfill_and_4h_35x_turbo_causal_replay(tmp_path: Path) 
     assert 'neucast_arena_equity_usd{horizon="1m",tier="mm_rebate_05bp"}' in prom
     assert 'neucast_arena_equity_usd{horizon="4h_35x",tier="vip_maker"}' in prom
     tg = format_arena_telegram_digest(snap)
-    assert "4h Turbo" in tg
-    assert "MM-0.5bp" in tg
+    assert "Портфель 4ч Турбо" in tg
+    assert "фонд/MM" in tg
+
+
+@pytest.mark.parametrize("bar_seconds", [900, 3600])
+def test_funding_uses_exact_inclusive_ms_cutoff(bar_seconds: int) -> None:
+    start = 1_800_000_000
+    close_ms = (start + bar_seconds) * 1000
+    df = pd.DataFrame({"open_sec": [start + bar_seconds, start, start - bar_seconds]})
+    attached = attach_funding_and_spot_to_perp_bars(
+        df,
+        bar_seconds=bar_seconds,
+        funding_rows=[(close_ms + 1, 0.0007), (close_ms - 1, 0.0002), (close_ms, 0.0003)],
+    )
+    assert attached["funding_obs"].tolist() == [0.0, 0.0003, 0.0007]
+
+
+def test_spot_gap_over_one_bar_neutralizes_basis_until_recovery() -> None:
+    df = _synthetic_perp_bars(("BTCUSDT",), n_bars=40, bar_seconds=900)["BTCUSDT"]
+    rows = [(int(t), float(c) * 0.999) for t, c in zip(df["open_sec"], df["close"])]
+    attached = attach_funding_and_spot_to_perp_bars(
+        df, bar_seconds=900, spot_rows=rows[:30] + rows[34:],
+    )
+    assert attached.at[30, "spot_close"] == rows[29][1]
+    assert attached.loc[31:33, "spot_close"].isna().all()
+    assert attached.at[34, "spot_close"] == rows[34][1]
+    features = build_perp_intraday_features({"BTCUSDT": attached}, "BTCUSDT", bar_seconds=900)
+    assert (features.loc[31:33, ["basis_bps", "basis_chg4", "basis_z24"]] == 0).all().all()
+    assert features.at[35, "basis_chg4"] == 0  # lagged observation still missing
+    assert features.at[35, "basis_bps"] > 0

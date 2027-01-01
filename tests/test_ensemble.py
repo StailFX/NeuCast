@@ -10,7 +10,6 @@ import pytest
 from app.highfreq.ensemble import (
     DEFAULT_WEIGHTS_1M_15M,
     EnsembleComponent,
-    EnsembleResult,
     ensemble_probability,
 )
 

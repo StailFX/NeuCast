@@ -30,6 +30,7 @@ Or via the ``neucast-highfreq-web.service`` systemd unit, which sources
 """
 from __future__ import annotations
 
+from contextlib import asynccontextmanager
 import logging
 
 from fastapi import FastAPI
@@ -39,6 +40,15 @@ from prometheus_client import make_asgi_app
 from app.highfreq.web import router as highfreq_router
 
 logger = logging.getLogger(__name__)
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    logger.info(
+        "neucast-highfreq-web started — serving /highfreq + /api/highfreq/* "
+        "for reverse-proxy from Finland nginx"
+    )
+    yield
 
 
 # ``docs_url=None / redoc_url=None``: this app is internal-only,
@@ -56,6 +66,7 @@ app = FastAPI(
     docs_url=None,
     redoc_url=None,
     openapi_url=None,
+    lifespan=lifespan,
 )
 
 app.include_router(highfreq_router)
@@ -77,11 +88,3 @@ async def root() -> JSONResponse:
     upstream is reachable, even when Postgres is briefly down.
     """
     return JSONResponse(content={"ok": True, "service": "neucast-highfreq-web"})
-
-
-@app.on_event("startup")
-async def _on_startup() -> None:
-    logger.info(
-        "neucast-highfreq-web started — serving /highfreq + /api/highfreq/* "
-        "for reverse-proxy from Finland nginx"
-    )

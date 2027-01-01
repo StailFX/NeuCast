@@ -196,3 +196,6 @@ coverage.xml
 # Local assistant/runtime metadata and generated experiment results
 AGENTS.md
 _results/
+
+# Rust build artifacts
+rust/*/target/

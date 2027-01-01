@@ -59,7 +59,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, asdict
 from datetime import datetime
-from typing import Any, Iterable, Optional, Sequence
+from typing import Any, Sequence
 
 
 # Defaults: 50 captures recent trader skill, 100 averages over a half-day

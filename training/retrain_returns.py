@@ -12,10 +12,11 @@ Usage:
 """
 
 import argparse
+import json
+import os
 import numpy as np
 import pandas as pd
 import yfinance as yf
-import json
 import tensorflow as tf
 from tensorflow.keras.models import Model
 from tensorflow.keras.layers import (
@@ -131,11 +132,11 @@ def main():
     args = parser.parse_args()
 
     print(f"\n{'='*60}")
-    print(f"  NeuCast — LSTM Returns Retraining")
+    print("  NeuCast — LSTM Returns Retraining")
     print(f"{'='*60}")
     print(f"  Ticker: {args.ticker}")
     print(f"  Period: {args.start} — {args.end}")
-    print(f"  Target: log returns")
+    print("  Target: log returns")
     print(f"  Features: {MODEL_COLS}")
 
     # Download data
@@ -174,7 +175,7 @@ def main():
 
     X_train, y_train = X[:train_seq_end], y[:train_seq_end]
     X_val, y_val = X[train_seq_end:val_seq_end], y[train_seq_end:val_seq_end]
-    X_test, y_test = X[val_seq_end:], y[val_seq_end:]
+    X_test = X[val_seq_end:]
 
     print(f"\n  Split: Train={len(X_train)}, Val={len(X_val)}, Test={len(X_test)}")
 
@@ -208,7 +209,7 @@ def main():
     print("  Training LSTM + Attention on log returns...")
     print(f"{'─'*60}\n")
 
-    history = model.fit(
+    model.fit(
         X_train, y_train,
         validation_data=(X_val, y_val),
         epochs=args.epochs,
@@ -239,7 +240,7 @@ def main():
     r2 = 1 - ss_r / ss_t
 
     print(f"\n{'='*60}")
-    print(f"  Test Results (LSTM alone)")
+    print("  Test Results (LSTM alone)")
     print(f"{'='*60}")
     print(f"  MAE:           ${mae:.2f}")
     print(f"  RMSE:          ${rmse:.2f}")
@@ -261,7 +262,7 @@ def main():
 
     print(f"\n  Model saved: {args.output}")
     print(f"  Config saved: {config_path}")
-    print(f"\n  Restart app.py to use the new model.")
+    print("\n  Restart app.py to use the new model.")
 
 
 if __name__ == "__main__":

@@ -8,7 +8,6 @@ Features:
 """
 
 import os
-import io
 import json
 import logging
 import hashlib
@@ -103,7 +102,6 @@ def _api_call(method: str, data: dict = None, files: dict = None) -> dict | None
     try:
         if files:
             # Multipart form upload
-            import mimetypes
             boundary = "----NeuCastBoundary"
             body = b""
             for key, val in (data or {}).items():

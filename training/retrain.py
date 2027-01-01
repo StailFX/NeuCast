@@ -9,6 +9,7 @@ Why returns:
 Architecture: Bidirectional LSTM → Dense
 Target: next-day log return of Close price
 """
+import json
 import os
 os.environ['TF_CPP_MIN_LOG_LEVEL'] = '3'
 
@@ -139,7 +140,6 @@ with open(os.path.join(WEIGHTS_DIR, "scaler.pkl"), "wb") as f:
     pickle.dump(scaler, f)
 
 # Save config
-import json
 config = {
     "type": "returns",
     "features": FEATURES,
@@ -174,12 +174,12 @@ pred_direction = (pred_prices > prev_prices).astype(int)
 direction_acc = np.mean(actual_direction == pred_direction) * 100
 
 print(f"\n{'=' * 60}")
-print(f"  Test Results (returns-based model):")
+print("  Test Results (returns-based model):")
 print(f"  MAE:  ${mae:.2f}")
 print(f"  RMSE: ${rmse:.2f}")
 print(f"  MAPE: {mape:.2f}%")
 print(f"  Direction Accuracy: {direction_acc:.1f}%")
-print(f"")
+print("")
 print(f"  Test period: {test_dates[0].date()} — {test_dates[-1].date()}")
 print(f"  Price range: ${test_prices_actual.min():.0f} — ${test_prices_actual.max():.0f}")
 print(f"{'=' * 60}")

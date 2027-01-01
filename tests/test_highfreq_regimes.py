@@ -5,8 +5,6 @@ import numpy as np
 import pytest
 
 from app.highfreq.regimes import (
-    DEFAULT_HIGH_PCT,
-    DEFAULT_LOW_PCT,
     classify_regime,
     compute_regime_thresholds,
     label_history,

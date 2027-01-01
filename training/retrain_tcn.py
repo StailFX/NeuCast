@@ -13,15 +13,16 @@ Usage:
 """
 
 import argparse
+import json
+import os
 import numpy as np
 import pandas as pd
 import yfinance as yf
-import json
 import tensorflow as tf
 from tensorflow.keras.models import Model
 from tensorflow.keras.layers import (
-    Input, Dense, Dropout, Conv1D, BatchNormalization,
-    Layer, Add, Activation, GlobalAveragePooling1D, Multiply,
+    Input, Dense, Dropout, Conv1D,
+    Layer, GlobalAveragePooling1D,
     LayerNormalization, Concatenate
 )
 from tensorflow.keras.callbacks import EarlyStopping, ReduceLROnPlateau, ModelCheckpoint
@@ -202,11 +203,11 @@ def main():
     args = parser.parse_args()
 
     print(f"\n{'='*60}")
-    print(f"  NeuCast — TCN Multi-Target Training")
+    print("  NeuCast — TCN Multi-Target Training")
     print(f"{'='*60}")
     print(f"  Ticker: {args.ticker}")
     print(f"  Period: {args.start} — {args.end}")
-    print(f"  Targets: log_return + direction (multi-task)")
+    print("  Targets: log_return + direction (multi-task)")
 
     df_raw = yf.download(args.ticker, start=args.start, end=args.end, interval="1d", progress=True)
     if df_raw.empty:
@@ -252,7 +253,6 @@ def main():
     y_ret_val, y_dir_val = y_ret[train_seq_end:val_seq_end], y_dir[train_seq_end:val_seq_end]
 
     X_test = X[val_seq_end:]
-    y_ret_test, y_dir_test = y_ret[val_seq_end:], y_dir[val_seq_end:]
 
     print(f"  Split: Train={len(X_train)}, Val={len(X_val)}, Test={len(X_test)}")
     print(f"  Direction balance (train): {y_dir_train.mean():.1%} up")
@@ -341,7 +341,7 @@ def main():
     r2 = 1 - ss_r / ss_t
 
     print(f"\n{'='*60}")
-    print(f"  Test Results")
+    print("  Test Results")
     print(f"{'='*60}")
     print(f"  MAE:                    ${mae:.2f}")
     print(f"  RMSE:                   ${rmse:.2f}")
