@@ -561,15 +561,16 @@ fn send_recv_skip_quotes(
     panic!("did not receive {expected_type} within 16 events");
 }
 
+fn wall_now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64
+}
+
 #[test]
 fn finding1_and_finding4_canonical_units_and_prevalidation_no_phantom_approvals() {
     let (mut child, mut stdin, mut stdout) = spawn_binary();
-    let now_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_millis() as i64;
-    let close_sec = (now_ms / 1000) - 10;
-    let decision_ms = now_ms - 50;
 
     let (ready, _) = send_recv_skip_quotes(&mut stdin, &mut stdout, &json!({"op": "go_live"}), "ready");
     assert_eq!(ready["type"], "ready");
@@ -588,6 +589,7 @@ fn finding1_and_finding4_canonical_units_and_prevalidation_no_phantom_approvals(
     assert_eq!(rg_ready["type"], "risk_guard_ready");
 
     // Finding 4a: sim_target with "risk" BEFORE start_execution must fail closed WITHOUT mutating risk state
+    let pre_now = wall_now_ms();
     let (no_exec, _) = send_recv_skip_quotes(
         &mut stdin,
         &mut stdout,
@@ -595,8 +597,8 @@ fn finding1_and_finding4_canonical_units_and_prevalidation_no_phantom_approvals(
             "op": "sim_target",
             "symbol": "BTCUSDT",
             "horizon": "1m",
-            "close_sec": close_sec,
-            "decision_ms": decision_ms,
+            "close_sec": (pre_now / 1000) - 10,
+            "decision_ms": pre_now - 40,
             "weight": 0.005,
             "old_units": 0.0,
             "risk": {"mid_price": 1000.0, "quote_age_ms": 0, "spread_bps": 1.0, "equity_usd": 10_000.0}
@@ -605,11 +607,15 @@ fn finding1_and_finding4_canonical_units_and_prevalidation_no_phantom_approvals(
     );
     assert_eq!(no_exec["error"], "execution not started");
 
-    // Start execution now
+    // Start execution now, then capture fresh timestamps strictly AFTER all readiness acks.
     let (sim_ready, _) = send_recv_skip_quotes(&mut stdin, &mut stdout, &json!({"op": "start_execution"}), "sim_ready");
     assert_eq!(sim_ready["type"], "sim_ready");
 
     let (metrics_before, _) = send_recv_skip_quotes(&mut stdin, &mut stdout, &json!({"op": "risk_metrics"}), "risk_metrics");
+
+    let now_ms = wall_now_ms();
+    let close_sec = (now_ms / 1000) - 10;
+    let decision_ms = now_ms - 40;
 
     // Finding 4b: malformed sim_target envelopes must NEVER commit phantom approvals or alter metrics!
     for bad in [
@@ -704,14 +710,17 @@ fn finding1_and_finding4_canonical_units_and_prevalidation_no_phantom_approvals(
     assert_eq!(fill["delta_units"], 0.05);
 
     // Omitted-risk sim_target STILL uses weight * 10_000 / next_mid (ETH weight 0.1 at mid 800 -> 1.25 units!)
+    let eth_now = wall_now_ms();
+    let eth_close = (eth_now / 1000) - 10;
+    let eth_decision = eth_now - 40;
     send_cmd(
         &mut stdin,
         &json!({
             "op": "sim_target",
             "symbol": "ETHUSDT",
             "horizon": "1m",
-            "close_sec": close_sec,
-            "decision_ms": decision_ms,
+            "close_sec": eth_close,
+            "decision_ms": eth_decision,
             "weight": 0.1,
             "old_units": 0.0
         }),
@@ -722,12 +731,12 @@ fn finding1_and_finding4_canonical_units_and_prevalidation_no_phantom_approvals(
         &json!({
             "op": "ws",
             "venue": "usdm",
-            "recv_ms": decision_ms + 25,
+            "recv_ms": eth_decision + 20,
             "msg": {
                 "stream": "ethusdt@depth20@100ms",
                 "data": {
                     "e": "depthUpdate",
-                    "E": decision_ms + 20,
+                    "E": eth_decision + 15,
                     "s": "ETHUSDT",
                     "u": 202,
                     "b": [["799", "5"]],
@@ -753,49 +762,8 @@ fn finding1_and_finding4_canonical_units_and_prevalidation_no_phantom_approvals(
 fn runtime_protocol_aligned_and_second_crossing_deterministic() {
     // Exercise BOTH same-second AND explicit second-crossing depth frames deterministically (Finding 8).
     for cross_second in [false, true] {
-        let mut now_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_millis() as i64;
-        if cross_second {
-            let rem = now_ms.rem_euclid(1000);
-            let wait_ms = if rem < 100 {
-                100 - rem
-            } else if rem > 250 {
-                1100 - rem
-            } else {
-                0
-            };
-            if wait_ms > 0 {
-                std::thread::sleep(std::time::Duration::from_millis(wait_ms as u64));
-                now_ms = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap()
-                    .as_millis() as i64;
-            }
-        } else {
-            let rem = now_ms.rem_euclid(1000);
-            if rem < 150 {
-                std::thread::sleep(std::time::Duration::from_millis((150 - rem) as u64));
-                now_ms = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap()
-                    .as_millis() as i64;
-            }
-        }
-
+        // Spawn child and complete ALL startup handshakes BEFORE capturing or aligning wall-clock timestamps.
         let (mut child, mut stdin, mut stdout) = spawn_binary();
-        let (close_sec, decision_ms, ev1_ms, ev2_ms) = if cross_second {
-            let boundary = (now_ms / 1000) * 1000;
-            let d = boundary - 80; // .920 (age <= 330ms < 1500ms TTL)
-            let c = (d / 1000) - 10;
-            (c, d, boundary - 50, boundary + 30) // .950 -> .030 deterministically crosses second boundary!
-        } else {
-            let d = now_ms - 110;
-            let c = (d / 1000) - 10;
-            (c, d, now_ms - 80, now_ms - 40) // All strictly within same second (rem >= 150)
-        };
-
         let (ready, _) = send_recv_skip_quotes(&mut stdin, &mut stdout, &json!({"op": "go_live"}), "ready");
         assert_eq!(ready["type"], "ready");
         let (sim_ready, _) = send_recv_skip_quotes(&mut stdin, &mut stdout, &json!({"op": "start_execution"}), "sim_ready");
@@ -811,6 +779,40 @@ fn runtime_protocol_aligned_and_second_crossing_deterministic() {
             "risk_guard_ready",
         );
         assert_eq!(rg_ready["type"], "risk_guard_ready");
+
+        // Align second boundary only after the child is warm and ready to process immediately.
+        let mut now_ms = wall_now_ms();
+        if cross_second {
+            let rem = now_ms.rem_euclid(1000);
+            let wait_ms = if rem < 80 {
+                80 - rem
+            } else if rem > 200 {
+                1080 - rem
+            } else {
+                0
+            };
+            if wait_ms > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(wait_ms as u64));
+                now_ms = wall_now_ms();
+            }
+        } else {
+            let rem = now_ms.rem_euclid(1000);
+            if rem < 120 {
+                std::thread::sleep(std::time::Duration::from_millis((120 - rem) as u64));
+                now_ms = wall_now_ms();
+            }
+        }
+
+        let (close_sec, decision_ms, ev1_ms, ev2_ms) = if cross_second {
+            let boundary = (now_ms / 1000) * 1000;
+            let d = boundary - 70; // .930 (age <= 270ms << 1500ms TTL)
+            let c = (d / 1000) - 10;
+            (c, d, boundary - 40, boundary + 30) // .960 -> .030 deterministically crosses second boundary!
+        } else {
+            let d = now_ms - 90;
+            let c = (d / 1000) - 10;
+            (c, d, now_ms - 60, now_ms - 25) // All strictly within same second (rem >= 120)
+        };
 
         // 1) Rejected by spread_circuit_breaker
         let (rej, _) = send_recv_skip_quotes(
@@ -1089,12 +1091,6 @@ fn b1_reject_only_never_commits_unexpected_approval() {
 #[test]
 fn b2_execution_preflight_prevents_silent_discard_after_approval() {
     let (mut child, mut stdin, mut stdout) = spawn_binary();
-    let now_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_millis() as i64;
-    let close1 = (now_ms / 1000) - 10;
-    let d1 = now_ms - 80;
 
     let (ready, _) = send_recv_skip_quotes(&mut stdin, &mut stdout, &json!({"op": "go_live"}), "ready");
     assert_eq!(ready["type"], "ready");
@@ -1107,6 +1103,11 @@ fn b2_execution_preflight_prevents_silent_discard_after_approval() {
         "risk_guard_ready",
     );
     assert_eq!(rg_ready["type"], "risk_guard_ready");
+
+    // Capture fresh timestamps strictly AFTER all child startup handshakes complete.
+    let now_ms = wall_now_ms();
+    let close1 = (now_ms / 1000) - 10;
+    let d1 = now_ms - 90;
 
     // B2a: Omitted-risk BTC target consumes close1 in Execution and fills 1.0 unit
     send_cmd(
